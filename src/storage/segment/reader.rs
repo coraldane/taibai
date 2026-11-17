@@ -127,7 +127,27 @@ fn embedded_footer_slice<'a>(
 
 impl SegmentReader {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_inner(path, false)
+        // Active segments are appended concurrently by the flush thread; an
+        // open landing inside that window parses a mid-rewrite footer and
+        // surfaces as a transient Storage error. Retry with short backoff
+        // exactly like open_owned so every caller (mmap scans, spill reload,
+        // warmup, tools) survives the append window, not just owned readers.
+        const ATTEMPTS: usize = 5;
+        let mut last_error = None;
+        for attempt in 0..ATTEMPTS {
+            match Self::open_inner(path, false) {
+                Ok(reader) => return Ok(reader),
+                Err(error) => {
+                    let retryable = matches!(error, TaibaiError::Storage(_));
+                    last_error = Some(error);
+                    if !retryable || attempt + 1 == ATTEMPTS {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5u64 << (2 * attempt)));
+                }
+            }
+        }
+        Err(last_error.expect("at least one attempt ran"))
     }
 
     /// Open a segment and read it into an owned buffer.
@@ -153,7 +173,7 @@ impl SegmentReader {
                     // 1, 2, 4, 8 ms: the flush window is microseconds wide, so
                     // a few short naps keep the scan from re-entering it while
                     // staying far below the cost of a wasted decode.
-                    std::thread::sleep(std::time::Duration::from_millis(1u64 << attempt));
+                    std::thread::sleep(std::time::Duration::from_millis(5u64 << (2 * attempt)));
                 }
             }
         }
