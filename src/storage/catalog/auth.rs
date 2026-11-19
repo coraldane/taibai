@@ -45,7 +45,7 @@ impl PermissionType {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Permission {
     pub permission_type: PermissionType,
     pub object_type: PermissionObjectType,
@@ -321,13 +321,19 @@ impl AuthStore {
     }
 
     pub fn grant_permission(&mut self, target: &str, permissions: Vec<Permission>) -> Result<()> {
+        // GRANT 是幂等操作：重复授予同一条权限不应产生多条记录，
+        // 否则 SHOW GRANTS 会把同一条 GRANT 渲染成多行。
         if let Some(user) = self.users.get_mut(target) {
             for perm in permissions {
-                user.permissions.push(perm);
+                if !user.permissions.contains(&perm) {
+                    user.permissions.push(perm);
+                }
             }
         } else if let Some(role) = self.roles.get_mut(target) {
             for perm in permissions {
-                role.permissions.push(perm);
+                if !role.permissions.contains(&perm) {
+                    role.permissions.push(perm);
+                }
             }
         } else {
             return Err(TaibaiError::Sql(format!(
@@ -465,21 +471,24 @@ impl AuthStore {
     }
 
     pub fn show_grants(&self, name: &str) -> Vec<String> {
-        if let Some(user) = self.users.get(name) {
-            user.permissions
-                .iter()
-                .map(|p| {
-                    format!(
-                        "GRANT {} ON {} TO {}",
-                        p.permission_type.as_str(),
-                        p.object_name,
-                        name
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
+        let Some(user) = self.users.get(name) else {
+            return Vec::new();
+        };
+        // 历史版本不去重地累加 GRANT，老实例的 auth.json 里可能已经存了
+        // 重复的 Permission；输出时按顺序去重，避免把同一条授权显示多遍。
+        let mut grants: Vec<String> = Vec::with_capacity(user.permissions.len());
+        for p in &user.permissions {
+            let grant = format!(
+                "GRANT {} ON {} TO {}",
+                p.permission_type.as_str(),
+                p.object_name,
+                name
+            );
+            if !grants.contains(&grant) {
+                grants.push(grant);
+            }
         }
+        grants
     }
 }
 
