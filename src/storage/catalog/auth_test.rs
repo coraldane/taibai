@@ -151,3 +151,43 @@ fn authenticate_migrates_legacy_hash_and_persists() {
     assert!(reloaded.authenticate("legacy", "pw").unwrap());
     assert!(!reloaded.authenticate("legacy", "nope").unwrap());
 }
+
+#[test]
+fn repeated_grant_is_idempotent() {
+    let mut store = AuthStore::new();
+    store.create_user("viewer", "pw").unwrap();
+
+    let perm = Permission {
+        permission_type: PermissionType::Select,
+        object_type: PermissionObjectType::Table,
+        object_name: "*".to_string(),
+    };
+    store
+        .grant_permission("viewer", vec![perm.clone()])
+        .unwrap();
+    store.grant_permission("viewer", vec![perm]).unwrap();
+
+    let user = store.get_user("viewer").unwrap();
+    assert_eq!(user.permissions.len(), 1, "duplicate GRANT must not stack up");
+    assert_eq!(store.show_grants("viewer").len(), 1);
+}
+
+#[test]
+fn show_grants_dedupes_legacy_duplicate_entries() {
+    // Simulate an auth.json written by a version that appended blindly.
+    let mut store = AuthStore::new();
+    store.create_user("viewer", "pw").unwrap();
+    let perm = Permission {
+        permission_type: PermissionType::Select,
+        object_type: PermissionObjectType::Table,
+        object_name: "*".to_string(),
+    };
+    {
+        let user = store.get_user_mut("viewer").unwrap();
+        user.permissions.push(perm.clone());
+        user.permissions.push(perm);
+    }
+
+    let grants = store.show_grants("viewer");
+    assert_eq!(grants, vec!["GRANT SELECT ON * TO viewer".to_string()]);
+}
