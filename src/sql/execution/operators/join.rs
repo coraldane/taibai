@@ -1445,21 +1445,37 @@ impl HashJoinExec {
         if pos >= state.fast_pairs.len() {
             return Ok(None);
         }
-        let mut end = (pos + Self::BATCH_SIZE).min(state.fast_pairs.len());
+        let window_end = (pos + Self::BATCH_SIZE).min(state.fast_pairs.len());
         // Keep the chunk inside one build batch so a single take per column
-        // suffices: matches for one probe row can span several build batches,
-        // so drop trailing pairs from other batches; they stay buffered for
-        // the next call.
+        // suffices. Matches for one probe row can span several build batches,
+        // and pairs from different batches interleave freely (probe-row order
+        // is independent of build-batch layout), so trimming the tail is not
+        // enough: a same-batch pair deeper in the window stops the trim and
+        // foreign-batch pairs survive with row indices beyond this batch's
+        // length — the take then panics (or, for a longer foreign batch,
+        // silently assembles rows from the wrong build batch). Split the
+        // window stably instead: this batch's pairs stay in the chunk in
+        // probe order, everything else is deferred and re-scanned next call.
         let build_batch_idx = state.fast_pairs[pos].1.batch_idx;
-        while end > pos && state.fast_pairs[end - 1].1.batch_idx != build_batch_idx {
-            end -= 1;
+        let mut chunk_pairs: Vec<(u32, RowPointer)> = Vec::new();
+        let mut deferred: Vec<(u32, RowPointer)> = Vec::new();
+        for pair in &state.fast_pairs[pos..window_end] {
+            if pair.1.batch_idx == build_batch_idx && chunk_pairs.len() < Self::BATCH_SIZE {
+                chunk_pairs.push(*pair);
+            } else {
+                deferred.push(*pair);
+            }
         }
+        debug_assert!(
+            !chunk_pairs.is_empty(),
+            "fast emit: chunk must keep at least the pair that pinned the build batch"
+        );
 
         let probe_rows = &mut state.probe_rows_scratch;
         probe_rows.clear();
         let build_rows = &mut state.build_rows_scratch;
         build_rows.clear();
-        for (row, ptr) in &state.fast_pairs[pos..end] {
+        for (row, ptr) in &chunk_pairs {
             probe_rows.push(*row);
             build_rows.push(ptr.row_idx as u32);
         }
@@ -1472,7 +1488,7 @@ impl HashJoinExec {
         } else {
             &state.right_batches[probe_batch_idx]
         };
-        let rows_in_chunk = end - pos;
+        let rows_in_chunk = chunk_pairs.len();
 
         let left_ncols = self.left_schema.columns.len();
         let right_ncols = self.right_schema.columns.len();
@@ -1503,8 +1519,11 @@ impl HashJoinExec {
             columns.push(source.take(indices));
         }
 
-        state.fast_pairs_pos = end;
-        if state.fast_pairs_pos >= state.fast_pairs.len() {
+        // Defer the foreign-batch pairs in probe order; `pos` stays so the
+        // next call re-scans them first.
+        let had_beyond_window = window_end < state.fast_pairs.len();
+        state.fast_pairs.splice(pos..window_end, deferred);
+        if !had_beyond_window && pos >= state.fast_pairs.len() {
             state.fast_pairs.clear();
             state.fast_pairs_pos = 0;
         }

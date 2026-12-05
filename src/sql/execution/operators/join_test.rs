@@ -11,6 +11,18 @@ impl ExecutionOp for OneBatchExec {
     }
 }
 
+/// Yields the given batches in order, then `None` — for build sides that
+/// span several input batches (the fast emit's per-build-batch chunking).
+struct BatchesExec {
+    batches: std::vec::IntoIter<RecordBatch>,
+}
+
+impl ExecutionOp for BatchesExec {
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        Ok(self.batches.next())
+    }
+}
+
 fn int_batch(schema: &Schema, values: &[i64]) -> RecordBatch {
     let mut column = ColumnArray::empty(DataType::Int64);
     for value in values {
@@ -46,6 +58,67 @@ fn eq_with_residual_condition() -> LogicalExpr {
             right: Box::new(LogicalExpr::Column(1)),
         }),
     }
+}
+
+#[test]
+fn fast_inner_join_chunk_never_mixes_build_batches_when_pairs_interleave() {
+    // Regression for the官网行情 join panic: the fast emit used to trim only
+    // the TAIL of the match-pair window down to the last same-build-batch
+    // pair. With the build side spanning several batches, pairs from
+    // different batches interleave in probe order, so a same-batch pair
+    // deeper in the window stopped the trim early and foreign-batch row
+    // indices stayed in the chunk — the column take then read past the
+    // pinned build batch's length (panic) or silently gathered rows from
+    // the wrong batch.
+    //
+    // Shape: build (right) = [batch0: 2 rows, batch1: 7 rows]; probe (left)
+    // order makes pair batch ids alternate 0,1,0 — the old tail trim kept
+    // the batch-1 pair (row 5) in a chunk pinned to batch 0 (len 2) and
+    // panicked on the take.
+    let left_schema = Schema::new(vec![ColumnDef::new("left_id", DataType::Int64)]);
+    let right_schema = Schema::new(vec![ColumnDef::new("right_id", DataType::Int64)]);
+    let condition = LogicalExpr::BinaryOp {
+        left: Box::new(LogicalExpr::Column(0)),
+        op: BinOp::Eq,
+        right: Box::new(LogicalExpr::Column(1)),
+    };
+    let build_batches = vec![
+        int_batch(&right_schema, &[100, 101]),
+        int_batch(&right_schema, &[200, 201, 202, 203, 204, 205, 206]),
+    ];
+    let mut join = HashJoinExec::new(
+        Box::new(OneBatchExec(Some(int_batch(&left_schema, &[100, 205, 101])))),
+        Box::new(BatchesExec {
+            batches: build_batches.into_iter(),
+        }),
+        JoinType::Inner,
+        condition,
+        left_schema.clone(),
+        right_schema.clone(),
+        merge_schemas(&left_schema, &right_schema),
+    )
+    .with_inner_build_left(false);
+
+    let mut rows: Vec<(i64, i64)> = Vec::new();
+    while let Some(batch) = join.next_batch().unwrap() {
+        for r in 0..batch.num_rows() {
+            let l = match batch.scalar(r, 0) {
+                Some(ScalarValue::Int64(v)) => v.unwrap(),
+                other => panic!("unexpected left scalar {:?}", other),
+            };
+            let r = match batch.scalar(r, 1) {
+                Some(ScalarValue::Int64(v)) => v.unwrap(),
+                other => panic!("unexpected right scalar {:?}", other),
+            };
+            rows.push((l, r));
+        }
+    }
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![(100, 100), (101, 101), (205, 205)],
+        "every probe row must pair with its own build row, never another batch's"
+    );
 }
 
 #[test]
