@@ -132,6 +132,14 @@ impl UserInfo {
     }
 }
 
+/// SHOW USER 输出用的用户摘要：只带展示字段，不含密码哈希与权限明细。
+#[derive(Debug, Clone)]
+pub struct UserSummary {
+    pub name: String,
+    pub account_locked: bool,
+    pub created_at: i64,
+}
+
 fn is_admin_name(name: &str) -> bool {
     // Case-insensitive compare without allocating a lowercased copy; this
     // runs on every permission check of every statement.
@@ -462,8 +470,19 @@ impl AuthStore {
         }
     }
 
-    pub fn list_users(&self) -> Vec<String> {
-        self.users.keys().cloned().collect()
+    /// SHOW USER 用的用户摘要列表，按用户名排序保证输出稳定。
+    pub fn list_user_details(&self) -> Vec<UserSummary> {
+        let mut users: Vec<UserSummary> = self
+            .users
+            .values()
+            .map(|u| UserSummary {
+                name: u.name.clone(),
+                account_locked: u.account_locked,
+                created_at: u.created_at,
+            })
+            .collect();
+        users.sort_by(|a, b| a.name.cmp(&b.name));
+        users
     }
 
     pub fn list_roles(&self) -> Vec<String> {
@@ -631,9 +650,9 @@ impl AuthManager {
         Ok(())
     }
 
-    pub fn list_users(&self) -> Vec<String> {
+    pub fn list_user_details(&self) -> Vec<UserSummary> {
         let store = self.store.read().unwrap();
-        store.list_users()
+        store.list_user_details()
     }
 
     pub fn list_roles(&self) -> Vec<String> {

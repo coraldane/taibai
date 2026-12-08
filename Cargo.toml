@@ -321,3 +321,7 @@ path = "tests/grant_replication_test.rs"
 [[test]]
 name = "scan_snapshot_bound_test"
 path = "tests/scan_snapshot_bound_test.rs"
+
+[[test]]
+name = "show_users_test"
+path = "tests/show_users_test.rs"

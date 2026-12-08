@@ -387,14 +387,34 @@ pub fn exec_alter_user(
 }
 
 pub fn exec_show_users(engine: &Engine) -> Result<ExecResult> {
-    let users = engine.auth_manager().list_users();
-    let schema = Schema::new(vec![ColumnDef::new("User", DataType::VarChar)]);
+    let users = engine.auth_manager().list_user_details();
+    let schema = Schema::new(vec![
+        ColumnDef::new("User", DataType::VarChar),
+        ColumnDef::new("Locked", DataType::Bool),
+        ColumnDef::new("CreatedAt", DataType::VarChar),
+    ]);
     let mut batch = RecordBatch::new(schema.clone());
-    for user in users {
+    for u in users {
         batch
             .column_mut(0)
             .unwrap()
-            .push(&ScalarValue::VarChar(Some(user)))?;
+            .push(&ScalarValue::VarChar(Some(u.name)))?;
+        batch
+            .column_mut(1)
+            .unwrap()
+            .push(&ScalarValue::Bool(Some(u.account_locked)))?;
+        // created_at 是 Unix 秒，渲染成服务器本地时区的可读时间
+        let created = chrono::DateTime::from_timestamp(u.created_at, 0)
+            .map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        batch
+            .column_mut(2)
+            .unwrap()
+            .push(&ScalarValue::VarChar(Some(created)))?;
     }
     Ok(ExecResult::Query {
         schema,
