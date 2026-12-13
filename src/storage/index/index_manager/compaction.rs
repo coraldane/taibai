@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use super::codec::*;
 use super::state_ops::*;
@@ -92,14 +92,7 @@ impl IndexManager {
         if state.compaction_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
-        let job = UniqueIndexCompactionJob {
-            db: db.to_string(),
-            table: table.to_string(),
-            index_name: index_name.to_string(),
-            state: Arc::clone(state),
-            unique_indexes: Arc::clone(&self.unique_indexes),
-            data_dir: self.data_dir.clone(),
-        };
+        let job = UniqueIndexCompactionJob::new(self, db, table, index_name, state);
         #[cfg(test)]
         {
             job.run();
@@ -133,10 +126,30 @@ pub(super) struct UniqueIndexCompactionJob {
     pub(super) index_name: String,
     pub(super) state: Arc<UniqueIndexState>,
     pub(super) unique_indexes: Arc<RwLock<HashMap<String, Arc<UniqueIndexState>>>>,
+    /// 和加载方互斥的那把锁，见 `IndexManager::index_files`。
+    pub(super) index_files: Arc<Mutex<()>>,
     pub(super) data_dir: PathBuf,
 }
 
 impl UniqueIndexCompactionJob {
+    pub(super) fn new(
+        manager: &IndexManager,
+        db: &str,
+        table: &str,
+        index_name: &str,
+        state: &Arc<UniqueIndexState>,
+    ) -> Self {
+        Self {
+            db: db.to_string(),
+            table: table.to_string(),
+            index_name: index_name.to_string(),
+            state: Arc::clone(state),
+            unique_indexes: Arc::clone(&manager.unique_indexes),
+            index_files: Arc::clone(&manager.index_files),
+            data_dir: manager.data_dir.clone(),
+        }
+    }
+
     /// Best effort: any failure leaves the pre-compaction base and delta
     /// untouched (still a valid, merely larger, index) and the next
     /// threshold crossing retries.
@@ -251,6 +264,12 @@ impl UniqueIndexCompactionJob {
     /// in between leaves duplicate-but-benign entries, never lost ones.
     pub(super) fn publish(&self, snapshot_len: usize, tmp_path: &Path) -> Result<bool> {
         let _guard = self.state.mutation_lock.lock().unwrap();
+        // 和加载互斥（见 `IndexManager::index_files`）。锁序固定：先状态的写入锁，后它；
+        // 加载方只拿这一把。
+        let _publishing = self
+            .index_files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if !self.state_is_current() {
             return Ok(false);
         }

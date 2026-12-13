@@ -35,6 +35,11 @@ pub struct IndexManager {
     segment_mgr: Arc<SegmentManager>,
     data_dir: PathBuf,
     unique_index_compaction: Mutex<UniqueIndexCompactionSchedule>,
+    /// 索引文件的发布与加载互斥。发布方（重建、压缩）在这把锁里换基座文件、撤掉或改写
+    /// 增量与进度文件；缓存未命中的加载方在同一把锁里把这几份文件读全。不互斥的话，
+    /// 加载会撞上「文件刚被撤掉」而报找不到文件，或者读出「旧基座 + 已撤掉的增量」
+    /// 这种缺条目的状态。
+    index_files: Arc<Mutex<()>>,
     /// Unique/PK keys that explicit-transaction INSERT statements published
     /// at statement time. Entries become visible to constraint probes before
     /// COMMIT, so ROLLBACK must retract exactly these keys — otherwise the
@@ -49,6 +54,16 @@ struct UniqueIndexCompactionSchedule {
     pending: HashSet<(String, String, String)>,
 }
 
+/// 读一份可有可无的索引文件。调用方持着发布锁（`IndexManager::index_files`），所以
+/// 「不存在」就是真的不存在，不是发布方正要换掉它。
+fn read_index_file_if_present(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl IndexManager {
     pub fn new(segment_mgr: Arc<SegmentManager>) -> Self {
         Self::new_with_data_dir(segment_mgr, PathBuf::from("/tmp/taibai_default"))
@@ -61,6 +76,7 @@ impl IndexManager {
             segment_mgr,
             data_dir,
             unique_index_compaction: Mutex::new(UniqueIndexCompactionSchedule::default()),
+            index_files: Arc::new(Mutex::new(())),
             txn_published: Mutex::new(HashMap::new()),
         }
     }
@@ -275,32 +291,39 @@ impl IndexManager {
         log_index_profile("load_state_cache_miss", 0, std::time::Duration::ZERO);
         let base = sanitize_file_component(index_name);
         let dir = self.unique_index_dir(db, table);
-        if dir.join(format!("{}.invalid", base)).exists() {
-            return Ok(None);
-        }
-        let path = dir.join(format!("{}.keys.tbi", base));
-        if !path.exists() {
-            return Ok(None);
-        }
-        let base_reader = self.open_unique_index_base(&path)?;
-        let delta_path = self
-            .unique_index_dir(db, table)
-            .join(format!("{}.delta.tbi", base));
-        let delta = if delta_path.exists() {
-            decode_unique_index_delta(&std::fs::read(delta_path)?)?.into_state()?
-        } else {
-            UniqueIndexDeltaState::default()
+        // 和发布互斥（见 `index_files`）：读到的要么都是发布前的文件，要么都是发布后的。
+        let (base_reader, delta_bytes, progress_bytes) = {
+            let _publishing = self
+                .index_files
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if dir.join(format!("{}.invalid", base)).exists() {
+                return Ok(None);
+            }
+            let path = dir.join(format!("{}.keys.tbi", base));
+            if !path.exists() {
+                return Ok(None);
+            }
+            let base_reader = self.open_unique_index_base(&path)?;
+            let delta = read_index_file_if_present(&dir.join(format!("{}.delta.tbi", base)))?;
+            let progress =
+                read_index_file_if_present(&dir.join(format!("{}.progress.tbi", base)))?;
+            (base_reader, delta, progress)
         };
-        let progress_path = dir.join(format!("{}.progress.tbi", base));
-        let state = if progress_path.exists() {
-            let progress = decode_unique_index_progress(&std::fs::read(progress_path)?);
-            Arc::new(UniqueIndexState::with_progress(
-                base_reader,
-                delta,
-                progress,
-            ))
-        } else {
-            Arc::new(UniqueIndexState::new(base_reader, delta))
+        let delta = match delta_bytes {
+            Some(bytes) => decode_unique_index_delta(&bytes)?.into_state()?,
+            None => UniqueIndexDeltaState::default(),
+        };
+        let state = match progress_bytes {
+            Some(bytes) => {
+                let progress = decode_unique_index_progress(&bytes);
+                Arc::new(UniqueIndexState::with_progress(
+                    base_reader,
+                    delta,
+                    progress,
+                ))
+            }
+            None => Arc::new(UniqueIndexState::new(base_reader, delta)),
         };
         let current = self
             .unique_indexes

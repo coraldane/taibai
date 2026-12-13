@@ -358,14 +358,7 @@ fn background_compaction_preserves_appends_that_raced_the_merge() -> Result<()> 
     assert!(manager.append_unique_index_entries("db", "t", "uk", batch)?);
 
     let state = manager.load_unique_index_state("db", "t", "uk")?.unwrap();
-    let job = UniqueIndexCompactionJob {
-        db: "db".to_string(),
-        table: "t".to_string(),
-        index_name: "uk".to_string(),
-        state: Arc::clone(&state),
-        unique_indexes: Arc::clone(&manager.unique_indexes),
-        data_dir: dir.path().to_path_buf(),
-    };
+    let job = UniqueIndexCompactionJob::new(&manager, "db", "t", "uk", &state);
     let snapshot = job.snapshot()?.unwrap();
 
     let window: Vec<UniqueIndexEntry> = (40..50).map(|v| entry(v, v as u64)).collect();
@@ -436,14 +429,7 @@ fn superseded_compaction_job_leaves_files_untouched() -> Result<()> {
     assert!(manager.append_unique_index_entries("db", "t", "uk", batch)?);
 
     let state = manager.load_unique_index_state("db", "t", "uk")?.unwrap();
-    let job = UniqueIndexCompactionJob {
-        db: "db".to_string(),
-        table: "t".to_string(),
-        index_name: "uk".to_string(),
-        state: Arc::clone(&state),
-        unique_indexes: Arc::clone(&manager.unique_indexes),
-        data_dir: dir.path().to_path_buf(),
-    };
+    let job = UniqueIndexCompactionJob::new(&manager, "db", "t", "uk", &state);
     let snapshot = job.snapshot()?.unwrap();
     let delta_before = std::fs::read(job.delta_path())?;
     let base_before = std::fs::read(job.base_path())?;
@@ -1155,6 +1141,104 @@ fn stream_publish_rejects_epoch_drift_and_preserves_previous_base() -> Result<()
     assert_eq!(
         manager.unique_key_exists("db", "t", "uq", &[ScalarValue::Int64(Some(8))])?,
         Some(false)
+    );
+    Ok(())
+}
+
+#[test]
+fn loading_an_index_state_waits_for_a_publication() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let segment_mgr = Arc::new(SegmentManager::new(dir.path())?);
+    let manager = Arc::new(IndexManager::new_with_data_dir(
+        Arc::clone(&segment_mgr),
+        dir.path().to_path_buf(),
+    ));
+    seed_unique_index(&manager, 0..10)?;
+    let batch: Vec<UniqueIndexEntry> = (10..40).map(|v| entry(v, v as u64)).collect();
+    assert!(manager.append_unique_index_entries("db", "t", "uk", batch)?);
+
+    // 发布方拿着发布锁，正在撤掉增量文件：压缩把增量并进基座之后就是这么做的。
+    let publishing = manager.index_files.lock().unwrap();
+    let delta_path = manager.unique_index_dir("db", "t").join("uk.delta.tbi");
+    assert!(delta_path.exists());
+    std::fs::remove_file(&delta_path)?;
+    let (done, result) = std::sync::mpsc::channel();
+    // 加载方缓存未命中（快照刚被作废），要从文件读。
+    manager.unique_indexes.write().unwrap().clear();
+    let loader = {
+        let manager = Arc::clone(&manager);
+        std::thread::spawn(move || {
+            let _ = done.send(manager.load_unique_index_state("db", "t", "uk"));
+        })
+    };
+    // 发布还没完：加载不能读到「基座在、增量刚没了」的中间状态，也不该报找不到文件。
+    assert!(result
+        .recv_timeout(std::time::Duration::from_millis(50))
+        .is_err());
+    drop(publishing);
+
+    let state = result
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()?
+        .unwrap();
+    // 读到的是发布之后的样子：增量已经并进基座，这里是空的。
+    assert_eq!(state.delta.read().unwrap().entry_count, 0);
+    loader.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn loading_concurrently_with_publications_never_fails() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let segment_mgr = Arc::new(SegmentManager::new(dir.path())?);
+    let manager = Arc::new(IndexManager::new_with_data_dir(
+        Arc::clone(&segment_mgr),
+        dir.path().to_path_buf(),
+    ));
+    seed_unique_index(&manager, 0..10)?;
+
+    // 四个加载方不停地缓存未命中、从文件读。
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failures = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let loaders: Vec<std::thread::JoinHandle<()>> = (0..4)
+        .map(|_| {
+            let manager = Arc::clone(&manager);
+            let stop = Arc::clone(&stop);
+            let failures = Arc::clone(&failures);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    manager.unique_indexes.write().unwrap().clear();
+                    if let Err(error) = manager.load_unique_index_state("db", "t", "uk") {
+                        failures.lock().unwrap().push(error.to_string());
+                    }
+                }
+            })
+        })
+        .collect();
+
+    // 主线程反复重建：每次都换基座文件、撤掉增量和进度文件，再追加一批让增量重新出现。
+    for _ in 0..150 {
+        let batch: Vec<UniqueIndexEntry> = (10..40).map(|v| entry(v, v as u64)).collect();
+        assert!(manager.append_unique_index_entries("db", "t", "uk", batch)?);
+        let mut build = manager.unique_index_stream_begin("db", "t", "uk")?;
+        for value in 0..40 {
+            manager.unique_index_stream_push(&mut build, entry(value, value as u64))?;
+        }
+        let prepared =
+            manager.unique_index_stream_prepare("db", "t", "uk", &["value".into()], build)?;
+        manager.unique_index_stream_publish("db", "t", "uk", prepared)?;
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for loader in loaders {
+        loader.join().unwrap();
+    }
+    let failures = failures.lock().unwrap();
+    assert!(
+        failures.is_empty(),
+        "{} loads failed, first: {}",
+        failures.len(),
+        failures.first().unwrap_or(&"none".to_string())
     );
     Ok(())
 }

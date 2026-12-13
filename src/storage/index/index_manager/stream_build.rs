@@ -307,18 +307,25 @@ impl IndexManager {
         }
         let dir = self.unique_index_dir(db, table);
         let data_path = dir.join(format!("{}.keys.tbi", sanitize_file_component(index_name)));
-        std::fs::rename(&prepared.tmp, &data_path)?;
-        let base = sanitize_file_component(index_name);
-        for suffix in ["delta.tbi", "progress.tbi", "invalid"] {
-            let _ = std::fs::remove_file(dir.join(format!("{}.{}", base, suffix)));
+        {
+            // 和加载互斥（见 `IndexManager::index_files`）：下面要撤掉增量与进度文件。
+            let _publishing = self
+                .index_files
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::fs::rename(&prepared.tmp, &data_path)?;
+            let base = sanitize_file_component(index_name);
+            for suffix in ["delta.tbi", "progress.tbi", "invalid"] {
+                let _ = std::fs::remove_file(dir.join(format!("{}.{}", base, suffix)));
+            }
+            self.unique_indexes.write().unwrap().insert(
+                unique_index_key(db, table, index_name),
+                Arc::new(UniqueIndexState::new(
+                    prepared.base,
+                    UniqueIndexDeltaState::default(),
+                )),
+            );
         }
-        self.unique_indexes.write().unwrap().insert(
-            unique_index_key(db, table, index_name),
-            Arc::new(UniqueIndexState::new(
-                prepared.base,
-                UniqueIndexDeltaState::default(),
-            )),
-        );
         // Keep the scratch owner alive until after the swap. Its Drop removes
         // the now-empty run directory and never touches the renamed base.
         drop(prepared.runs);
