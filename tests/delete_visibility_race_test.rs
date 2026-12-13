@@ -44,6 +44,16 @@ fn a_concurrent_reader_never_sees_a_deleted_or_replaced_row_again() {
     const ROWS: u64 = 50_000;
     const ROUNDS: u64 = 20;
 
+    // 失败时把错误日志带出来：段被隔离时，这里留下的是最初那个错误，测试断言里
+    // 看到的「找不到文件」只是隔离之后的后果。
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("error")),
+        )
+        .with_test_writer()
+        .try_init();
+
     let dir = tempfile::tempdir().unwrap();
     let engine = Arc::new(Engine::new(dir.path(), "main").unwrap());
     let mut session = Session::new("root".to_string(), "main".to_string());

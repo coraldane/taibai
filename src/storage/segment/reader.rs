@@ -213,7 +213,7 @@ impl SegmentReader {
             .parent()
             .map_or(0, crate::storage::deletion_vector::stamp_tick);
         let mut tmp_file = file;
-        let header_buf = crate::storage::deletion_vector::read_header(path)?;
+        let header_buf = crate::storage::deletion_vector::read_header(&mut tmp_file, path)?;
         let hdr_magic = u32::from_le_bytes(header_buf[0..4].try_into().unwrap());
         let hdr_version = u32::from_le_bytes(header_buf[4..8].try_into().unwrap());
         if hdr_magic != SEGMENT_MAGIC {

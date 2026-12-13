@@ -981,8 +981,17 @@ impl SegmentManager {
     /// discovery simply stops seeing the file. Without this, ONE bad segment
     /// poisoned EVERY query (and DELETE) against the table with opaque
     /// decode errors — the 2026-11-07 `t_theme_snapshot` outage.
+    ///
+    /// An I/O error is not evidence of corruption: the file being locked by
+    /// another program, mid-replacement, or on a late mount says nothing
+    /// about its bytes. Quarantining on one took a healthy segment out of
+    /// every later query until someone noticed the renamed file, so those
+    /// errors are returned as they are and the next open simply retries.
     fn quarantine_on_permanent_open_error(&self, path: &Path, err: TaibaiError) -> TaibaiError {
-        if is_transient_footer_error(&err) || self.is_mutable_segment_path(path) {
+        if is_transient_footer_error(&err)
+            || matches!(err, TaibaiError::Io(_))
+            || self.is_mutable_segment_path(path)
+        {
             return err;
         }
         let name = path
@@ -2713,5 +2722,63 @@ mod mutable_cache_budget_tests {
     fn used_bytes_saturate_instead_of_overflowing() {
         // A wrapping add would compute u64::MAX + 1 == 0 and wrongly accept.
         assert!(needs_eviction(1, u64::MAX, 1, 4, 100));
+    }
+}
+
+#[cfg(test)]
+mod segment_quarantine_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{SegmentManager, TaibaiError};
+
+    /// 一个不在任何活跃写入里的段文件：段管理器不认识它，按已封口的段处理。
+    fn sealed_segment(dir: &Path) -> PathBuf {
+        let table_dir = dir.join("main").join("t");
+        std::fs::create_dir_all(&table_dir).unwrap();
+        let path = table_dir.join("seg_00001.dat");
+        std::fs::write(&path, [7u8; 64]).unwrap();
+        path
+    }
+
+    fn quarantined_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir.join("main").join("t"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains(".corrupt-"))
+            .collect()
+    }
+
+    #[test]
+    fn an_io_error_on_open_leaves_a_healthy_segment_where_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sealed_segment(dir.path());
+        let mgr = SegmentManager::new(dir.path()).unwrap();
+
+        let returned = mgr.quarantine_on_permanent_open_error(
+            &path,
+            TaibaiError::Io(std::io::Error::other("file is locked by another process")),
+        );
+
+        assert!(
+            matches!(returned, TaibaiError::Io(ref error) if error.to_string() == "file is locked by another process"),
+            "the I/O error must come back unchanged, got {returned:?}"
+        );
+        assert!(path.exists());
+        assert!(quarantined_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_decode_error_on_open_still_quarantines_the_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sealed_segment(dir.path());
+        let mgr = SegmentManager::new(dir.path()).unwrap();
+
+        let _ = mgr.quarantine_on_permanent_open_error(
+            &path,
+            TaibaiError::Storage("bad scalar tag: 0".into()),
+        );
+
+        assert!(!path.exists());
+        assert_eq!(quarantined_files(dir.path()).len(), 1);
     }
 }

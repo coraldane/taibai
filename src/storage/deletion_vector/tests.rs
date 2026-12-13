@@ -26,6 +26,12 @@ fn segment(table_dir: &Path, name: &str, id: Uuid) -> PathBuf {
     path
 }
 
+/// 此刻段头里的 ID。
+fn header_id(path: &Path) -> Uuid {
+    let mut file = std::fs::File::open(path).unwrap();
+    decode_segment_id(&read_header(&mut file, path).unwrap())
+}
+
 /// `rows` 行、其中 `deleted` 已在 footer 里标删的位图。
 fn footer(deleted: &[u64], rows: u64) -> Vec<u8> {
     let mut bitmap = vec![0u8; rows.div_ceil(8) as usize];
@@ -682,14 +688,14 @@ fn a_view_of_a_legacy_segment_goes_stale_the_moment_the_segment_is_stamped() {
     let path = segment(dir.path(), "seg_00001.dat", Uuid::nil());
     // 打开一个旧段的读视图：先记序号，再读段头。
     let tick = stamp_tick(dir.path());
-    assert!(decode_segment_id(&read_header(&path).unwrap()).is_nil());
+    assert!(header_id(&path).is_nil());
     assert!(view_is_current(&path, Uuid::nil(), tick, None));
 
     let id = ensure_segment_id(&path).unwrap();
     // 补写之后，补写之前打开的视图不能再当新鲜的：之后登记的向量它永远对不上。
     assert!(!view_is_current(&path, Uuid::nil(), tick, None));
     // 补写之后打开的读到的是补写的 ID，从一开始就不是旧段视图。
-    assert!(!decode_segment_id(&read_header(&path).unwrap()).is_nil());
+    assert!(!header_id(&path).is_nil());
     // 有真 ID 的视图按向量比对，和序号无关。
     assert!(view_is_current(&path, id, tick, None));
     publish_rows(&[(path.clone(), 8, footer(&[3], 8))], &StatementKind::Final);
@@ -711,7 +717,11 @@ fn reading_a_header_waits_for_a_stamp_that_is_under_way() {
     let (done, result) = std::sync::mpsc::channel();
     let reader_path = path.clone();
     std::thread::spawn(move || {
-        let _ = done.send(read_header(&reader_path).map(|header| decode_segment_id(&header)));
+        let read = (|| {
+            let mut file = std::fs::File::open(&reader_path)?;
+            read_header(&mut file, &reader_path).map(|header| decode_segment_id(&header))
+        })();
+        let _ = done.send(read);
     });
     // 补写还没放锁：读段头的不能读到，读到就可能是写到一半的 ID。
     assert!(result

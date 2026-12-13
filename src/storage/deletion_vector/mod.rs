@@ -169,21 +169,29 @@ impl StatementKind {
 // ---------------------------------------------------------------------------
 
 /// 读段头，读的是这张表段头门的读锁：有人正在给这个段补写 ID（持写锁）时就等它写完，
-/// 读到的 ID 不会是写到一半的。
-pub(crate) fn read_header(path: &Path) -> Result<[u8; SEGMENT_HEADER_BYTES]> {
+/// 读到的 ID 不会是写到一半的。`file` 是调用方已经打开的这个段文件：不按路径再开一次，
+/// 免得两次打开之间文件正被替换。
+pub(crate) fn read_header(
+    file: &mut std::fs::File,
+    path: &Path,
+) -> Result<[u8; SEGMENT_HEADER_BYTES]> {
     let table = table_store_create(&table_dir_of(path)?);
     let _gate = table
         .header_gate
         .read()
         .unwrap_or_else(|error| error.into_inner());
-    read_header_unlocked(path)
+    read_header_unlocked(file, path)
 }
 
 /// 同 [`read_header`]，但不带门：调用方自己持着这张表的段头门。
-fn read_header_unlocked(path: &Path) -> Result<[u8; SEGMENT_HEADER_BYTES]> {
-    use std::io::Read;
+fn read_header_unlocked(
+    file: &mut std::fs::File,
+    path: &Path,
+) -> Result<[u8; SEGMENT_HEADER_BYTES]> {
+    use std::io::{Read, Seek, SeekFrom};
     let mut header = [0u8; SEGMENT_HEADER_BYTES];
-    std::fs::File::open(path)?.read_exact(&mut header)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut header)?;
     let magic = u32::from_le_bytes(header[0..4].try_into().unwrap());
     if magic != crate::storage::segment::SEGMENT_MAGIC {
         return Err(TaibaiError::Storage(format!(
@@ -203,7 +211,8 @@ pub fn decode_segment_id(header: &[u8]) -> Uuid {
 
 /// 段的 ID；从未被删过行的旧段返回 nil。
 pub(crate) fn segment_id(path: &Path) -> Result<Uuid> {
-    Ok(decode_segment_id(&read_header(path)?))
+    let mut file = std::fs::File::open(path)?;
+    Ok(decode_segment_id(&read_header(&mut file, path)?))
 }
 
 /// 段的 ID；升级前落盘的旧段（段头 ID 全零）在这里就地补写一个。
@@ -217,7 +226,8 @@ pub(crate) fn ensure_segment_id(path: &Path) -> Result<Uuid> {
         .header_gate
         .write()
         .unwrap_or_else(|error| error.into_inner());
-    let existing = decode_segment_id(&read_header_unlocked(path)?);
+    let mut file = std::fs::File::open(path)?;
+    let existing = decode_segment_id(&read_header_unlocked(&mut file, path)?);
     if !existing.is_nil() {
         return Ok(existing);
     }
