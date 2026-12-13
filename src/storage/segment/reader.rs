@@ -75,6 +75,8 @@ pub struct SegmentReader {
     /// 上面的删除视图合成时所用的向量。进读缓存之前、以及每次命中缓存时，拿它和此刻
     /// 登记的向量比对（指针相等），被换掉过的就是旧视图。
     deletion_vector: Option<Arc<crate::storage::deletion_vector::DeletionVector>>,
+    /// 读段头之前记下的这张表补写序号，见 `deletion_vector::view_is_current`。
+    view_tick: u64,
     /// Uncommitted-transaction delete view, set only on scan-side reader
     /// instances opened for a transaction that ran deferred DML (never on
     /// the shared cached readers). When present, every delete lookup answers
@@ -205,10 +207,13 @@ impl SegmentReader {
             )));
         }
 
+        // 先记序号再读段头：段头 ID 还是全零的旧段，读完之后要是被补写了 ID，序号对不上，
+        // 这个视图就不会再被当成新鲜的。
+        let view_tick = path
+            .parent()
+            .map_or(0, crate::storage::deletion_vector::stamp_tick);
         let mut tmp_file = file;
-        tmp_file.seek(SeekFrom::Start(0))?;
-        let mut header_buf = [0u8; SEGMENT_HEADER_SIZE];
-        tmp_file.read_exact(&mut header_buf)?;
+        let header_buf = crate::storage::deletion_vector::read_header(path)?;
         let hdr_magic = u32::from_le_bytes(header_buf[0..4].try_into().unwrap());
         let hdr_version = u32::from_le_bytes(header_buf[4..8].try_into().unwrap());
         if hdr_magic != SEGMENT_MAGIC {
@@ -304,6 +309,7 @@ impl SegmentReader {
             segment_id,
             deletion_overlay: None,
             deletion_vector: None,
+            view_tick,
             txn_delete_overlay: None,
         };
         reader.attach_deletion_vector();
@@ -329,10 +335,12 @@ impl SegmentReader {
         self.deletion_vector = Some(vector);
     }
 
-    /// 这个读视图的删除状态是不是就是此刻登记的向量（没有向量、也从没钉过一个，也算）。
+    /// 这个读视图的删除状态是不是就是此刻登记的（没有向量、也从没钉过一个，也算）。
     pub(crate) fn deletion_is_current(&self) -> bool {
-        crate::storage::deletion_vector::same_vector(
-            crate::storage::deletion_vector::lookup(&self.path, self.segment_id).as_ref(),
+        crate::storage::deletion_vector::view_is_current(
+            &self.path,
+            self.segment_id,
+            self.view_tick,
             self.deletion_vector.as_ref(),
         )
     }
@@ -348,6 +356,7 @@ impl SegmentReader {
             segment_id: self.segment_id,
             deletion_overlay: None,
             deletion_vector: None,
+            view_tick: self.view_tick,
             txn_delete_overlay: None,
         }
     }

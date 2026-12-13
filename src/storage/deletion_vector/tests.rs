@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use super::{
-    diff, ensure_segment_id, forget_table, inspect_log, load_table, lookup, publish, rename_table,
-    retire, segment_id, set_checkpoint_min_bytes_for_tests, settle, table_store, Publication,
-    StatementKind, SEGMENT_HEADER_BYTES, SEGMENT_ID_OFFSET,
+    decode_segment_id, diff, ensure_segment_id, forget_table, inspect_log, load_table, lookup,
+    publish, stamp_tick, read_header, rename_table, retire, segment_id,
+    set_checkpoint_min_bytes_for_tests, settle, table_store, table_store_create, view_is_current,
+    Publication, StatementKind, SEGMENT_HEADER_BYTES, SEGMENT_ID_OFFSET,
 };
 use crate::storage::deletion_vector::vector::runs_of;
 use crate::storage::deletion_vector::{
@@ -673,6 +674,58 @@ fn legacy_segment_gets_an_id_stamped_only_on_demand() {
     // 已有的 ID 不会被改写。
     assert_eq!(ensure_segment_id(&path).unwrap(), id);
     assert!(lookup(&path, id).is_none());
+}
+
+#[test]
+fn a_view_of_a_legacy_segment_goes_stale_the_moment_the_segment_is_stamped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = segment(dir.path(), "seg_00001.dat", Uuid::nil());
+    // 打开一个旧段的读视图：先记序号，再读段头。
+    let tick = stamp_tick(dir.path());
+    assert!(decode_segment_id(&read_header(&path).unwrap()).is_nil());
+    assert!(view_is_current(&path, Uuid::nil(), tick, None));
+
+    let id = ensure_segment_id(&path).unwrap();
+    // 补写之后，补写之前打开的视图不能再当新鲜的：之后登记的向量它永远对不上。
+    assert!(!view_is_current(&path, Uuid::nil(), tick, None));
+    // 补写之后打开的读到的是补写的 ID，从一开始就不是旧段视图。
+    assert!(!decode_segment_id(&read_header(&path).unwrap()).is_nil());
+    // 有真 ID 的视图按向量比对，和序号无关。
+    assert!(view_is_current(&path, id, tick, None));
+    publish_rows(&[(path.clone(), 8, footer(&[3], 8))], &StatementKind::Final);
+    assert!(!view_is_current(&path, id, tick, None));
+    let vector = lookup(&path, id).unwrap();
+    assert!(view_is_current(&path, id, tick, Some(&vector)));
+    forget_table(dir.path());
+}
+
+#[test]
+fn reading_a_header_waits_for_a_stamp_that_is_under_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = segment(dir.path(), "seg_00001.dat", Uuid::nil());
+    let table = table_store_create(dir.path());
+    let stamp = table
+        .header_gate
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    let (done, result) = std::sync::mpsc::channel();
+    let reader_path = path.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(read_header(&reader_path).map(|header| decode_segment_id(&header)));
+    });
+    // 补写还没放锁：读段头的不能读到，读到就可能是写到一半的 ID。
+    assert!(result
+        .recv_timeout(std::time::Duration::from_millis(50))
+        .is_err());
+    drop(stamp);
+    assert_eq!(
+        result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap(),
+        Uuid::nil()
+    );
+    forget_table(dir.path());
 }
 
 #[test]

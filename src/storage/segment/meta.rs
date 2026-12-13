@@ -52,6 +52,8 @@ pub struct SegmentMetaSnapshot {
     /// 段管理器拿着它们判断这份快照旧了没有，没旧就只把行数换新，不重读 footer。
     segment_id: uuid::Uuid,
     deletion_vector: Option<std::sync::Arc<crate::storage::deletion_vector::DeletionVector>>,
+    /// 读段头之前记下的这张表补写序号，见 `deletion_vector::view_is_current`。
+    view_tick: u64,
     /// Resident index: schema, segment zone maps, and 12 bytes per row group
     /// (a `u32` footer offset and a `u64` row count). Row-group records —
     /// per-column sizes, zone maps, CRCs, sums — are decoded from `footer` on
@@ -79,8 +81,10 @@ impl SegmentMetaSnapshot {
 
     /// 这份快照的删除行数是不是还是这个段此刻的：期间没有发布过新的删除向量。
     pub(crate) fn deletion_is_current(&self, segment_path: &Path) -> bool {
-        crate::storage::deletion_vector::same_vector(
-            crate::storage::deletion_vector::lookup(segment_path, self.segment_id).as_ref(),
+        crate::storage::deletion_vector::view_is_current(
+            segment_path,
+            self.segment_id,
+            self.view_tick,
             self.deletion_vector.as_ref(),
         )
     }
@@ -199,6 +203,10 @@ pub fn read_embedded_footer(segment_path: &Path) -> Result<SidecarFooter> {
 }
 
 pub fn read_embedded_segment_meta(segment_path: &Path) -> Result<SegmentMetaSnapshot> {
+    // 先记序号再读段头，理由同 `SegmentReader::open_inner`。
+    let view_tick = segment_path
+        .parent()
+        .map_or(0, crate::storage::deletion_vector::stamp_tick);
     let mut snapshot = segment_meta_snapshot(read_embedded_footer(segment_path)?)?;
     // 删除向量叠进删除行数：调用方拿到的就是一个 reader 此刻会报的数字。
     let deletion = crate::storage::deletion_vector::visible_deletion(
@@ -210,6 +218,7 @@ pub fn read_embedded_segment_meta(segment_path: &Path) -> Result<SegmentMetaSnap
     snapshot.deleted_row_count = deletion.deleted;
     snapshot.segment_id = deletion.segment_id;
     snapshot.deletion_vector = deletion.vector;
+    snapshot.view_tick = view_tick;
     Ok(snapshot)
 }
 
@@ -228,6 +237,7 @@ fn segment_meta_snapshot(source: SidecarFooter) -> Result<SegmentMetaSnapshot> {
         deleted_row_count,
         segment_id: uuid::Uuid::nil(),
         deletion_vector: None,
+        view_tick: 0,
         index,
         footer: source.footer.into(),
     })

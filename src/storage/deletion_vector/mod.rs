@@ -33,7 +33,6 @@ mod vector;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard};
 use uuid::Uuid;
@@ -79,6 +78,47 @@ fn checkpoint_limits() -> (u64, u64) {
 #[cfg(test)]
 pub(super) fn set_checkpoint_min_bytes_for_tests(bytes: u64) -> u64 {
     CHECKPOINT_MIN_OVERRIDE.swap(bytes, Ordering::Relaxed)
+}
+
+/// 这张表到目前为止补写过多少次段 ID（还没有登记在册的存储就返回 0）。
+///
+/// 只为升级前落盘的旧段服务：旧段的段头 ID 是全零，第一次对它删行时才补写（见
+/// [`ensure_segment_id`]）。读视图在读段头之前记下这个序号，之后拿 [`view_is_current`]
+/// 判断自己旧没旧。
+pub(crate) fn stamp_tick(table_dir: &Path) -> u64 {
+    table_store(table_dir).map_or(0, |table| {
+        table.stamp_tick.load(Ordering::Acquire)
+    })
+}
+
+/// 一个读视图的删除状态是不是就是此刻登记的。`stamp_tick` 是视图读段头之前记下的补写序号。
+///
+/// 段 ID 是全零的视图（升级前落盘、还没被删过行的旧段）只认序号：序号没变，说明它的
+/// 段头从打开到现在没被补写过。只比对向量在这里不管用——补写之后向量按新 ID 登记，
+/// 这个视图查全零 ID 永远查不到，查到的空和它手里的空正好相等，它却会一直按「没有
+/// 删除」读下去。
+///
+/// 有段 ID 的视图只认向量：已发布的向量不会被改动，只会被换成另一个对象，指针相同
+/// 就是同一个状态（见 [`same_vector`]）。
+pub(crate) fn view_is_current(
+    segment_path: &Path,
+    segment_id: Uuid,
+    stamp_tick: u64,
+    vector: Option<&Arc<DeletionVector>>,
+) -> bool {
+    let Some(table) = table_dir_of(segment_path).ok().and_then(|dir| table_store(&dir)) else {
+        return stamp_tick == 0 && vector.is_none();
+    };
+    if segment_id.is_nil() {
+        return table.stamp_tick.load(Ordering::Acquire) == stamp_tick;
+    }
+    let registered = table
+        .vectors
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&segment_id)
+        .cloned();
+    same_vector(registered.as_ref(), vector)
 }
 
 /// 两份引用指向的是不是同一个登记在册的向量（都是空也算相同）。读缓存拿它判断手里的
@@ -128,7 +168,19 @@ impl StatementKind {
 // 段 ID
 // ---------------------------------------------------------------------------
 
-fn read_header(path: &Path) -> Result<[u8; SEGMENT_HEADER_BYTES]> {
+/// 读段头，读的是这张表段头门的读锁：有人正在给这个段补写 ID（持写锁）时就等它写完，
+/// 读到的 ID 不会是写到一半的。
+pub(crate) fn read_header(path: &Path) -> Result<[u8; SEGMENT_HEADER_BYTES]> {
+    let table = table_store_create(&table_dir_of(path)?);
+    let _gate = table
+        .header_gate
+        .read()
+        .unwrap_or_else(|error| error.into_inner());
+    read_header_unlocked(path)
+}
+
+/// 同 [`read_header`]，但不带门：调用方自己持着这张表的段头门。
+fn read_header_unlocked(path: &Path) -> Result<[u8; SEGMENT_HEADER_BYTES]> {
     use std::io::Read;
     let mut header = [0u8; SEGMENT_HEADER_BYTES];
     std::fs::File::open(path)?.read_exact(&mut header)?;
@@ -154,10 +206,18 @@ pub(crate) fn segment_id(path: &Path) -> Result<Uuid> {
     Ok(decode_segment_id(&read_header(path)?))
 }
 
-/// 段的 ID；旧段（段头 ID 为零）在这一刻原地补写一个。
+/// 段的 ID；升级前落盘的旧段（段头 ID 全零）在这里就地补写一个。
+///
+/// 补写持这张表段头门的写锁。读段头的要么排在它前面（读到的还是全零：补写序号在放锁
+/// 之前已经加过一，这个视图从此算旧的，见 [`view_is_current`]），要么排在后面（读到的是
+/// 完整的新 ID）。
 pub(crate) fn ensure_segment_id(path: &Path) -> Result<Uuid> {
-    let header = read_header(path)?;
-    let existing = decode_segment_id(&header);
+    let table = table_store_create(&table_dir_of(path)?);
+    let _gate = table
+        .header_gate
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    let existing = decode_segment_id(&read_header_unlocked(path)?);
     if !existing.is_nil() {
         return Ok(existing);
     }
@@ -167,6 +227,7 @@ pub(crate) fn ensure_segment_id(path: &Path) -> Result<Uuid> {
     file.seek(SeekFrom::Start(SEGMENT_ID_OFFSET as u64))?;
     file.write_all(fresh.as_bytes())?;
     file.sync_data()?;
+    table.stamp_tick.fetch_add(1, Ordering::Release);
     tracing::info!(segment = %path.display(), "stamped a segment id on a legacy segment");
     Ok(fresh)
 }
@@ -190,6 +251,11 @@ struct TableDeletions {
     log_path: PathBuf,
     vectors: Arc<RwLock<HashMap<Uuid, Arc<DeletionVector>>>>,
     state: Arc<RwLock<TableState>>,
+    /// 这张表补写过多少次段 ID：每给一个旧段补写一次加一。段头 ID 还是全零的读视图
+    /// 拿它判断自己旧没旧，见 [`view_is_current`]。
+    stamp_tick: Arc<AtomicU64>,
+    /// 段头的读写门：补写段 ID 在写锁里做，读段头在读锁里做。
+    header_gate: Arc<RwLock<()>>,
 }
 
 #[derive(Default)]
@@ -269,6 +335,8 @@ fn table_store_create(table_dir: &Path) -> Arc<TableDeletions> {
         dir,
         vectors: Arc::new(RwLock::new(HashMap::new())),
         state: Arc::new(RwLock::new(TableState::default())),
+        stamp_tick: Arc::new(AtomicU64::new(0)),
+        header_gate: Arc::new(RwLock::new(())),
     });
     let mut registry = lock_registry();
     Arc::clone(
@@ -798,6 +866,8 @@ pub(crate) fn rename_table(old_dir: &Path, new_dir: &Path) {
         log_path: new_dir.join(DIR_NAME).join(LOG_FILE),
         vectors: Arc::clone(&table.vectors),
         state: Arc::clone(&table.state),
+        stamp_tick: Arc::clone(&table.stamp_tick),
+        header_gate: Arc::clone(&table.header_gate),
     };
     {
         let mut state = lock_state(&moved);
@@ -1020,6 +1090,8 @@ pub(crate) fn load_table(table_dir: &Path) -> Result<()> {
             statements: BTreeMap::new(),
             appended_since_checkpoint: 0,
         })),
+        stamp_tick: Arc::new(AtomicU64::new(0)),
+        header_gate: Arc::new(RwLock::new(())),
     });
     lock_registry()
         .tables

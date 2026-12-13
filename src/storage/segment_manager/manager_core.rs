@@ -1035,12 +1035,18 @@ impl SegmentManager {
                 .map(|(reader, _)| reader.clone());
             if let Some(reader) = cached {
                 if !self.mutable_segment_has_pending_writes(path) {
+                    if reader.deletion_is_current() {
+                        return Ok(reader);
+                    }
                     // The file did not change; only the delete state may
-                    // have, and then the sibling view carries the new one.
-                    return Ok(match reader.deletion_is_current() {
-                        true => reader,
-                        false => std::sync::Arc::new(reader.with_current_deletion_vector()),
-                    });
+                    // have, and then the sibling view carries the new one —
+                    // unless this is a legacy view: it still holds the all-zero
+                    // id from before the file was stamped, so it is dropped
+                    // and the reopen below reads the real id.
+                    if !reader.segment_id().is_nil() {
+                        return Ok(std::sync::Arc::new(reader.with_current_deletion_vector()));
+                    }
+                    self.mutable_reader_cache.lock().unwrap().remove(path);
                 }
             }
             self.invalidate_reader(path);
@@ -1085,11 +1091,19 @@ impl SegmentManager {
                 if reader.deletion_is_current() {
                     return Ok(reader);
                 }
-                // The file did not change; a newer deletion vector did. Swap
-                // the cached reader for its sibling instead of re-reading.
-                cache.replace(path, SegmentReader::with_current_deletion_vector);
-                if let Some(reader) = cache.get(path) {
-                    return Ok(reader);
+                if reader.segment_id().is_nil() {
+                    // A legacy view from before the file was stamped: the id
+                    // it holds is void, there is nothing to swap. The reopen
+                    // below reads the real one.
+                    cache.invalidate(path);
+                } else {
+                    // The file did not change; a newer deletion vector did.
+                    // Swap the cached reader for its sibling instead of
+                    // re-reading.
+                    cache.replace(path, SegmentReader::with_current_deletion_vector);
+                    if let Some(reader) = cache.get(path) {
+                        return Ok(reader);
+                    }
                 }
             }
         }

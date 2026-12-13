@@ -152,6 +152,10 @@ name = "segment_sidecar_meta_test"
 path = "tests/segment_sidecar_meta_test.rs"
 
 [[test]]
+name = "delete_visibility_race_test"
+path = "tests/delete_visibility_race_test.rs"
+
+[[test]]
 name = "update_test"
 path = "tests/update_test.rs"
 

@@ -4,6 +4,7 @@ use taibai::protocol::types::DataType;
 use taibai::storage::segment::meta::{
     append_sidecar_footer, compact_sidecar_footer_if_needed, remove_sidecar_meta, sidecar_meta_path,
 };
+use taibai::storage::segment::constants::SEGMENT_ID_OFFSET;
 use taibai::storage::segment::{encode_segment_footer, SegmentReader, SegmentWriter};
 use taibai::storage::segment_manager::{SegmentConfig, SegmentManager};
 use taibai::types::batch::{ColumnDef, RecordBatch, Schema};
@@ -283,6 +284,118 @@ fn delete_publish_refreshes_cached_views_without_dropping_them() {
     assert_eq!(reader_after.deleted_row_count(), 1);
     assert!(reader_after.is_row_deleted(0));
     assert!(!sidecar_meta_path(&segment).exists());
+}
+
+/// 把段头的 ID 抹成全零：升级前落盘的段就是这个样子。
+fn make_legacy(segment: &std::path::Path) {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(segment)
+        .unwrap();
+    file.seek(SeekFrom::Start(SEGMENT_ID_OFFSET as u64)).unwrap();
+    file.write_all(&[0u8; 16]).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[test]
+fn a_cached_legacy_view_is_reopened_once_its_segment_gets_an_id() {
+    let dir = TempDir::new().unwrap();
+    let mgr = SegmentManager::with_config(
+        dir.path(),
+        SegmentConfig {
+            min_segment_size: 1,
+            max_segment_size: 1024 * 1024,
+            row_group_target_rows: 131_072,
+        },
+    )
+    .unwrap();
+
+    mgr.bulk_insert_batch("main", "t", batch(1, 3)).unwrap();
+    mgr.flush_all_active().unwrap();
+    let segment = SegmentManager::discover_segments(&dir.path().join("main").join("t"))
+        .unwrap()
+        .remove(0);
+    make_legacy(&segment);
+
+    // 旧段的读视图和元数据快照（全零 ID）照常进缓存。
+    let legacy = mgr.open_reader_cached(&segment).unwrap();
+    assert!(legacy.segment_id().is_nil());
+    assert!(Arc::ptr_eq(
+        &legacy,
+        &mgr.open_reader_cached(&segment).unwrap()
+    ));
+    let meta_before = mgr.segment_meta(&segment).unwrap().unwrap();
+
+    // 一条净变化为空的删除语句：文件补上了 ID，但没有任何向量切换，缓存不会被主动刷新。
+    mgr.publish_deletes(
+        &[taibai::storage::segment_manager::DeleteTarget {
+            path: segment.clone(),
+            bitmap: Vec::new(),
+        }],
+        &taibai::storage::deletion_vector::StatementKind::Final,
+    )
+    .unwrap();
+
+    // 已经发出去的视图不受影响；新开的不再用它，读的是补写之后的 ID。
+    assert!(legacy.segment_id().is_nil());
+    let stamped = mgr.open_reader_cached(&segment).unwrap();
+    assert!(!stamped.segment_id().is_nil());
+    assert!(!Arc::ptr_eq(&legacy, &stamped));
+    assert!(!Arc::ptr_eq(
+        &meta_before,
+        &mgr.segment_meta(&segment).unwrap().unwrap()
+    ));
+
+    // 登记在补写 ID 下的删除，只有带真 ID 的视图看得到。
+    mgr.publish_deletes(
+        &[taibai::storage::segment_manager::DeleteTarget {
+            path: segment.clone(),
+            bitmap: [0b0000_0001].to_vec(),
+        }],
+        &taibai::storage::deletion_vector::StatementKind::Final,
+    )
+    .unwrap();
+    let after = mgr.open_reader_cached(&segment).unwrap();
+    assert_eq!(after.segment_id(), stamped.segment_id());
+    assert!(after.is_row_deleted(0));
+    assert_eq!(after.deleted_row_count(), 1);
+}
+
+#[test]
+fn a_cached_legacy_view_of_an_active_segment_is_reopened_after_the_stamp() {
+    let dir = TempDir::new().unwrap();
+    let mgr = SegmentManager::new(dir.path()).unwrap();
+
+    mgr.bulk_insert_batch("main", "t", batch(1, 3)).unwrap();
+    let segment = SegmentManager::discover_segments(&dir.path().join("main").join("t"))
+        .unwrap()
+        .remove(0);
+    make_legacy(&segment);
+
+    let legacy = mgr.open_reader_cached(&segment).unwrap();
+    assert!(legacy.segment_id().is_nil());
+    assert!(Arc::ptr_eq(
+        &legacy,
+        &mgr.open_reader_cached(&segment).unwrap()
+    ));
+
+    mgr.publish_deletes(
+        &[taibai::storage::segment_manager::DeleteTarget {
+            path: segment.clone(),
+            bitmap: Vec::new(),
+        }],
+        &taibai::storage::deletion_vector::StatementKind::Final,
+    )
+    .unwrap();
+
+    let stamped = mgr.open_reader_cached(&segment).unwrap();
+    assert!(!stamped.segment_id().is_nil());
+    assert_eq!(stamped.row_count(), 3);
+    assert!(Arc::ptr_eq(
+        &stamped,
+        &mgr.open_reader_cached(&segment).unwrap()
+    ));
 }
 
 #[test]
