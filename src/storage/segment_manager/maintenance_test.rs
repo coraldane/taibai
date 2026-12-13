@@ -22,7 +22,15 @@ fn write_segment(path: &Path) -> Result<()> {
 }
 
 fn fully_delete(manager: &SegmentManager, path: &Path) -> Result<()> {
-    manager.rewrite_delete_footer(path, &[0b11], 2)
+    manager
+        .publish_deletes(
+            &[crate::storage::segment_manager::DeleteTarget {
+                path: path.to_path_buf(),
+                bitmap: vec![0b11],
+            }],
+            &crate::storage::deletion_vector::StatementKind::Final,
+        )
+        .map(|_| ())
 }
 
 #[test]

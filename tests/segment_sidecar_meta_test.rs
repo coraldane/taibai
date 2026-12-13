@@ -249,7 +249,7 @@ fn sealed_segment_metadata_is_cached_without_sidecar() {
 }
 
 #[test]
-fn sealed_metadata_cache_is_invalidated_by_delete_rewrite() {
+fn delete_publish_refreshes_cached_views_without_dropping_them() {
     let dir = TempDir::new().unwrap();
     let mgr = SegmentManager::with_config(
         dir.path(),
@@ -267,18 +267,26 @@ fn sealed_metadata_cache_is_invalidated_by_delete_rewrite() {
         .unwrap()
         .remove(0);
     let before = mgr.segment_meta(&segment).unwrap().unwrap();
+    let reader_before = mgr.open_reader_cached(&segment).unwrap();
+    assert_eq!(reader_before.deleted_row_count(), 0);
 
-    mgr.rewrite_delete_footer(&segment, &[0b0000_0001], 1)
+    mgr.publish_deletes(&[taibai::storage::segment_manager::DeleteTarget { path: segment.clone(), bitmap: [0b0000_0001].to_vec() }], &taibai::storage::deletion_vector::StatementKind::Final)
         .unwrap();
 
     let after = mgr.segment_meta(&segment).unwrap().unwrap();
     assert!(!Arc::ptr_eq(&before, &after));
     assert_eq!(after.deleted_row_count, 1);
+    // 已经发出去的快照和 reader 继续看它们拿到时的状态。
+    assert_eq!(before.deleted_row_count, 0);
+    assert_eq!(reader_before.deleted_row_count(), 0);
+    let reader_after = mgr.open_reader_cached(&segment).unwrap();
+    assert_eq!(reader_after.deleted_row_count(), 1);
+    assert!(reader_after.is_row_deleted(0));
     assert!(!sidecar_meta_path(&segment).exists());
 }
 
 #[test]
-fn delete_footer_rewrite_updates_sidecar_footer() {
+fn delete_on_an_active_segment_reaches_its_reader() {
     let dir = TempDir::new().unwrap();
     let mgr = SegmentManager::new(dir.path()).unwrap();
 
@@ -288,7 +296,7 @@ fn delete_footer_rewrite_updates_sidecar_footer() {
     let segments = SegmentManager::discover_segments(&table_dir).unwrap();
     let seg_path = &segments[0];
 
-    mgr.rewrite_delete_footer(seg_path, &[0b0000_0001], 1)
+    mgr.publish_deletes(&[taibai::storage::segment_manager::DeleteTarget { path: seg_path.clone(), bitmap: [0b0000_0001].to_vec() }], &taibai::storage::deletion_vector::StatementKind::Final)
         .unwrap();
 
     let reader = SegmentReader::open(seg_path).unwrap();

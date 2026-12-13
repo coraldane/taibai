@@ -88,6 +88,17 @@ impl<K: Eq + Hash + Clone, V> ByteLru<K, V> {
         true
     }
 
+    /// Swap the value cached under `key` for `refresh` applied to it,
+    /// keeping its charge and its place in the recency order. Returns
+    /// `false` when nothing is cached under `key`.
+    pub(super) fn replace(&mut self, key: &K, refresh: impl FnOnce(&V) -> V) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        entry.value = refresh(&entry.value);
+        true
+    }
+
     /// Drop `key`; returns whether it was present.
     pub(super) fn invalidate(&mut self, key: &K) -> bool {
         match self.entries.remove(key) {

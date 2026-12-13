@@ -589,11 +589,10 @@ fn fast_insert_falls_back_for_quoted_table_names() -> Result<()> {
     Ok(())
 }
 
-/// P3 (UPDATE crash window): a successful UPDATE leaves no pending statement
-/// journal — the deferred `.del` files are cleared once the image commit is
-/// durable.
+/// P3 (UPDATE crash window): a successful UPDATE settles its delete statement
+/// once the image commit is durable.
 #[test]
-fn update_clears_statement_journals_after_durable_commit() -> Result<()> {
+fn update_settles_its_delete_statement_after_durable_commit() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::new(dir.path(), "main")?;
     let mut session = session();
@@ -632,22 +631,17 @@ fn update_clears_statement_journals_after_durable_commit() -> Result<()> {
     );
     assert_eq!(value, 99);
 
-    let table_dir = engine.segment_mgr().table_dir("main", "t");
-    let leftover: Vec<_> = std::fs::read_dir(&table_dir)
-        .unwrap()
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.ends_with(".del"))
-        })
-        .collect();
-    assert!(
-        leftover.is_empty(),
-        "no statement journal may outlive the UPDATE"
+    assert_eq!(
+        unsettled_delete_statements(&engine, "main", "t"),
+        0,
+        "no delete statement may outlive the UPDATE"
     );
     Ok(())
+}
+
+/// Multi-leg delete statements of the table still waiting to be settled.
+fn unsettled_delete_statements(engine: &Engine, db: &str, table: &str) -> usize {
+    crate::storage::deletion_vector::unsettled_statements(&engine.segment_mgr().table_dir(db, table))
 }
 
 /// P3 (UPDATE crash window), roll-BACK: a crash after the tombstone fsync but
@@ -683,26 +677,21 @@ fn update_crash_between_footers_and_commit_rolls_back_on_restart() -> Result<()>
         .segment_mgr()
         .write_new_segment(&segment_path, schema, 2, &batch, 3)?;
 
-    // The crash window: the statement tombstoned rows 0..3 with a deferred
-    // journal, but its image memtable never reached a durable tail.
+    // The crash window: the statement published rows 0..3 as a provisional
+    // delete statement, but its image memtable never reached a durable tail.
     let reader = engine.segment_mgr().open_reader(&segment_path)?;
-    let bitmap = reader.delete_bitmap().to_vec();
-    let deleted = reader.deleted_row_count();
-    let full_bitmap = {
-        let mut bytes = vec![0u8; (reader.row_count().div_ceil(8)) as usize];
-        for row in 0..reader.row_count() {
-            let byte = (row / 8) as usize;
-            bytes[byte] |= 1u8 << (row % 8);
-        }
-        let _ = (bitmap, deleted);
-        bytes
-    };
-    crate::storage::segment::reader::SegmentReader::rewrite_footer_with_deletes(
-        &segment_path,
-        &full_bitmap,
-        4,
-        crate::storage::segment::reader::FooterRewriteMode::Deferred(vec![
-            crate::storage::segment::reader::ImageDurabilityCheck {
+    let mut full_bitmap = vec![0u8; (reader.row_count().div_ceil(8)) as usize];
+    for row in 0..reader.row_count() {
+        full_bitmap[(row / 8) as usize] |= 1u8 << (row % 8);
+    }
+    drop(reader);
+    engine.segment_mgr().publish_deletes(
+        &[crate::storage::segment_manager::DeleteTarget {
+            path: segment_path.clone(),
+            bitmap: full_bitmap,
+        }],
+        &crate::storage::deletion_vector::StatementKind::Provisional(vec![
+            crate::storage::deletion_vector::ImageDurabilityCheck {
                 memtable_id: uuid::Uuid::new_v4(),
                 partition: String::new(),
                 expected_rows: 4,
@@ -711,7 +700,7 @@ fn update_crash_between_footers_and_commit_rolls_back_on_restart() -> Result<()>
     )?;
     drop(engine);
 
-    // Restart: startup recovery must restore the pre-statement footer.
+    // Restart: replay must roll the statement back.
     let engine = Engine::new(dir.path(), "main")?;
     let mut session2 = session();
     let count = first_i64(
@@ -719,7 +708,7 @@ fn update_crash_between_footers_and_commit_rolls_back_on_restart() -> Result<()>
         0,
         0,
     );
-    assert_eq!(count, 4, "rows restored by journal rollback");
+    assert_eq!(count, 4, "rows restored by the rolled-back statement");
     for id in 1..=4i64 {
         let value = first_i64(
             engine.execute(&mut session2, &format!("SELECT v FROM t WHERE id = {}", id))?,
@@ -732,10 +721,10 @@ fn update_crash_between_footers_and_commit_rolls_back_on_restart() -> Result<()>
 }
 
 /// P3 (UPDATE crash window), roll-FORWARD: when the image watermark IS met
-/// (the commit was durable), recovery keeps the tombstoned footer and the
-/// committed images stay visible.
+/// (the commit was durable), replay keeps an unsettled delete statement and
+/// the committed images stay visible.
 #[test]
-fn update_journal_rolls_forward_when_images_durable() -> Result<()> {
+fn update_delete_statement_rolls_forward_when_images_durable() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::new(dir.path(), "main")?;
     let mut session1 = session();
@@ -763,8 +752,8 @@ fn update_journal_rolls_forward_when_images_durable() -> Result<()> {
         .segment_mgr()
         .write_new_segment(&segment_path, schema, 2, &batch, 3)?;
 
-    // A committed UPDATE: images are durable in a real tail.
-    engine.execute(&mut session1, "UPDATE t SET v = 99 WHERE id >= 1")?;
+    // A committed UPDATE of the last row: its image is durable in a real tail.
+    engine.execute(&mut session1, "UPDATE t SET v = 99 WHERE id = 4")?;
     let count_updated = first_i64(
         engine.execute(&mut session1, "SELECT COUNT(*) FROM t")?,
         0,
@@ -772,12 +761,14 @@ fn update_journal_rolls_forward_when_images_durable() -> Result<()> {
     );
     assert_eq!(count_updated, 4);
 
-    // Simulate "crash after durable commit, before journal clear": re-apply
-    // the CURRENT footer state (a semantic no-op rewrite) under the deferred
-    // lifecycle, with the watermark pointing at the real image tail.
+    // Simulate "crash after the durable commit, before the delete statement
+    // was settled": a provisional delete whose watermark points at the real
+    // image tail is left in the log, and the process dies. It hides the first
+    // row, which is what tells the two outcomes apart.
     let reader = engine.segment_mgr().open_reader(&segment_path)?;
-    let bitmap = reader.delete_bitmap().to_vec();
-    let deleted = reader.deleted_row_count();
+    let mut extra = reader.delete_bitmap().to_vec();
+    extra.resize(reader.row_count().div_ceil(8) as usize, 0);
+    extra[0] |= 1;
     drop(reader);
     let tail_dir = engine
         .segment_mgr()
@@ -794,12 +785,13 @@ fn update_journal_rolls_forward_when_images_durable() -> Result<()> {
         .expect("committed image tail exists");
     let memtable_id = uuid::Uuid::parse_str(tail_stem.split('.').next().unwrap())
         .expect("tail stem starts with the memtable uuid");
-    crate::storage::segment::reader::SegmentReader::rewrite_footer_with_deletes(
-        &segment_path,
-        &bitmap,
-        deleted,
-        crate::storage::segment::reader::FooterRewriteMode::Deferred(vec![
-            crate::storage::segment::reader::ImageDurabilityCheck {
+    engine.segment_mgr().publish_deletes(
+        &[crate::storage::segment_manager::DeleteTarget {
+            path: segment_path.clone(),
+            bitmap: extra,
+        }],
+        &crate::storage::deletion_vector::StatementKind::Provisional(vec![
+            crate::storage::deletion_vector::ImageDurabilityCheck {
                 memtable_id,
                 partition: String::new(),
                 expected_rows: 1,
@@ -808,8 +800,8 @@ fn update_journal_rolls_forward_when_images_durable() -> Result<()> {
     )?;
     drop(engine);
 
-    // Restart: the watermark is met, so recovery keeps the tombstones and
-    // the recovered image rows stay visible.
+    // Restart: the watermark is met, so replay keeps the delete and the
+    // recovered image rows stay visible.
     let engine = Engine::new(dir.path(), "main")?;
     let mut session2 = session();
     let count = first_i64(
@@ -817,13 +809,19 @@ fn update_journal_rolls_forward_when_images_durable() -> Result<()> {
         0,
         0,
     );
-    assert_eq!(count, 4, "committed images survive the roll-forward");
-    let value = first_i64(
-        engine.execute(&mut session2, "SELECT v FROM t WHERE id = 1")?,
+    assert_eq!(count, 3, "the delete is kept and the committed images survive");
+    let hidden = first_i64(
+        engine.execute(&mut session2, "SELECT COUNT(*) FROM t WHERE id = 1")?,
         0,
         0,
     );
-    assert_eq!(value, 99, "updated values stay after roll-forward");
+    assert_eq!(hidden, 0, "the kept statement's row stays deleted");
+    let value = first_i64(
+        engine.execute(&mut session2, "SELECT v FROM t WHERE id = 4")?,
+        0,
+        0,
+    );
+    assert_eq!(value, 99, "the committed image stays after roll-forward");
     Ok(())
 }
 

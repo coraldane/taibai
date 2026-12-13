@@ -1,7 +1,8 @@
 //! Offline backup tool for taibai data directories.
 //!
-//! Copies `meta/` (catalogs, auth, baselines) and every segment `.dat` file
-//! of the selected databases/tables into a destination directory, writes a
+//! Copies `meta/` (catalogs, auth, baselines), every segment `.dat` file
+//! and each table's deletion-vector log (`<table>/deletions/`) of the
+//! selected databases/tables into a destination directory, writes a
 //! JSON manifest, and optionally verifies every copied segment by opening it
 //! the way the server would.
 //!
@@ -140,6 +141,23 @@ fn main() {
                 eprintln!(
                     "FAIL {db}.{table}/{name}: active-segment artifact present;                      the server was not shut down cleanly"
                 );
+                failures += 1;
+            }
+        }
+        // 删除向量日志和段文件一样是数据的一部分：少了它，恢复出来的备份里
+        // 被删掉的行会全部复活。检查点写到一半的临时文件说明源没停干净。
+        let deletions = taibai::storage::deletion_vector::deletions_dir(&table_dir);
+        if deletions.exists() {
+            if deletions.join("dv.tmp").exists() {
+                eprintln!(
+                    "FAIL {db}.{table}/deletions/dv.tmp: deletion-vector checkpoint in progress; the server was not shut down cleanly"
+                );
+                failures += 1;
+            }
+            if let Err(error) =
+                copy_tree(&deletions, &dest_table.join("deletions"), &mut manifest_files)
+            {
+                eprintln!("FAIL {db}.{table}: copying deletion-vector log: {error}");
                 failures += 1;
             }
         }

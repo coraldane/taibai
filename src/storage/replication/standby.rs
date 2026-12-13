@@ -473,11 +473,16 @@ async fn apply(
         } => {
             let path = engine.data_dir().join(&db).join(&table).join(&segment);
             if path.exists() {
-                crate::storage::segment::SegmentReader::rewrite_footer_with_deletes(
-                    &path,
-                    &bitmap,
-                    deleted_count,
-                    crate::storage::segment::reader::FooterRewriteMode::Immediate,
+                // The event carries the segment's complete delete state, so
+                // applying it is idempotent. It lands in the deletion vector
+                // exactly as on the primary: the segment file is not touched.
+                let target = crate::storage::segment_manager::DeleteTarget {
+                    path: path.clone(),
+                    bitmap: bitmap.clone(),
+                };
+                engine.segment_mgr().publish_deletes(
+                    std::slice::from_ref(&target),
+                    &crate::storage::deletion_vector::StatementKind::Final,
                 )?;
             } else {
                 // Segment not shipped yet: queue; applied when it materializes.

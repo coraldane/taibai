@@ -4,7 +4,9 @@
 
 ## 备份（offline）
 
-`backup` 工具把 `meta/`（catalog、账号、基线）与所有段 `.dat` 文件复制到目标目录，并写 `backup_manifest.json`。若主库开启了 `storage.tail_archive`，归档的 tail 日志（`wal/<db>/<table>/memtable_tail/`）会一并备份。
+`backup` 工具把 `meta/`（catalog、账号、基线）、所有段 `.dat` 文件，以及每张表的删除向量日志（`<db>/<table>/deletions/`）复制到目标目录，并写 `backup_manifest.json`。若主库开启了 `storage.tail_archive`，归档的 tail 日志（`wal/<db>/<table>/memtable_tail/`）会一并备份。
+
+删除向量日志和段文件一样是数据的一部分：删掉的行记在里面，少了它，恢复出来的备份里被删的行会全部复活。
 
 ```bash
 # 前置：先停止服务端（优雅关闭会 seal 全部 active writer，保证目录一致）
@@ -12,9 +14,14 @@ backup --data /var/lib/taibai --dest /backup/2026-09-28 --verify
 ```
 
 - `--verify` 会用服务端同款 reader 打开每个已复制段（结构性校验 + 整体 CRC）。
-- 发现 `.meta`/`.del`/`.tmp` 等活动段产物时会跳过并告警——说明服务端不是正常关闭，请重新执行关闭流程后再备份。
+- 发现 `.meta`/`.del`/`.tmp` 等活动段产物，或删除向量日志的检查点临时文件 `deletions/dv.tmp` 时，本次备份直接失败——说明服务端不是正常关闭，请重新执行关闭流程后再备份。
 - 恢复 = 把备份目录拷回（或将 `storage.data_dir` 指向备份目录）。
 - 要前滚到最新已提交状态，可用归档 tail 日志重放（PITR/复制阶段的能力，基于 V3 帧的 LSN 与提交时间戳）。
+
+## 升级与回退
+
+- 升级到使用删除向量的版本后，旧版本留下的 `<段>.del` 删除日志会在首次启动时自动收尾，新版本不再写这种文件。
+- **升级后不能直接换回旧版本**：升级之后删掉的行记在 `deletions/dv.log` 里，旧版本不认识这个文件，回退后这些行会重新出现。需要回退时，用升级前做的备份恢复。
 
 ## 段格式迁移（migrate）
 

@@ -22,13 +22,49 @@ use crate::storage::bulk_payload::{
 };
 use crate::storage::partition::partition_function::compute_partition_key_from_scalar;
 use crate::storage::segment::meta::{
-    append_sidecar_footer, read_embedded_footer, read_embedded_segment_meta, remove_sidecar_meta,
+    read_embedded_segment_meta, remove_sidecar_meta,
     sidecar_meta_path, SegmentMetaSnapshot,
 };
+use crate::storage::deletion_vector::{self, SegmentTarget};
 use crate::storage::segment::{
     encode_segment_header, store, SegmentReader, SegmentWriter, SEGMENT_HEADER_SIZE,
 };
 use crate::types::batch::{RecordBatch, Schema};
+
+pub use crate::storage::deletion_vector::StatementKind;
+
+/// One segment's target in a delete publication: the complete delete state
+/// the segment should report afterwards (footer ∪ deletion vector).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteTarget {
+    pub path: PathBuf,
+    pub bitmap: Vec<u8>,
+}
+
+/// What one segment reports after a delete publication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteOutcome {
+    pub path: PathBuf,
+    pub deleted_count: u64,
+    /// 这次发布是否真的改了这个段。
+    pub changed: bool,
+}
+
+/// 多腿语句发布出去的删除腿：其它腿落盘之后拿它定稿。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProvisionalDeletes {
+    table_dir: PathBuf,
+    stmt: u64,
+}
+
+/// 一次删除发布的回执。
+#[derive(Clone, Debug, Default)]
+pub struct DeletePublication {
+    /// 与传入的目标同序。
+    pub outcomes: Vec<DeleteOutcome>,
+    /// 只有产生了变化的多腿语句才有。
+    pub provisional: Option<ProvisionalDeletes>,
+}
 
 pub use catalog::{plan_ttl_fully_expired, MaintenanceTtlColumn, SegmentPlanMeta};
 pub(crate) use config::bulk_compression_level;

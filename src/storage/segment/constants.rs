@@ -22,3 +22,12 @@ pub const DEFAULT_ROW_GROUP_SIZE: usize = 8192;
 pub const MAX_COLUMN_PAGE_ROWS: usize = 16_384;
 pub const FOOTER_SIZE: usize = 4096;
 pub const SEGMENT_HEADER_SIZE: usize = 32;
+
+/// Segment id offset inside the header: 16 bytes right after the creation
+/// timestamp. Formats v1 and v2 always wrote zeros there and no reader ever
+/// looked at them, so stamping a random id is not a format change — binaries
+/// that predate the field keep reading new segments, and this binary reads
+/// old ones (an all-zero id marks a segment that has never carried a
+/// deletion vector; it is stamped on first use, see
+/// `storage::deletion_vector::ensure_segment_id`).
+pub const SEGMENT_ID_OFFSET: usize = 16;

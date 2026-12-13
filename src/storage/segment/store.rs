@@ -43,19 +43,6 @@ pub(crate) fn discover_segments_unlocked(table_dir: &Path) -> Result<Vec<PathBuf
                 );
             }
             if is_segment_filename(name) {
-                // Complete or discard an interrupted delete-footer rewrite
-                // before the segment is handed to readers. Without this, a
-                // crash mid-rewrite left the segment headerless and scans
-                // silently skipped it.
-                if let Err(error) =
-                    crate::storage::segment::SegmentReader::repair_pending_footer_rewrite(&path)
-                {
-                    tracing::warn!(
-                        file = %path.display(),
-                        error = %error,
-                        "segment delete-journal repair failed"
-                    );
-                }
                 files.push(path);
             }
         }

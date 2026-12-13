@@ -3,6 +3,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use uuid::Uuid;
+
 use crate::common::error::{Result, TaibaiError};
 use crate::storage::segment::footer::parse_segment_footer;
 use crate::storage::segment::meta::{read_embedded_footer, read_latest_sidecar_footer};
@@ -19,7 +21,8 @@ pub struct SegmentInspectInfo {
     pub header_magic: u32,
     pub header_version: u32,
     pub header_created_at: u64,
-    pub header_flags: u64,
+    /// 段头里的段 ID。升级前落盘的旧段是全零，第一次对它发布删除时会补写一个。
+    pub segment_id: Uuid,
     pub version: u32,
     pub generation: u64,
     pub row_count: u64,
@@ -76,7 +79,7 @@ pub fn inspect_segment(path: &Path) -> Result<SegmentInspectInfo> {
     let header_magic = u32::from_le_bytes(header_buf[0..4].try_into().unwrap());
     let header_version = u32::from_le_bytes(header_buf[4..8].try_into().unwrap());
     let header_created_at = u64::from_le_bytes(header_buf[8..16].try_into().unwrap());
-    let header_flags = u64::from_le_bytes(header_buf[16..24].try_into().unwrap());
+    let segment_id = crate::storage::deletion_vector::decode_segment_id(&header_buf);
     if header_magic != SEGMENT_MAGIC {
         return Err(TaibaiError::Storage(format!(
             "invalid segment header magic: {:08X} (expected {:08X})",
@@ -141,7 +144,7 @@ pub fn inspect_segment(path: &Path) -> Result<SegmentInspectInfo> {
         header_magic,
         header_version,
         header_created_at,
-        header_flags,
+        segment_id,
         version,
         generation,
         row_count,
@@ -163,6 +166,15 @@ pub fn inspect_segment(path: &Path) -> Result<SegmentInspectInfo> {
         deleted_row_count: parsed.deleted_row_count,
         delete_bitmap_len: parsed.delete_bitmap.len() as u32,
     })
+}
+
+/// 把表的删除日志重放一遍得到的「段 ID → 删除向量里的行数」。日志读不出来（CRC 不符、
+/// 不是这个格式的文件）时报错，不猜。表没有删除日志时是空表。
+pub fn deletion_vector_rows(table_dir: &Path) -> Result<std::collections::HashMap<Uuid, u64>> {
+    let Some(report) = crate::storage::deletion_vector::inspect_log(table_dir)? else {
+        return Ok(std::collections::HashMap::new());
+    };
+    Ok(report.segments.into_iter().collect())
 }
 
 pub fn discover_segments(table_dir: &Path) -> Result<Vec<PathBuf>> {

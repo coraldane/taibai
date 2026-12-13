@@ -237,7 +237,7 @@ fn optimize_table_drops_deleted_rows() -> Result<()> {
     write_segment(&seg_path, &schema, &[(2, "b"), (1, "a"), (3, "c")])?;
 
     let segment_mgr = Arc::new(SegmentManager::new(tmp.path())?);
-    segment_mgr.rewrite_delete_footer(&seg_path, &[0b0000_0010], 1)?;
+    segment_mgr.publish_deletes(&[crate::storage::segment_manager::DeleteTarget { path: seg_path.clone(), bitmap: [0b0000_0010].to_vec() }], &crate::storage::deletion_vector::StatementKind::Final)?;
 
     let compactor = Compactor::new(segment_mgr, tmp.path().to_path_buf());
     let stats = compactor.optimize_table("default", "t", &test_meta(&schema))?;
@@ -264,7 +264,7 @@ fn background_delete_cleanup_does_not_sort_clustered_table() -> Result<()> {
     write_segment(&seg_path, &schema, &[(3, "c"), (1, "a"), (2, "b")])?;
 
     let segment_mgr = Arc::new(SegmentManager::new(tmp.path())?);
-    segment_mgr.rewrite_delete_footer(&seg_path, &[0b0000_0010], 1)?;
+    segment_mgr.publish_deletes(&[crate::storage::segment_manager::DeleteTarget { path: seg_path.clone(), bitmap: [0b0000_0010].to_vec() }], &crate::storage::deletion_vector::StatementKind::Final)?;
 
     let compactor = Compactor::new(segment_mgr, tmp.path().to_path_buf());
     let stats = compactor.compact_table_for_delete_cleanup("default", "t", &test_meta(&schema))?;
@@ -517,7 +517,7 @@ fn cleanup_fully_deleted_segments_removes_inactive_segment() -> Result<()> {
     write_segment(&seg_path, &schema, &[(1, "a"), (2, "b")])?;
 
     let segment_mgr = SegmentManager::new(tmp.path())?;
-    segment_mgr.rewrite_delete_footer(&seg_path, &[0b0000_0011], 2)?;
+    segment_mgr.publish_deletes(&[crate::storage::segment_manager::DeleteTarget { path: seg_path.clone(), bitmap: [0b0000_0011].to_vec() }], &crate::storage::deletion_vector::StatementKind::Final)?;
     let snapshot = segment_mgr.capture_maintenance_snapshot("default", "t", &table_dir, None)?;
     let removed =
         segment_mgr.cleanup_fully_deleted_segments("default", "t", &table_dir, &snapshot)?;
@@ -594,7 +594,7 @@ fn noncluster_compaction_rewrites_only_dirty_segments() -> Result<()> {
     write_segment(&dirty, &schema, &[(5, "e"), (6, "f"), (7, "g")])?;
 
     let segment_mgr = noncluster_dirty_only_manager(&tmp)?;
-    segment_mgr.rewrite_delete_footer(&dirty, &[0b0000_0010], 1)?;
+    segment_mgr.publish_deletes(&[crate::storage::segment_manager::DeleteTarget { path: dirty.clone(), bitmap: [0b0000_0010].to_vec() }], &crate::storage::deletion_vector::StatementKind::Final)?;
 
     let clean1_mtime = file_mtime(&clean1);
     let clean2_mtime = file_mtime(&clean2);
@@ -706,7 +706,7 @@ fn delete_cleanup_on_clustered_table_still_merges_full_partition() -> Result<()>
             ..SegmentConfig::default()
         },
     )?);
-    segment_mgr.rewrite_delete_footer(&dirty, &[0b0000_0010], 1)?;
+    segment_mgr.publish_deletes(&[crate::storage::segment_manager::DeleteTarget { path: dirty.clone(), bitmap: [0b0000_0010].to_vec() }], &crate::storage::deletion_vector::StatementKind::Final)?;
 
     let compactor = Compactor::new(Arc::clone(&segment_mgr), tmp.path().to_path_buf());
     let stats = compactor.compact_table_for_delete_cleanup("default", "t", &test_meta(&schema))?;

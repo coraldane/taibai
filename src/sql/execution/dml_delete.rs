@@ -12,7 +12,8 @@ use crate::storage::partition::{
 };
 use crate::storage::segment::delete_bitmap;
 use crate::storage::segment::RangeOp;
-use crate::storage::segment_manager::SegmentManager;
+use crate::storage::deletion_vector::StatementKind;
+use crate::storage::segment_manager::{DeleteTarget, ProvisionalDeletes, SegmentManager};
 use crate::types::batch::{RecordBatch, Schema};
 use crate::types::scalar::ScalarValue;
 
@@ -22,21 +23,16 @@ use super::scan::cluster_prune;
 use super::scan::row_filter::ClusterKeyBounds;
 use crate::sql::parser::ast::{BinOp, Expr};
 
-/// One segment footer rewrite performed by a REPLACE statement:
-/// `(path, pre-rewrite bitmap, pre-rewrite deleted count, post-rewrite
-/// bitmap, post-rewrite deleted count)`. The pre-state restores the footer
-/// on rollback; the post-state identifies OUR deferred journal once the
-/// statement is durable and clears it.
-/// A planned memtable conflict delete: the memtable, its original batch, the
-/// batch with conflicting rows removed, and the ascending positions removed.
-/// Computed before any mutation so the delete stays two-phase (plan, then
-/// apply). Positions let the apply step compact the REPLACE key index instead
-/// of invalidating it.
-pub(crate) type ReplaceSegmentFooterWrite = (PathBuf, Vec<u8>, u64, Vec<u8>, u64);
+/// One segment touched by a REPLACE statement's conflict deletes: its path
+/// and the complete delete state it reported before the statement. Restoring
+/// that state rolls the deletes back.
+pub(crate) type ReplaceSegmentFooterWrite = (PathBuf, Vec<u8>);
 
 #[derive(Default)]
 pub(crate) struct ReplaceDeleteUndo {
     pub(crate) segment_footers: Vec<ReplaceSegmentFooterWrite>,
+    /// 多腿发布出去的删除腿；替换行落盘之后拿它定稿。
+    pub(crate) provisional: Option<ProvisionalDeletes>,
     pub(crate) deleted_rows: u64,
     pub(crate) deleted_locations: Vec<UniqueRowLocation>,
     /// Original batches of memtables whose conflicting rows were filtered out,
@@ -58,6 +54,7 @@ impl ReplaceDeleteUndo {
 
     pub(crate) fn merge(&mut self, other: ReplaceDeleteUndo) {
         self.segment_footers.extend(other.segment_footers);
+        self.provisional = other.provisional.or_else(|| self.provisional.take());
         self.deleted_rows += other.deleted_rows;
         self.deleted_locations.extend(other.deleted_locations);
         self.memtable_backups.extend(other.memtable_backups);
@@ -493,7 +490,7 @@ pub(crate) fn apply_replace_memtable_conflicts(
     db: &str,
     table: &str,
     plans: Vec<ReplaceMemtableConflictPlan>,
-    watermark: &[crate::storage::segment::reader::ImageDurabilityCheck],
+    watermark: &[crate::storage::deletion_vector::ImageDurabilityCheck],
 ) -> Result<ReplaceDeleteUndo> {
     let mut undo = ReplaceDeleteUndo::default();
     if plans.is_empty() {
@@ -949,9 +946,6 @@ pub fn exec_delete(
     let table_dir = engine.data_dir().join(db).join(table);
     let mgr = engine.segment_mgr();
     let mut total_deleted: u64 = 0;
-    // Segments whose delete footer was successfully rewritten by this
-    // statement (0 for memtable-only deletes).
-    let mut footers_rewritten: u64 = 0;
 
     engine.batch_writer().checkpoint_before_rewrite(
         db,
@@ -1054,7 +1048,6 @@ pub fn exec_delete(
                     .saturating_add(plan.removed_positions.len() * 4),
             )?;
         }
-        let mut first_rewrite_error: Option<crate::common::error::TaibaiError> = None;
         for seg_path in segment_files {
             let (new_bitmap, new_deleted_count, prev_deleted) = {
                 let reader = mgr.open_reader_cached(&seg_path)?;
@@ -1146,52 +1139,48 @@ pub fn exec_delete(
             let undo = apply_replace_memtable_conflicts(engine, db, table, memtable_plans, &[])?;
             total_deleted += undo.deleted_rows();
         }
-        for (seg_path, new_bitmap, new_deleted_count, prev_deleted) in planned_footers {
-            match mgr.rewrite_delete_footer(&seg_path, &new_bitmap, new_deleted_count) {
-                Ok(()) => {
-                    total_deleted += new_deleted_count - prev_deleted;
-                    footers_rewritten += 1;
+        // 一条语句的删除一起发布：删除向量日志只写一条记录、落盘一次，之后所有段
+        // 一起生效，不会留下删了一半的表。
+        let targets: Vec<DeleteTarget> = planned_footers
+            .iter()
+            .map(|(path, bitmap, ..)| DeleteTarget {
+                path: path.clone(),
+                bitmap: bitmap.clone(),
+            })
+            .collect();
+        let publication = match mgr.publish_deletes(&targets, &StatementKind::Final) {
+            Ok(publication) => publication,
+            Err(error) => {
+                // 部分生效：上面的 memtable 删除已经落盘，段上的删除一条都没发出去。
+                // 索引快照按保守处理整体作废；catalog 必须反映已生效的删除，否则
+                // row_count 永远漂高（成功路径的递减在 Err 时被跳过）。
+                engine
+                    .index_manager()
+                    .invalidate_primary_key_index(db, table);
+                let unique_index_names = table_meta
+                    .unique_indexes
+                    .iter()
+                    .map(|index| index.name.clone())
+                    .collect::<Vec<_>>();
+                engine
+                    .index_manager()
+                    .invalidate_table_unique_index_snapshots(db, table, &unique_index_names);
+                if total_deleted > 0 {
+                    engine.invalidate_hot_store(db, table);
+                    if let Err(error) = engine.retract_deleted_rows(db, table, total_deleted, true) {
+                        tracing::warn!(
+                            db,
+                            table,
+                            error = %error,
+                            "catalog row_count save after DELETE deferred (best-effort)"
+                        );
+                    }
                 }
-                Err(error) => {
-                    first_rewrite_error = first_rewrite_error.or(Some(error));
-                }
+                return Err(error);
             }
-        }
-
-        if let Some(error) = first_rewrite_error {
-            // Partial application: stale index snapshots could still point at
-            // rows deleted in the successfully rewritten segments.
-            engine
-                .index_manager()
-                .invalidate_primary_key_index(db, table);
-            let unique_index_names = table_meta
-                .unique_indexes
-                .iter()
-                .map(|index| index.name.clone())
-                .collect::<Vec<_>>();
-            engine
-                .index_manager()
-                .invalidate_table_unique_index_snapshots(db, table, &unique_index_names);
-            if total_deleted > 0 {
-                // The successfully rewritten segments and the memtable removal
-                // are durable even though the statement reports an error; the
-                // catalog must reflect them or row_count drifts upward forever
-                // (the success-path decrement below is skipped on Err). The
-                // save stays best-effort: failing the statement here would
-                // skip index maintenance and the invalidation fallback
-                // entirely, and a missed save only falls behind on disk until
-                // the next due save or flush checkpoint.
-                engine.invalidate_hot_store(db, table);
-                if let Err(error) = engine.retract_deleted_rows(db, table, total_deleted, true) {
-                    tracing::warn!(
-                        db,
-                        table,
-                        error = %error,
-                        "catalog row_count save after DELETE deferred (best-effort)"
-                    );
-                }
-            }
-            return Err(error);
+        };
+        for (outcome, (_, _, _, prev_deleted)) in publication.outcomes.iter().zip(&planned_footers) {
+            total_deleted += outcome.deleted_count.saturating_sub(*prev_deleted);
         }
 
         if total_deleted > 0 {

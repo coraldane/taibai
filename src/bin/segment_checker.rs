@@ -29,7 +29,7 @@ struct Args {
     #[arg(long)]
     where_value: Option<String>,
 
-    /// Print 32-byte file header (magic, version, created_at, flags).
+    /// Print 32-byte file header (magic, version, created_at, segment id).
     #[arg(long)]
     show_header: bool,
 
@@ -89,6 +89,15 @@ fn main() {
         println!("found {} segment files:\n", files.len());
     }
 
+    // 段文件写完后不再因为删行而改动：删掉的行记在表目录的删除日志里。
+    let vector_rows = match segment::deletion_vector_rows(&table_dir) {
+        Ok(rows) => rows,
+        Err(e) => {
+            eprintln!("error: deletion vector log is unreadable: {}", e);
+            process::exit(1);
+        }
+    };
+
     let mut total_rows: u64 = 0;
     let mut total_size: u64 = 0;
     let mut total_compressed: u64 = 0;
@@ -142,6 +151,7 @@ fn main() {
                         args.verbose,
                         args.show_header,
                         args.show_zonemaps,
+                        &vector_rows,
                     );
 
                     if args.verbose {
@@ -219,6 +229,7 @@ fn print_info(
     verbose: bool,
     show_header: bool,
     show_zonemaps: bool,
+    vector_rows: &std::collections::HashMap<uuid::Uuid, u64>,
 ) {
     let name = info
         .path
@@ -241,20 +252,27 @@ fn print_info(
             info.header_version
         );
         println!(
-            "      created_at: {} ({}), flags: 0x{:016X}",
+            "      created_at: {} ({})",
             info.header_created_at,
-            segment::format_timestamp(info.header_created_at),
-            info.header_flags
+            segment::format_timestamp(info.header_created_at)
         );
+        if info.segment_id.is_nil() {
+            println!(
+                "      segment id: none (segment predates segment ids; one is assigned when rows are first deleted from it)"
+            );
+        } else {
+            println!("      segment id: {}", info.segment_id);
+        }
     }
     println!(
         "    version: {}, generation: {}",
         info.version, info.generation
     );
-    if info.deleted_row_count > 0 || info.delete_bitmap_len > 0 {
+    let in_vector = vector_rows.get(&info.segment_id).copied().unwrap_or(0);
+    if info.deleted_row_count > 0 || info.delete_bitmap_len > 0 || in_vector > 0 {
         println!(
-            "    deleted rows: {} (bitmap bytes: {})",
-            info.deleted_row_count, info.delete_bitmap_len
+            "    deleted rows: {} in the footer (bitmap: {} bytes), {} in the deletion vector",
+            info.deleted_row_count, info.delete_bitmap_len, in_vector
         );
     }
     println!(

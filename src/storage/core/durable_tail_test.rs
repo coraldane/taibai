@@ -8,7 +8,7 @@ use crate::common::error::Result;
 use crate::protocol::types::DataType;
 use crate::sql::execution::wal_helper::serialize_batch_for_wal;
 use crate::storage::segment::constants::DEFAULT_ROW_GROUP_SIZE;
-use crate::storage::segment::reader::ImageDurabilityCheck;
+use crate::storage::deletion_vector::ImageDurabilityCheck;
 use crate::storage::segment::SegmentWriter;
 use crate::types::batch::{ColumnDef, RecordBatch, Schema};
 use crate::types::scalar::ScalarValue;

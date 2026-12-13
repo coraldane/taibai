@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::common::error::Result;
-use crate::storage::segment::meta::SegmentMetaSnapshot;
 use crate::storage::segment::snapshot::SegmentSnapshot;
 use crate::storage::segment_manager::catalog::{
     build_plan_meta, load_catalog_file, plan_ttl_fully_expired, store_catalog_file,
@@ -313,7 +312,7 @@ impl SegmentManager {
             }
         }
 
-        let meta = self.immutable_segment_meta_with_repair(path)?;
+        let meta = self.segment_meta(path)?;
         if let Some(meta) = meta {
             let after = self.maintenance_revision(path);
             let stable_revision =
@@ -342,20 +341,6 @@ impl SegmentManager {
             plan: None,
             revision: None,
         })
-    }
-
-    fn immutable_segment_meta_with_repair(
-        &self,
-        path: &Path,
-    ) -> Result<Option<Arc<SegmentMetaSnapshot>>> {
-        if let Some(meta) = self.segment_meta(path)? {
-            return Ok(Some(meta));
-        }
-        // Directory discovery used to complete interrupted delete-footer
-        // rewrites on every round; with catalog rounds it runs here, on the
-        // one path that actually needs the footer.
-        let _ = crate::storage::segment::SegmentReader::repair_pending_footer_rewrite(path);
-        self.segment_meta(path)
     }
 
     pub fn planned_segments_unchanged(&self, candidates: &[PlannedSegment]) -> bool {

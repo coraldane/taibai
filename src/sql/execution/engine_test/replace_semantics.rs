@@ -477,22 +477,12 @@ fn replace_insert_failure_restores_deleted_rows_and_unique_state() -> Result<()>
             "INSERT INTO t (id, code, name) VALUES (2, 10, 'duplicate')",
         )
         .is_err());
-    // The failed statement must also leave no delete-footer journal behind.
-    let journals: Vec<String> = std::fs::read_dir(engine.segment_mgr().table_dir("main", "t"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.ends_with(".del"))
-        })
-        .map(|entry| entry.file_name().to_string_lossy().to_string())
-        .collect();
-    assert!(
-        journals.is_empty(),
-        "failed REPLACE must not leave statement journals: {journals:?}"
+    // The failed statement must also leave no delete statement waiting to be
+    // settled.
+    assert_eq!(
+        unsettled_delete_statements(&engine, "main", "t"),
+        0,
+        "failed REPLACE must not leave its delete statement unsettled"
     );
 
     engine.execute(
@@ -693,24 +683,15 @@ fn bulk_import_refreshes_primary_key_snapshot_for_replace() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// P3 (REPLACE crash window): the segment conflict leg rewrites footers under
-// the DEFERRED journal lifecycle, watermarked by the staged replacement rows.
+// P3 (REPLACE crash window): the segment conflict leg is one provisional
+// delete statement, watermarked by the staged replacement rows.
 // ---------------------------------------------------------------------------
 
-/// `.del` journals left in the table directory (any lifecycle).
-fn leftover_del_journals(engine: &Engine, db: &str, table: &str) -> Vec<String> {
-    std::fs::read_dir(engine.segment_mgr().table_dir(db, table))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.ends_with(".del"))
-        })
-        .map(|entry| entry.file_name().to_string_lossy().to_string())
-        .collect()
+/// Multi-leg delete statements of the table still waiting to be settled.
+fn unsettled_delete_statements(engine: &Engine, db: &str, table: &str) -> usize {
+    crate::storage::deletion_vector::unsettled_statements(
+        &engine.segment_mgr().table_dir(db, table),
+    )
 }
 
 /// Seed segment-resident rows via the direct bulk path (the same seam the
@@ -766,10 +747,10 @@ fn replace_insert_failure_after_segment_rewrite_restores_rows_and_clears_journal
         0,
     );
     assert_eq!(count, 4);
-    let journals = leftover_del_journals(&engine, "main", "t");
-    assert!(
-        journals.is_empty(),
-        "rollback must consume every statement journal: {journals:?}"
+    assert_eq!(
+        unsettled_delete_statements(&engine, "main", "t"),
+        0,
+        "rollback must supersede every delete statement it published"
     );
 
     // The table stays usable: a retry succeeds.
@@ -783,11 +764,11 @@ fn replace_insert_failure_after_segment_rewrite_restores_rows_and_clears_journal
     Ok(())
 }
 
-/// P3 (REPLACE crash window), roll-BACK: a crash after the conflict-tombstone
-/// fsync but before the staged replacement rows became durable used to delete
-/// the old rows and lose the new ones. Simulated by applying the tombstone
-/// leg with a deferred journal whose watermark points at a never-durable
-/// memtable, then restarting the engine.
+/// P3 (REPLACE crash window), roll-BACK: a crash after the conflict deletes
+/// were published but before the staged replacement rows became durable used
+/// to delete the old rows and lose the new ones. Simulated by publishing the
+/// delete leg as a provisional statement whose watermark points at a
+/// never-durable memtable, then restarting the engine.
 #[test]
 fn replace_crash_between_footer_rewrite_and_commit_rolls_back_on_restart() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
@@ -800,20 +781,22 @@ fn replace_crash_between_footer_rewrite_and_commit_rolls_back_on_restart() -> Re
     )?;
     let segment_path = seed_segment_rows(&engine, &[1, 2, 3, 4])?;
 
-    // The crash window: the statement tombstoned all four conflicting rows
-    // with a deferred journal, but its replacement rows never became durable.
+    // The crash window: the statement published all four conflicting rows as
+    // a provisional delete statement, but its replacement rows never became
+    // durable.
     let reader = engine.segment_mgr().open_reader(&segment_path)?;
     let mut full_bitmap = vec![0u8; (reader.row_count().div_ceil(8)) as usize];
     for row in 0..reader.row_count() {
         full_bitmap[(row / 8) as usize] |= 1u8 << (row % 8);
     }
     drop(reader);
-    crate::storage::segment::reader::SegmentReader::rewrite_footer_with_deletes(
-        &segment_path,
-        &full_bitmap,
-        4,
-        crate::storage::segment::reader::FooterRewriteMode::Deferred(vec![
-            crate::storage::segment::reader::ImageDurabilityCheck {
+    engine.segment_mgr().publish_deletes(
+        &[crate::storage::segment_manager::DeleteTarget {
+            path: segment_path.clone(),
+            bitmap: full_bitmap,
+        }],
+        &crate::storage::deletion_vector::StatementKind::Provisional(vec![
+            crate::storage::deletion_vector::ImageDurabilityCheck {
                 memtable_id: uuid::Uuid::new_v4(),
                 partition: String::new(),
                 expected_rows: 1,
@@ -822,7 +805,7 @@ fn replace_crash_between_footer_rewrite_and_commit_rolls_back_on_restart() -> Re
     )?;
     drop(engine);
 
-    // Restart: startup recovery must restore the pre-statement footer.
+    // Restart: replay must roll the statement back.
     let engine = Engine::new(dir.path(), "main")?;
     let mut session2 = session();
     let count = first_i64(
@@ -830,7 +813,7 @@ fn replace_crash_between_footer_rewrite_and_commit_rolls_back_on_restart() -> Re
         0,
         0,
     );
-    assert_eq!(count, 4, "conflict rows restored by journal rollback");
+    assert_eq!(count, 4, "conflict rows restored by the rolled-back statement");
     for id in 1..=4i64 {
         let value = first_i64(
             engine.execute(&mut session2, &format!("SELECT v FROM t WHERE id = {id}"))?,
@@ -839,11 +822,12 @@ fn replace_crash_between_footer_rewrite_and_commit_rolls_back_on_restart() -> Re
         );
         assert_eq!(value, id * 10, "row {id} keeps its pre-statement value");
     }
-    // The rollback was compensated (standby log drained) and no journal or
-    // rollback record survives the restart.
-    assert!(
-        leftover_del_journals(&engine, "main", "t").is_empty(),
-        "restart consumes the rolled-back journal"
+    // The rollback was compensated (standby log drained) and neither the
+    // rolled-back statement nor a rollback record survives the restart.
+    assert_eq!(
+        unsettled_delete_statements(&engine, "main", "t"),
+        0,
+        "restart consumes the rolled-back statement"
     );
     let rollback_log = crate::storage::segment::reader::footer_rollback_log_path(dir.path());
     let drained = match std::fs::read_to_string(&rollback_log) {
@@ -858,8 +842,8 @@ fn replace_crash_between_footer_rewrite_and_commit_rolls_back_on_restart() -> Re
 }
 
 /// P3 (REPLACE crash window): a successful REPLACE over segment-resident
-/// conflicts leaves no pending statement journal — the deferred `.del` files
-/// are cleared once the staged rows' tail commit is durable.
+/// conflicts settles its delete statement once the staged rows' tail commit
+/// is durable.
 #[test]
 fn replace_clears_statement_journals_after_durable_commit() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
@@ -885,10 +869,10 @@ fn replace_clears_statement_journals_after_durable_commit() -> Result<()> {
         0,
     );
     assert_eq!(count, 4);
-    let journals = leftover_del_journals(&engine, "main", "t");
-    assert!(
-        journals.is_empty(),
-        "no statement journal may outlive the REPLACE: {journals:?}"
+    assert_eq!(
+        unsettled_delete_statements(&engine, "main", "t"),
+        0,
+        "no delete statement may outlive the REPLACE"
     );
     Ok(())
 }

@@ -15,7 +15,9 @@ use crate::types::array::ColumnArray;
 use crate::types::batch::Schema;
 use crate::types::scalar::ScalarValue;
 
-use super::constants::{FOOTER_SIZE, SEGMENT_HEADER_SIZE, SEGMENT_MAGIC, SEGMENT_VERSION};
+use super::constants::{
+    FOOTER_SIZE, SEGMENT_HEADER_SIZE, SEGMENT_ID_OFFSET, SEGMENT_MAGIC, SEGMENT_VERSION,
+};
 use super::meta::remove_sidecar_meta;
 
 pub(crate) const VALUE_SET_MAX_DISTINCT: usize = 1024;
@@ -469,7 +471,8 @@ pub fn encode_segment_header() -> [u8; SEGMENT_HEADER_SIZE] {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     buf[8..16].copy_from_slice(&now.to_le_bytes());
-    buf[16..24].copy_from_slice(&0u64.to_le_bytes());
+    buf[SEGMENT_ID_OFFSET..SEGMENT_ID_OFFSET + 16]
+        .copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     buf
 }
 

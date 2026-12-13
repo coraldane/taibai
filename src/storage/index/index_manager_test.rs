@@ -665,7 +665,7 @@ fn stale_epoch_refresh_keeps_physical_rows_with_delete_bitmap() -> Result<()> {
     let mut bitmap = vec![0u8; 10usize.div_ceil(8)];
     crate::storage::segment::delete_bitmap::mark_deleted(&mut bitmap, 2);
     crate::storage::segment::delete_bitmap::mark_deleted(&mut bitmap, 3);
-    segment_mgr.rewrite_delete_footer(&seg0_path, &bitmap, 2)?;
+    segment_mgr.publish_deletes(&[crate::storage::segment_manager::DeleteTarget { path: seg0_path.clone(), bitmap: bitmap.clone() }], &crate::storage::deletion_vector::StatementKind::Final)?;
     segment_mgr.note_segments_changed("db", "ticks");
 
     let locations = manager.unique_key_locations(

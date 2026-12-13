@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::common::error::{Result, TaibaiError};
 use crate::sql::execution::dml_update::rebuild_update_column;
-use crate::storage::segment::reader::ImageDurabilityCheck;
+use crate::storage::deletion_vector::ImageDurabilityCheck;
 use crate::types::batch::RecordBatch;
 use crate::types::scalar::ScalarValue;
 

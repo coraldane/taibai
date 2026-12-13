@@ -111,12 +111,15 @@ impl SegmentManager {
                             let tbl_dir = tbl_entry.path();
                             cleanup_incomplete_compaction_files(&tbl_dir);
                             recover_replace_journals(&tbl_dir);
-                            // Deferred (V02) statement journals are judged
-                            // ONLY here: single writer per data dir means no
-                            // statement is in flight at startup.
-                            crate::storage::segment::reader::recover_statement_footer_journals(
+                            // 旧版本把删除写在 footer 里，重写之前留 `<段>.del` 日志；
+                            // 升级后先把那一刻留在磁盘上的收尾（可能改写 footer）。
+                            crate::storage::segment::reader::recover_legacy_delete_journals(
                                 &tbl_dir,
                             );
+                            // 重放删除向量。未定稿的多腿语句按水位裁决，要读磁盘上的
+                            // 事务日志，所以必须在 durable tail 恢复之前；段文件被 DDL
+                            // 恢复搬回原位之后才轮到这里，所以也必须排在它之后。
+                            crate::storage::deletion_vector::load_table(&tbl_dir)?;
                             let max_seq = discover_max_seq(&tbl_dir);
                             let partition_seq = discover_max_partition_seq(&tbl_dir);
                             let key = table_key(&db_name, &table_name);
@@ -434,9 +437,8 @@ impl SegmentManager {
         let Some(overlay) = registry.segment_overlay(reader_txn_id, path) else {
             return Ok(cached);
         };
-        let mut reader = SegmentReader::open(path)?;
-        reader.set_txn_delete_overlay(overlay);
-        Ok(std::sync::Arc::new(reader))
+        // 同一份数据的另一个视图，只多挂这一层事务自己的删除：不重读段文件。
+        Ok(std::sync::Arc::new(cached.with_txn_delete_overlay(overlay)))
     }
 
     /// True when this transaction carries deferred tombstones for the
@@ -1033,7 +1035,12 @@ impl SegmentManager {
                 .map(|(reader, _)| reader.clone());
             if let Some(reader) = cached {
                 if !self.mutable_segment_has_pending_writes(path) {
-                    return Ok(reader);
+                    // The file did not change; only the delete state may
+                    // have, and then the sibling view carries the new one.
+                    return Ok(match reader.deletion_is_current() {
+                        true => reader,
+                        false => std::sync::Arc::new(reader.with_current_deletion_vector()),
+                    });
                 }
             }
             self.invalidate_reader(path);
@@ -1049,6 +1056,9 @@ impl SegmentManager {
             // cache capacity) and the byte budget
             // (`storage.mutable_reader_cache_mb`), because entries are full
             // heap copies of up to `min_segment_seal_size` each.
+            if !reader.deletion_is_current() {
+                return Ok(reader);
+            }
             let entry_capacity = reader_cache_capacity().max(1) * 4;
             let budget = crate::common::config::mutable_reader_cache_budget_bytes();
             while mutable_cache_needs_eviction(
@@ -1069,8 +1079,19 @@ impl SegmentManager {
             return Ok(reader);
         }
 
-        if let Some(reader) = self.reader_cache.lock().unwrap().get(path) {
-            return Ok(reader);
+        {
+            let mut cache = self.reader_cache.lock().unwrap();
+            if let Some(reader) = cache.get(path) {
+                if reader.deletion_is_current() {
+                    return Ok(reader);
+                }
+                // The file did not change; a newer deletion vector did. Swap
+                // the cached reader for its sibling instead of re-reading.
+                cache.replace(path, SegmentReader::with_current_deletion_vector);
+                if let Some(reader) = cache.get(path) {
+                    return Ok(reader);
+                }
+            }
         }
 
         // The reader cache is bounded by BYTES, not entry count: owned
@@ -1110,6 +1131,10 @@ impl SegmentManager {
         } else {
             footer_bytes
         };
+        // 打开期间发布过别的删除向量的，这个视图钉的是旧向量：交给调用方，不进缓存。
+        if !reader.deletion_is_current() {
+            return Ok(Arc::new(reader));
+        }
         Ok(self
             .reader_cache
             .lock()
@@ -1353,28 +1378,62 @@ impl SegmentManager {
         if self.is_mutable_segment_path(path) {
             return Ok(None);
         }
-        if let Some(meta) = self.segment_meta_cache.lock().unwrap().get(path) {
-            return Ok(Some(meta));
+        {
+            let mut cache = self.segment_meta_cache.lock().unwrap();
+            if let Some(meta) = cache.get(path) {
+                if meta.deletion_is_current(path) {
+                    return Ok(Some(meta));
+                }
+                // 发布和这里的读取撞在了一起，快照没跟上：重读。
+                cache.invalidate(path);
+            }
         }
         match read_embedded_segment_meta(path) {
-            Ok(meta) => Ok(Some(
-                self.segment_meta_cache
-                    .lock()
-                    .unwrap()
-                    .put(path.to_path_buf(), meta),
-            )),
+            Ok(meta) => {
+                // 快照里的删除行数叠着删除向量。读完发现中间发布过的，这份可能已经
+                // 旧了：交给调用方用完即弃，不进缓存。
+                if !meta.deletion_is_current(path) {
+                    return Ok(Some(Arc::new(meta)));
+                }
+                Ok(Some(
+                    self.segment_meta_cache
+                        .lock()
+                        .unwrap()
+                        .put(path.to_path_buf(), meta),
+                ))
+            }
             Err(_) => Ok(None),
         }
     }
 
     pub fn remove_segment_file(&self, path: &Path) -> Result<()> {
+        // 段头随文件一起消失，ID 要先读出来。
+        let segment_id = deletion_vector::segment_id(path).ok();
         self.invalidate_reader(path);
         std::fs::remove_file(path)?;
         remove_sidecar_meta(path)?;
         if let Some(state) = self.state_for_segment_path(path) {
             state.retire_maintenance_segment(path);
         }
+        if let (Some(table_dir), Some(id)) = (path.parent(), segment_id) {
+            deletion_vector::retire(table_dir, id);
+        }
         Ok(())
+    }
+
+    /// 段文件的删除向量随段退役。段头已经读不出来的跳过：它的向量会在下一次
+    /// 检查点或启动重放时按「文件不在了」出清。
+    fn retire_deletion_vectors(table_dir: &Path, paths: &[PathBuf]) {
+        for path in paths {
+            match deletion_vector::segment_id(path) {
+                Ok(id) => deletion_vector::retire(table_dir, id),
+                Err(error) => tracing::debug!(
+                    segment = %path.display(),
+                    error = %error,
+                    "segment id unreadable at retirement"
+                ),
+            }
+        }
     }
 
     pub fn replace_segments_with_tmp(
@@ -1432,6 +1491,7 @@ impl SegmentManager {
             directory.retire(journal, old_segments.to_vec());
             Ok(())
         })?;
+        Self::retire_deletion_vectors(table_dir, old_segments);
 
         let _ = remove_sidecar_meta(tmp_path);
         let _ = self.open_reader_cached(final_path);
@@ -1457,97 +1517,146 @@ impl SegmentManager {
             }
             directory.retire(journal, paths.to_vec());
             Ok(())
+        })?;
+        Self::retire_deletion_vectors(table_dir, paths);
+        Ok(())
+    }
+
+    /// Publish one statement's deletes. Each target carries the complete
+    /// delete state its segment should report afterwards — footer ∪ deletion
+    /// vector — exactly what the caller computed from a reader of that
+    /// segment plus the rows it matched. All targets belong to one statement
+    /// and one table: they switch together or not at all.
+    ///
+    /// The segment files are not touched. The net change of every target goes
+    /// into the table's deletion-vector log as a single durable record, and
+    /// only then do the in-memory vectors switch, the cached readers take the
+    /// new view and the replication event go out.
+    pub fn publish_deletes(
+        &self,
+        targets: &[DeleteTarget],
+        kind: &StatementKind,
+    ) -> Result<DeletePublication> {
+        // The cached reader supplies the footer's own state, which the vector
+        // is layered on — the very reader the caller computed its target
+        // from, under the same table lock. On an active segment a cache miss
+        // opens through the mutable path, which also lands any footer the
+        // writer has not published yet, so row counts are current. A fresh
+        // open per target would read every segment below the seal size back
+        // into memory on each statement.
+        let readers = targets
+            .iter()
+            .map(|target| self.open_reader_cached(&target.path))
+            .collect::<Result<Vec<_>>>()?;
+        let states: Vec<SegmentTarget<'_>> = targets
+            .iter()
+            .zip(&readers)
+            .map(|(target, reader)| SegmentTarget {
+                path: &target.path,
+                footer_bitmap: reader.footer_delete_bitmap(),
+                footer_deleted: reader.footer_deleted_row_count(),
+                row_count: reader.row_count(),
+                target: &target.bitmap,
+            })
+            .collect();
+        let publication = deletion_vector::publish(&states, kind, self.rep_log().is_some())?;
+        drop(readers);
+
+        let mut changed = false;
+        for (target, outcome) in targets.iter().zip(&publication.outcomes) {
+            if outcome.changed {
+                changed = true;
+                self.refresh_after_delete_publish(&target.path, outcome.deleted_count);
+                self.emit_delete_footer_rewrite(
+                    &target.path,
+                    &outcome.bitmap,
+                    outcome.deleted_count,
+                );
+            } else if let Some(state) = self.state_for_segment_path(&target.path) {
+                // Nothing switched, so every cached view of the segment is
+                // still right. Callers do treat a delete statement as a
+                // touch: maintenance plans and index snapshots pinned before
+                // it retire as usual.
+                state.bump_maintenance_revision(&target.path);
+            }
+        }
+        if changed {
+            // Deleted rows changed this table's on-disk content: bump the
+            // epoch here so no caller can forget (a stale unique-index
+            // snapshot must not keep pointing at rows the vector just hid).
+            self.bump_flush_epoch_for_segment(&targets[0].path);
+        }
+        Ok(DeletePublication {
+            outcomes: targets
+                .iter()
+                .zip(publication.outcomes)
+                .map(|(target, outcome)| DeleteOutcome {
+                    path: target.path.clone(),
+                    changed: outcome.changed,
+                    deleted_count: outcome.deleted_count,
+                })
+                .collect(),
+            provisional: publication.provisional.map(|stmt| ProvisionalDeletes {
+                table_dir: targets[0]
+                    .path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default(),
+                stmt,
+            }),
         })
     }
 
-    pub fn rewrite_delete_footer(
-        &self,
-        path: &Path,
-        bitmap: &[u8],
-        deleted_count: u64,
-    ) -> Result<()> {
-        self.rewrite_delete_footer_with_mode(
-            path,
-            bitmap,
-            deleted_count,
-            FooterRewriteMode::Immediate,
-        )
+    /// A delete publication changed what the rows of `path` report without
+    /// touching the segment file, so everything cached for it stays valid
+    /// except the delete state. Cached readers are swapped for siblings
+    /// carrying the new view (same data, same cache charge) and the cached
+    /// metadata snapshot only has its deleted-row count updated; nothing is
+    /// re-read from disk. A statement already holding the previous reader
+    /// keeps seeing the state it started with.
+    ///
+    /// A view of a legacy segment cannot be swapped: its reader still holds
+    /// the all-zero id from before this publication stamped one, so the
+    /// entry is dropped and the next open reads the file again.
+    fn refresh_after_delete_publish(&self, path: &Path, deleted_count: u64) {
+        {
+            let mut cache = self.mutable_reader_cache.lock().unwrap();
+            match cache.get(path).cloned() {
+                Some((reader, _)) if reader.segment_id().is_nil() => {
+                    cache.remove(path);
+                }
+                Some((reader, bytes)) => {
+                    let refreshed = Arc::new(reader.with_current_deletion_vector());
+                    cache.insert(path.to_path_buf(), (refreshed, bytes));
+                }
+                None => {}
+            }
+        }
+        {
+            let mut cache = self.reader_cache.lock().unwrap();
+            if cache
+                .get(path)
+                .is_some_and(|reader| reader.segment_id().is_nil())
+            {
+                cache.invalidate(path);
+            } else {
+                cache.replace(path, SegmentReader::with_current_deletion_vector);
+            }
+        }
+        self.segment_meta_cache
+            .lock()
+            .unwrap()
+            .refresh_deletion(path, deleted_count);
+        if let Some(state) = self.state_for_segment_path(path) {
+            state.bump_maintenance_revision(path);
+        }
     }
 
-    /// Rewrite a segment's delete footer under the chosen journal lifecycle:
-    /// Immediate (single-leg statements, journal cleared on landing) or
-    /// Deferred (multi-leg statements — the journal also carries the undo
-    /// footer and the image watermark and is cleared by the caller once the
-    /// other legs are durable).
-    pub fn rewrite_delete_footer_with_mode(
-        &self,
-        path: &Path,
-        bitmap: &[u8],
-        deleted_count: u64,
-        mode: FooterRewriteMode,
-    ) -> Result<()> {
-        let result = self.rewrite_delete_footer_inner(path, bitmap, deleted_count, mode);
-        if result.is_ok() {
-            // Deleted rows changed this segment's visible content: bump the
-            // epoch here so no caller can forget (a crash between the
-            // rewrite and any later tombstone append left deleted keys
-            // "present" in stale unique-index snapshots).
-            self.bump_flush_epoch_for_segment(path);
-            self.emit_delete_footer_rewrite(path, bitmap, deleted_count);
-        }
-        result
-    }
-
-    fn rewrite_delete_footer_inner(
-        &self,
-        path: &Path,
-        bitmap: &[u8],
-        deleted_count: u64,
-        mode: FooterRewriteMode,
-    ) -> Result<()> {
-        let mutable = self.is_mutable_segment_path(path);
-        self.invalidate_reader(path);
-        if mutable {
-            // Hold the per-table active-segment lock across the whole
-            // truncate+rewrite: the background flush thread appends buffered
-            // rows and publishes footers under the same lock, so an
-            // unsynchronized set_len here could truncate freshly written
-            // rows before their footer was published. Flushing the target
-            // first also guarantees the embedded footer we rewrite from is
-            // current.
-            let Some(state) = self.state_for_segment_path(path) else {
-                SegmentReader::rewrite_footer_with_deletes(path, bitmap, deleted_count, mode)?;
-                remove_sidecar_meta(path)?;
-                return Ok(());
-            };
-            let mut active_guard = state.active_segments.lock().unwrap();
-            for segment in active_guard.values_mut() {
-                if same_segment_path(&segment.path, path) {
-                    if segment.buffered_rows > 0 {
-                        segment.flush_buffer(&|p| self.invalidate_reader(p))?;
-                    }
-                    if segment.dirty_meta {
-                        segment.flush_meta(&|p| self.invalidate_reader(p))?;
-                    }
-                    break;
-                }
-            }
-            SegmentReader::rewrite_footer_with_deletes(path, bitmap, deleted_count, mode.clone())?;
-            let footer = read_embedded_footer(path)?;
-            append_sidecar_footer(path, footer.data_end, &footer.footer)?;
-            for segment in active_guard.values_mut() {
-                if same_segment_path(&segment.path, path) {
-                    segment.delete_bitmap = bitmap.to_vec();
-                    segment.deleted_row_count = deleted_count;
-                    segment.dirty_meta = true;
-                    break;
-                }
-            }
-            return Ok(());
-        }
-        SegmentReader::rewrite_footer_with_deletes(path, bitmap, deleted_count, mode)?;
-        remove_sidecar_meta(path)?;
-        Ok(())
+    /// The other legs of a multi-leg statement are durable: its deletes are
+    /// final. A leftover (the process died before this call) is confirmed by
+    /// watermark at the next start, so nothing waits on this.
+    pub fn settle_deletes(&self, provisional: &ProvisionalDeletes) {
+        deletion_vector::settle(&provisional.table_dir, provisional.stmt);
     }
 
     /// Run `f` while holding the table-wide mutation gate. The gate excludes
@@ -2072,9 +2181,16 @@ impl SegmentManager {
             .iter()
             .filter(|(_, segment)| segment.total_rows > 0 || segment.buffered_rows > 0)
             .map(|(partition_key, segment)| {
+                // 活动段自己只记 footer 里的删除；之后删的行在删除向量里。
+                let deleted = deletion_vector::visible_deleted_rows(
+                    &segment.path,
+                    &segment.delete_bitmap,
+                    segment.deleted_row_count,
+                    segment.total_rows,
+                );
                 let live = segment
                     .total_rows
-                    .saturating_sub(segment.deleted_row_count)
+                    .saturating_sub(deleted)
                     .saturating_add(segment.buffered_rows as u64);
                 (partition_key.clone(), live)
             })
@@ -2539,7 +2655,6 @@ fn db_table_from_segment_path(path: &Path) -> Option<(String, String)> {
         .to_string();
     Some((db, table))
 }
-use crate::storage::segment::reader::FooterRewriteMode;
 
 /// Test-only re-exports of the replacement journal internals.
 #[cfg(test)]

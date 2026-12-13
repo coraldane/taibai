@@ -143,6 +143,9 @@ pub fn exec_drop_database(engine: &Engine, name: &str, if_exists: bool) -> Resul
             catalogs.remove(name);
             engine.segment_mgr().remove_database_state(name);
             for (table_name, _) in &table_indexes {
+                crate::storage::deletion_vector::forget_table(&database_dir.join(table_name));
+            }
+            for (table_name, _) in &table_indexes {
                 engine.batch_writer().clear_memtables(name, table_name);
                 // Same cleanup DROP TABLE performs: without it the dropped
                 // tables' resident hot mirrors (each allowed to grow to the

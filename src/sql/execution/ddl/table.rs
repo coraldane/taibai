@@ -550,6 +550,8 @@ pub fn exec_drop_table(
                 }
                 return Err(save_error);
             }
+            // 目录连同删除向量日志一起进了墓碑；内存里的向量从此没有对应的数据。
+            crate::storage::deletion_vector::forget_table(&table_dir);
 
             let step_start = Instant::now();
             // invalidate (not bare remove): this also clears the memtable
@@ -721,6 +723,8 @@ fn exec_rename_table(engine: &Engine, db: &str, name: &str, new_name: &str) -> R
 
             let renamed = if old_table_dir.exists() {
                 std::fs::rename(&old_table_dir, &new_table_dir)?;
+                // 删除向量按表目录登记，日志随目录一起搬走了，只需换个登记名。
+                crate::storage::deletion_vector::rename_table(&old_table_dir, &new_table_dir);
                 true
             } else {
                 false
@@ -740,6 +744,7 @@ fn exec_rename_table(engine: &Engine, db: &str, name: &str, new_name: &str) -> R
                             restore_error
                         ))
                     })?;
+                    crate::storage::deletion_vector::rename_table(&new_table_dir, &old_table_dir);
                 }
                 let _ = remove_dir_all_with_retry(&operation_dir);
                 return Err(error);
@@ -1582,6 +1587,8 @@ pub fn exec_truncate_table(engine: &Engine, db: &str, table: &str) -> Result<Exe
                 return Err(error);
             }
             mark_operation_committed(&operation_dir)?;
+            // 旧数据连同删除向量日志一起留在墓碑里；新目录是空的。
+            crate::storage::deletion_vector::forget_table(&table_dir);
 
             if let Err(error) = std::fs::rename(&fresh_data, &table_dir) {
                 return Err(TaibaiError::Storage(format!(

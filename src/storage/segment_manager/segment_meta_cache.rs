@@ -54,6 +54,26 @@ impl SegmentMetaCache {
         self.inner.invalidate(&path.to_path_buf());
     }
 
+    /// A delete publication changed the segment's deleted-row count: update
+    /// the cached snapshot in place instead of re-reading its footer. The
+    /// snapshot of a legacy segment — the one this very publish stamped an id
+    /// on — cannot be patched and is dropped instead.
+    pub(super) fn refresh_deletion(&mut self, path: &Path, deleted_row_count: u64) {
+        let mut unpatchable = false;
+        self.inner.replace(&path.to_path_buf(), |meta| {
+            match meta.refreshed_after_publish(path, deleted_row_count) {
+                Some(refreshed) => Arc::new(refreshed),
+                None => {
+                    unpatchable = true;
+                    Arc::clone(meta)
+                }
+            }
+        });
+        if unpatchable {
+            self.inner.invalidate(&path.to_path_buf());
+        }
+    }
+
     pub(super) fn invalidate_under(&mut self, dir: &Path) {
         self.inner.retain(|path| !path.starts_with(dir));
     }

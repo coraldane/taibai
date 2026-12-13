@@ -238,6 +238,21 @@ impl ReaderCache {
         self.order.remove(path);
     }
 
+    /// Swap the cached reader of `path` for `refresh` applied to it, keeping
+    /// its charge and its place in the recency order. Returns `false` when
+    /// nothing is cached under `path`.
+    pub(super) fn replace(
+        &mut self,
+        path: &Path,
+        refresh: impl FnOnce(&SegmentReader) -> SegmentReader,
+    ) -> bool {
+        let Some((reader, _)) = self.entries.get_mut(path) else {
+            return false;
+        };
+        *reader = Arc::new(refresh(reader));
+        true
+    }
+
     pub(super) fn invalidate_under(&mut self, dir: &Path) {
         let keys: Vec<PathBuf> = self
             .entries

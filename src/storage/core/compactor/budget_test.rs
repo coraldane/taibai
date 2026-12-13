@@ -90,22 +90,22 @@ fn external_merge_sort_drops_deleted_rows() -> Result<()> {
         &[(4, "d"), (2, "b"), (6, "f")],
     )?;
 
+    let segment_mgr = Arc::new(SegmentManager::new(tmp.path())?);
+
     // Tombstone the middle row of the single row group.
     {
-        let reader = SegmentReader::open(&table_dir.join("seg_00001.dat"))?;
         let mut bitmap = vec![0u8; 3u64.div_ceil(8) as usize];
         crate::storage::segment::delete_bitmap::mark_deleted(&mut bitmap, 1);
-        drop(reader);
-        SegmentReader::rewrite_footer_with_deletes(
-            &table_dir.join("seg_00001.dat"),
-            &bitmap,
-            1,
-            crate::storage::segment::reader::FooterRewriteMode::Immediate,
+        segment_mgr.publish_deletes(
+            &[crate::storage::segment_manager::DeleteTarget {
+                path: table_dir.join("seg_00001.dat"),
+                bitmap,
+            }],
+            &crate::storage::deletion_vector::StatementKind::Final,
         )?;
     }
 
-    let segment_mgr = Arc::new(SegmentManager::new(tmp.path())?);
-    let compactor = Compactor::new(segment_mgr, tmp.path().to_path_buf());
+    let compactor = Compactor::new(Arc::clone(&segment_mgr), tmp.path().to_path_buf());
     let stats = run_external_for_test(&compactor, &table_dir, &schema)?;
     CLUSTERED_MERGE_BUDGET_OVERRIDE.store(0, std::sync::atomic::Ordering::Relaxed);
 

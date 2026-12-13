@@ -684,8 +684,10 @@ impl SegmentManager {
             row_groups,
             current_size: data_end,
             total_rows: reader.row_count(),
-            delete_bitmap: reader.delete_bitmap().to_vec(),
-            deleted_row_count: reader.deleted_row_count(),
+            // 只带 footer 自己的删除：之后删的行在删除向量里，按段 ID 寻址，
+            // 不随 footer 走。
+            delete_bitmap: reader.footer_delete_bitmap().to_vec(),
+            deleted_row_count: reader.footer_deleted_row_count(),
             buffered_batch: None,
             buffered_rows: 0,
             flushed_buffer_prefix: 0,

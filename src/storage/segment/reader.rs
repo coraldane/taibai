@@ -2,6 +2,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use memmap2::Mmap;
 
@@ -15,12 +16,8 @@ use crate::types::batch::Schema;
 use crate::types::scalar::ScalarValue;
 
 use super::constants::{is_supported_segment_version, SEGMENT_HEADER_SIZE, SEGMENT_MAGIC};
-use super::footer::{
-    parse_segment_footer, parse_segment_footer_index, reserved_section_offset, RowGroupLayout,
-    SegmentFooterIndex,
-};
-use super::footer_ext::{append_footer_crc, encode_footer_tail};
-use super::meta::{read_embedded_footer, read_latest_sidecar_footer};
+use super::footer::{parse_segment_footer_index, RowGroupLayout, SegmentFooterIndex};
+use super::meta::read_latest_sidecar_footer;
 use super::RowGroupMeta;
 
 const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
@@ -56,13 +53,28 @@ enum FooterBytes {
 
 pub struct SegmentReader {
     path: PathBuf,
-    data: SegmentData,
-    footer: SegmentFooter,
+    /// 段数据、footer 和行组起点在同一个段的各个读视图之间共享：删除向量发布之后
+    /// 换一个视图只是换删除状态，不重读文件。
+    data: Arc<SegmentData>,
+    footer: Arc<SegmentFooter>,
     data_end: u64,
     /// Prefix sums of row-group row counts, built once at open:
     /// `row_group_start_row` used to re-sum per call (O(row_groups^2) per
     /// scan segment during delete-bitmap filtering).
-    row_group_starts: Vec<u64>,
+    row_group_starts: Arc<Vec<u64>>,
+    /// Identity the deletion vector is addressed by (see
+    /// `storage::deletion_vector`). Nil for a legacy segment that has never
+    /// carried one.
+    segment_id: uuid::Uuid,
+    /// The segment's deletion vector (rows deleted since the footer was
+    /// written), composed with the footer bitmap when the view is made and
+    /// pinned for the view's lifetime. Publishing a new vector never mutates
+    /// an open reader: the segment manager swaps the cached reader for a
+    /// sibling carrying the new view.
+    deletion_overlay: Option<TxnDeleteOverlay>,
+    /// 上面的删除视图合成时所用的向量。进读缓存之前、以及每次命中缓存时，拿它和此刻
+    /// 登记的向量比对（指针相等），被换掉过的就是旧视图。
+    deletion_vector: Option<Arc<crate::storage::deletion_vector::DeletionVector>>,
     /// Uncommitted-transaction delete view, set only on scan-side reader
     /// instances opened for a transaction that ran deferred DML (never on
     /// the shared cached readers). When present, every delete lookup answers
@@ -215,6 +227,7 @@ impl SegmentReader {
                 path.display(),
             )));
         }
+        let segment_id = crate::storage::deletion_vector::decode_segment_id(&header_buf);
 
         let footer_source = Self::read_footer_source(path, Some(file_len))?;
         if footer_source.data_end < SEGMENT_HEADER_SIZE as u64 || footer_source.data_end > file_len
@@ -282,14 +295,82 @@ impl SegmentReader {
             running = running.saturating_add(footer.index.row_group_row_count(row_group));
         }
         row_group_starts.push(running);
-        Ok(Self {
+        let mut reader = Self {
             path: path.to_path_buf(),
-            data,
-            footer,
+            data: Arc::new(data),
+            footer: Arc::new(footer),
             data_end: footer_source.data_end,
-            row_group_starts,
+            row_group_starts: Arc::new(row_group_starts),
+            segment_id,
+            deletion_overlay: None,
+            deletion_vector: None,
             txn_delete_overlay: None,
-        })
+        };
+        reader.attach_deletion_vector();
+        Ok(reader)
+    }
+
+    /// Fold the segment's current deletion vector into this view's delete
+    /// state. The vector the state was composed from is kept alongside it:
+    /// `deletion_is_current` answers "was another vector published since".
+    fn attach_deletion_vector(&mut self) {
+        let Some(vector) = crate::storage::deletion_vector::lookup(&self.path, self.segment_id)
+        else {
+            return;
+        };
+        if let Some((bitmap, added)) =
+            vector.compose(&self.footer.index.delete_bitmap, self.row_count())
+        {
+            self.deletion_overlay = Some(TxnDeleteOverlay {
+                bitmap: std::sync::Arc::new(bitmap),
+                deleted_count: self.footer.index.deleted_row_count + added,
+            });
+        }
+        self.deletion_vector = Some(vector);
+    }
+
+    /// 这个读视图的删除状态是不是就是此刻登记的向量（没有向量、也从没钉过一个，也算）。
+    pub(crate) fn deletion_is_current(&self) -> bool {
+        crate::storage::deletion_vector::same_vector(
+            crate::storage::deletion_vector::lookup(&self.path, self.segment_id).as_ref(),
+            self.deletion_vector.as_ref(),
+        )
+    }
+
+    /// 同一个段的另一个读视图，数据和元数据都共享。
+    fn sibling(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            data: Arc::clone(&self.data),
+            footer: Arc::clone(&self.footer),
+            data_end: self.data_end,
+            row_group_starts: Arc::clone(&self.row_group_starts),
+            segment_id: self.segment_id,
+            deletion_overlay: None,
+            deletion_vector: None,
+            txn_delete_overlay: None,
+        }
+    }
+
+    /// 同一个段的另一个读视图，删除状态换成此刻登记的向量。段文件不因为删行而
+    /// 改动，所以发布删除向量之后用它换掉缓存里的 reader，不必重读文件；已经拿着
+    /// 旧视图的语句继续看它开始时的状态。
+    pub(crate) fn with_current_deletion_vector(&self) -> Self {
+        let mut view = self.sibling();
+        view.attach_deletion_vector();
+        view
+    }
+
+    /// 同一个段的另一个读视图，带上一层事务自己的删除位图（footer ∪ 该事务未提交的
+    /// 删除）。只给扫描用的实例挂：缓存里的 reader 是多个会话共享的。
+    pub(crate) fn with_txn_delete_overlay(&self, bitmap: std::sync::Arc<Vec<u8>>) -> Self {
+        let deleted_count = bitmap.iter().map(|byte| byte.count_ones() as u64).sum();
+        let mut view = self.sibling();
+        view.txn_delete_overlay = Some(TxnDeleteOverlay {
+            bitmap,
+            deleted_count,
+        });
+        view
     }
 
     pub fn schema(&self) -> &Schema {
@@ -569,36 +650,53 @@ impl SegmentReader {
         }
     }
 
-    /// Attach a transaction's composed delete bitmap (footer ∪ deferred
-    /// tombstones of the owning transaction). Only fresh per-scan instances
-    /// receive this — the cached readers are shared across sessions.
-    pub fn set_txn_delete_overlay(&mut self, bitmap: std::sync::Arc<Vec<u8>>) {
-        let deleted_count = bitmap.iter().map(|byte| byte.count_ones() as u64).sum();
-        self.txn_delete_overlay = Some(TxnDeleteOverlay {
-            bitmap,
-            deleted_count,
-        });
-    }
-
+    /// Rows this segment reports as deleted: footer, deletion vector and —
+    /// on scan-side instances only — the owning transaction's overlay.
     pub fn deleted_row_count(&self) -> u64 {
         match &self.txn_delete_overlay {
             Some(overlay) => overlay.deleted_count,
-            None => self.footer.index.deleted_row_count,
+            None => match &self.deletion_overlay {
+                Some(overlay) => overlay.deleted_count,
+                None => self.footer.index.deleted_row_count,
+            },
         }
     }
 
+    /// Segment identity the deletion vector is addressed by; nil for a
+    /// legacy segment that has never carried one.
+    pub fn segment_id(&self) -> uuid::Uuid {
+        self.segment_id
+    }
+
+    /// The footer's own physical delete bitmap, without the deletion vector.
+    /// Immutable for the life of a segment file: row deletes no longer
+    /// rewrite footers, they publish to the vector instead.
+    pub fn footer_delete_bitmap(&self) -> &[u8] {
+        &self.footer.index.delete_bitmap
+    }
+
+    /// Deleted rows recorded by the footer itself, without the deletion
+    /// vector.
+    pub fn footer_deleted_row_count(&self) -> u64 {
+        self.footer.index.deleted_row_count
+    }
+
+    /// The segment's complete visible delete bitmap: footer, deletion
+    /// vector and — on scan-side instances only — the owning transaction's
+    /// uncommitted overlay. This is the one visibility entry every reader
+    /// goes through.
     pub fn delete_bitmap(&self) -> &[u8] {
         match &self.txn_delete_overlay {
             Some(overlay) => &overlay.bitmap,
-            None => &self.footer.index.delete_bitmap,
+            None => match &self.deletion_overlay {
+                Some(overlay) => &overlay.bitmap,
+                None => &self.footer.index.delete_bitmap,
+            },
         }
     }
 
     pub fn is_row_deleted(&self, row_id: u64) -> bool {
-        let bm = match &self.txn_delete_overlay {
-            Some(overlay) => &overlay.bitmap,
-            None => &self.footer.index.delete_bitmap,
-        };
+        let bm = self.delete_bitmap();
         if bm.is_empty() {
             return false;
         }
@@ -608,154 +706,6 @@ impl SegmentReader {
             Some(b) => (b & (1u8 << bit)) != 0,
             None => false,
         }
-    }
-
-    pub fn rewrite_footer_with_deletes(
-        path: &Path,
-        delete_bitmap: &[u8],
-        deleted_row_count: u64,
-        mode: FooterRewriteMode,
-    ) -> Result<()> {
-        // Delete rewrites use the embedded footer as the authoritative sealed
-        // snapshot. SegmentManager refreshes the sidecar separately when this
-        // is still an active segment. Unlike the read path this genuinely
-        // needs the footer bytes in memory — it copies the row-group prefix
-        // verbatim and re-checksums it — but the cost is one transient
-        // buffer per delete, never a resident object graph.
-        let source = read_embedded_footer(path)?;
-        // Validate the source footer with the full parser (footer checksum,
-        // extension structure) before copying any of it: a locally corrupt
-        // footer used to be copied verbatim and "laundered" by the freshly
-        // recomputed checksum.
-        let parsed = parse_segment_footer(&source.footer)?;
-
-        // The rebuilt footer keeps the row-group prefix (including the
-        // per-row-group CRC extensions) verbatim — the column blocks are
-        // untouched — and replaces the delete section, so the whole-footer
-        // checksum must be recomputed, never copied.
-        let res_offset = reserved_section_offset(&source.footer)?;
-        let mut new_footer = Vec::with_capacity(res_offset + 20 + delete_bitmap.len());
-        new_footer.extend_from_slice(&source.footer[..res_offset]);
-        new_footer.extend_from_slice(&deleted_row_count.to_le_bytes());
-        new_footer.extend_from_slice(&(delete_bitmap.len() as u32).to_le_bytes());
-        if !delete_bitmap.is_empty() {
-            new_footer.extend_from_slice(delete_bitmap);
-        }
-        // Preserve footer tail TLV entries across the rewrite, then
-        // close with a fresh whole-footer checksum (always last).
-        new_footer.extend_from_slice(&encode_footer_tail(&parsed.tail));
-        append_footer_crc(&mut new_footer);
-
-        // The in-place truncate-and-rewrite below is not atomic: a crash
-        // between `set_len` and the new footer reaching disk would leave the
-        // segment with neither embedded footer nor sidecar, silently dropping
-        // its data from every scan. A journal file (`<segment>.del`) makes
-        // the rewrite recoverable — see `repair_pending_footer_rewrite`
-        // (V01) and `recover_statement_footer_journals` (V02).
-        let journal = pending_delete_journal_path(path);
-        let deferred = match mode {
-            FooterRewriteMode::Immediate => {
-                write_delete_journal(&journal, source.data_end, &new_footer)?;
-                None
-            }
-            FooterRewriteMode::Deferred(image_checks) => {
-                write_delete_journal_v2(
-                    &journal,
-                    source.data_end,
-                    &new_footer,
-                    // Undo: the exact pre-rewrite footer bytes and their
-                    // truncation point, both read from the live segment.
-                    source.data_end,
-                    &source.footer,
-                    &image_checks,
-                )?;
-                Some(())
-            }
-        };
-
-        Self::apply_footer_bytes_with_retry(path, source.data_end, &new_footer)?;
-        if deferred.is_none() {
-            let _ = fs::remove_file(&journal);
-        }
-        // A deferred journal survives until the statement's other legs are
-        // durable — the caller clears it (`clear_deferred_delete_journal`)
-        // or startup recovery rolls the footer back.
-        Ok(())
-    }
-
-    /// Truncate to `data_end` and append the new footer, retrying with
-    /// backoff: on Windows, `set_len` fails while a reader holds the segment
-    /// mmapped (ERROR_USER_MAPPED_FILE). The write is idempotent, so
-    /// retrying the whole body after a partial attempt is safe. A long
-    /// analytical scan easily holds its mmap for many seconds, so the window
-    /// grows to ~10s (fixed 200ms steps); a delete failing here used to
-    /// leave the statement partially applied.
-    fn apply_footer_bytes_with_retry(path: &Path, data_end: u64, footer: &[u8]) -> Result<()> {
-        const ATTEMPTS: usize = 50;
-        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
-        let mut last_err = None;
-        for attempt in 0..ATTEMPTS {
-            let result = (|| -> Result<()> {
-                let mut file = fs::OpenOptions::new().write(true).open(path)?;
-                file.set_len(data_end)?;
-                file.seek(SeekFrom::Start(data_end))?;
-                file.write_all(footer)?;
-                file.write_all(&data_end.to_le_bytes())?;
-                file.flush()?;
-                file.sync_all()?;
-                Ok(())
-            })();
-            match result {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    // Non-retryable errors (permissions, missing file) fail
-                    // fast instead of burning the full retry window.
-                    if !error_is_retryable_file_conflict(&err) {
-                        return Err(err);
-                    }
-                    last_err = Some(err);
-                    if attempt + 1 < ATTEMPTS {
-                        std::thread::sleep(RETRY_DELAY);
-                    }
-                }
-            }
-        }
-        Err(last_err
-            .unwrap_or_else(|| TaibaiError::Storage("segment footer rewrite failed".to_string())))
-    }
-
-    /// Complete or discard an interrupted delete-footer rewrite. Returns
-    /// `true` when the embedded footer was repaired from the journal.
-    pub fn repair_pending_footer_rewrite(path: &Path) -> Result<bool> {
-        let journal = pending_delete_journal_path(path);
-        if !journal.exists() {
-            return Ok(false);
-        }
-        if journal_is_deferred(&journal) {
-            // A deferred (V02) journal belongs to a possibly in-flight
-            // multi-leg statement: only startup recovery may judge it, never
-            // a concurrent discovery pass.
-            return Ok(false);
-        }
-        let Some((data_end, footer)) = read_delete_journal(&journal)? else {
-            // Unreadable journal: nothing we can safely apply. Remove it so
-            // it does not mask future rewrites of this segment.
-            let _ = fs::remove_file(&journal);
-            return Ok(false);
-        };
-        if Self::read_dat_footer_source(path, None).is_ok() {
-            // The embedded footer parses: the rewrite had completed and only
-            // the journal removal was lost.
-            let _ = fs::remove_file(&journal);
-            return Ok(false);
-        }
-        tracing::warn!(
-            file = %path.display(),
-            "repairing segment from interrupted delete-footer journal"
-        );
-        Self::apply_footer_bytes_with_retry(path, data_end, &footer)?;
-        let _ = fs::remove_file(&journal);
-        Ok(true)
     }
 
     fn read_footer_source(path: &Path, file_len_hint: Option<u64>) -> Result<FooterSource> {
@@ -1705,261 +1655,81 @@ fn split_column(col: &ColumnArray, start: usize, end: usize) -> ColumnArray {
 }
 
 // ---------------------------------------------------------------------------
-// Delete-footer rewrite journal
+// 升级兼容：旧版删除日志（`<段文件>.del`）
 //
-// `<segment-file>.del` records the exact bytes of a pending in-place header
-// rewrite before truncation starts, so a crash mid-rewrite can be repaired
-// on the next open instead of silently losing the segment's data.
+// 删除靠重写 footer 的旧版本，重写之前先把新 footer 记进 `<段>.del`，重写完再删掉
+// 这个文件。新版本改用段外的删除向量，不再写它；这里只负责把升级那一刻还留在磁盘上的
+// 日志收尾，一个数据目录启动一次之后它们就不会再出现。
 //
-// V01 layout (single-leg statements, e.g. DELETE):
+// V01（单腿语句，如 DELETE）：重写中途崩溃时留下，段可能没有可读的 footer。
 //   magic(8) | data_end u64 | footer_len u32 | footer bytes | crc32 u32
-// Removed as soon as the new footer lands; discovery repairs forward-only.
+//   处理：footer 读不出来就按日志把这次重写补完（只能向前，删除已经发出去了）。
 //
-// V02 layout (multi-leg statements, e.g. UPDATE's tombstone leg):
+// V02（多腿语句，如 UPDATE 的删除腿）：语句的其它腿落盘之前留下，带旧 footer 和水位。
 //   magic(8) | new_data_end u64 | new_footer_len u32 | new_footer
 //          | old_data_end u64 | old_footer_len u32 | old_footer
 //          | checks u32 | per check: uuid(16) | part_len u32 | part
 //                                   | expected_rows u64 | crc32 u32
-// The old footer is the UNDO; the image checks are the statement's
-// durability watermark (effect verification, the flush-intent pattern).
-// The journal survives until the caller clears it after the other legs are
-// durable; `recover_statement_footer_journals` rolls the footer back unless
-// the watermark is met. Online discovery never touches a V02 journal.
+//   处理：footer 读得出来且水位满足，说明语句已经完成，只删日志；否则回到旧 footer，
+//   把这次删除撤掉（语句丢了，表是一致的）。
 // ---------------------------------------------------------------------------
+
+use crate::storage::deletion_vector::ImageDurabilityCheck;
 
 const DELETE_JOURNAL_MAGIC: &[u8; 8] = b"TBDELJ01";
 const DELETE_JOURNAL_MAGIC_V2: &[u8; 8] = b"TBDELJ02";
 
-/// One leg of a multi-leg statement's durability watermark: the reinserted
-/// image rows of an UPDATE become durable in this memtable's tail at commit;
-/// recovery compares frame-walked tail rows against `expected_rows` to
-/// decide roll-forward vs roll-back.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImageDurabilityCheck {
-    pub memtable_id: uuid::Uuid,
-    pub partition: String,
-    pub expected_rows: u64,
-}
-
-/// Journal lifecycle of a footer rewrite.
-#[derive(Debug, Clone, Default)]
-pub enum FooterRewriteMode {
-    /// Single-leg statement: the journal is removed as soon as the footer
-    /// lands (V01); discovery's repair completes it forward-only.
-    #[default]
-    Immediate,
-    /// Multi-leg statement: the journal also records the OLD footer (undo)
-    /// and the image watermark (V02) and survives until the caller clears
-    /// it (or startup recovery rolls it back).
-    Deferred(Vec<ImageDurabilityCheck>),
-}
-
-fn pending_delete_journal_path(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(".del");
-    PathBuf::from(name)
-}
-
-/// Remove a deferred journal after the statement's other legs are durable.
-/// Best-effort: a leftover journal is re-judged (and removed) by startup
-/// recovery, so a failed unlink cannot corrupt anything.
-pub fn clear_deferred_delete_journal(segment_path: &Path) {
-    let journal = pending_delete_journal_path(segment_path);
-    let _ = fs::remove_file(&journal);
-}
-
-/// In-process twin of [`recover_statement_footer_journals`]'s roll-forward
-/// judgement: remove the deferred journal at `segment_path` only when the
-/// statement it records is provably complete — the embedded footer parses
-/// and every image watermark is durable.
-///
-/// Callers that just made their own images durable (REPLACE after its tail
-/// commit wait) pass through in the common uncontended case. When a LATER
-/// statement on the same segment has already replaced the journal, the
-/// judgement runs on THAT statement's watermark, so a racing statement's
-/// undo is never discarded before its own images are durable — the same
-/// criterion startup recovery would apply to the leftover.
-///
-/// Must be serialized against journal writers (the table mutation lock):
-/// without it a check-then-remove could delete a journal that a concurrent
-/// rewrite just swapped in. Startup recovery is naturally exclusive.
-///
-/// A journal with an EMPTY check list is never removed here: an empty
-/// watermark cannot prove durability, so the decision is left to startup
-/// recovery (whose conservative roll-back only trades a lost statement for
-/// a consistent table).
-pub fn clear_deferred_delete_journal_when_satisfied(table_dir: &Path, segment_path: &Path) {
-    let journal_path = pending_delete_journal_path(segment_path);
-    let Ok(Some(journal)) = read_delete_journal_v2(&journal_path) else {
-        return;
-    };
-    let satisfied = !journal.image_checks.is_empty()
-        && SegmentReader::read_dat_footer_source(segment_path, None).is_ok()
-        && journal.image_checks.iter().all(|check| {
-            crate::storage::core::durable_tail::durable_tail_rows_for_memtable(
-                table_dir,
-                check.memtable_id,
-            ) >= check.expected_rows
-        });
-    if satisfied {
-        let _ = fs::remove_file(&journal_path);
-    }
-}
-
-/// Clear the deferred journal of a statement that just COMPLETED (its rows
-/// are durable in a tail, or a failed tail commit was already rescued by a
-/// segment flush, which the tail-only watermark cannot see). The journal is
-/// removed when its redo is provably THIS statement's rewrite — the delete
-/// section of the recorded new footer equals the `(bitmap, count)` the
-/// caller wrote — and ownership is unforgeable: a later statement rewriting
-/// the same segment always adds tombstones, so its absolute state differs.
-/// A journal left by a LATER statement is judged on that statement's own
-/// watermark (the roll-forward criterion).
-///
-/// Same serialization requirement as
-/// [`clear_deferred_delete_journal_when_satisfied`]: callers hold the table
-/// mutation lock.
-pub fn clear_deferred_delete_journal_for_statement(
-    table_dir: &Path,
-    segment_path: &Path,
-    new_bitmap: &[u8],
-    new_deleted_count: u64,
-) {
-    let journal_path = pending_delete_journal_path(segment_path);
-    let Ok(Some(journal)) = read_delete_journal_v2(&journal_path) else {
-        return;
-    };
-    let ours = parse_segment_footer(&journal.new_footer)
-        .map(|footer| {
-            footer.deleted_row_count == new_deleted_count && footer.delete_bitmap == new_bitmap
-        })
-        .unwrap_or(false);
-    if ours {
-        let _ = fs::remove_file(&journal_path);
-        return;
-    }
-    clear_deferred_delete_journal_when_satisfied(table_dir, segment_path);
-}
-
-fn write_delete_journal(journal: &Path, data_end: u64, footer: &[u8]) -> Result<()> {
-    let mut body = Vec::with_capacity(footer.len() + 12);
-    body.extend_from_slice(&data_end.to_le_bytes());
-    body.extend_from_slice(&(footer.len() as u32).to_le_bytes());
-    body.extend_from_slice(footer);
-    write_journal_file(journal, DELETE_JOURNAL_MAGIC, &body)
-}
-
-fn write_delete_journal_v2(
-    journal: &Path,
-    new_data_end: u64,
-    new_footer: &[u8],
+/// A deferred (V02) delete-footer journal: the rewrite it describes, the
+/// footer to fall back to, and the image watermark that decides between them.
+struct LegacyDeferredJournal {
     old_data_end: u64,
-    old_footer: &[u8],
-    image_checks: &[ImageDurabilityCheck],
-) -> Result<()> {
-    let mut body = Vec::with_capacity(new_footer.len() + old_footer.len() + 28);
-    body.extend_from_slice(&new_data_end.to_le_bytes());
-    body.extend_from_slice(&(new_footer.len() as u32).to_le_bytes());
-    body.extend_from_slice(new_footer);
-    body.extend_from_slice(&old_data_end.to_le_bytes());
-    body.extend_from_slice(&(old_footer.len() as u32).to_le_bytes());
-    body.extend_from_slice(old_footer);
-    body.extend_from_slice(&(image_checks.len() as u32).to_le_bytes());
-    for check in image_checks {
-        body.extend_from_slice(check.memtable_id.as_bytes());
-        body.extend_from_slice(&(check.partition.len() as u32).to_le_bytes());
-        body.extend_from_slice(check.partition.as_bytes());
-        body.extend_from_slice(&check.expected_rows.to_le_bytes());
-    }
-    write_journal_file(journal, DELETE_JOURNAL_MAGIC_V2, &body)
+    old_footer: Vec<u8>,
+    image_checks: Vec<ImageDurabilityCheck>,
 }
 
-/// Shared tmp+fsync+rename durability: the journal must be fully durable and
-/// atomically visible before the segment's own bytes are touched.
-fn write_journal_file(journal: &Path, magic: &[u8; 8], body: &[u8]) -> Result<()> {
-    let mut crc = crc32fast::Hasher::new();
-    crc.update(body);
-    let crc = crc.finalize();
-    let tmp = {
-        let mut name = journal.as_os_str().to_os_string();
-        name.push(".tmp");
-        PathBuf::from(name)
-    };
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)?;
-    file.write_all(magic)?;
-    file.write_all(body)?;
-    file.write_all(&crc.to_le_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    // Journal visibility must be atomic: fs::rename replaces the destination
-    // on both platforms (MoveFileEx(REPLACE_EXISTING) semantics on Windows).
-    fs::rename(&tmp, journal)?;
-    Ok(())
+/// Truncate to `data_end` and append the footer, retrying with backoff: on
+/// Windows, `set_len` fails while a reader holds the segment mmapped
+/// (`ERROR_USER_MAPPED_FILE`). The write is idempotent, so retrying the whole
+/// body after a partial attempt is safe.
+fn apply_footer_bytes_with_retry(path: &Path, data_end: u64, footer: &[u8]) -> Result<()> {
+    const ATTEMPTS: usize = 50;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+    let mut last_err = None;
+    for attempt in 0..ATTEMPTS {
+        let result = (|| -> Result<()> {
+            let mut file = fs::OpenOptions::new().write(true).open(path)?;
+            file.set_len(data_end)?;
+            file.seek(SeekFrom::Start(data_end))?;
+            file.write_all(footer)?;
+            file.write_all(&data_end.to_le_bytes())?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                // Non-retryable errors (permissions, missing file) fail
+                // fast instead of burning the full retry window.
+                if !error_is_retryable_file_conflict(&err) {
+                    return Err(err);
+                }
+                last_err = Some(err);
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(RETRY_DELAY);
+                }
+            }
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| TaibaiError::Storage("segment footer rewrite failed".to_string())))
 }
 
-fn read_delete_journal(journal: &Path) -> Result<Option<(u64, Vec<u8>)>> {
-    let Ok(bytes) = fs::read(journal) else {
-        return Ok(None);
-    };
-    if bytes.starts_with(DELETE_JOURNAL_MAGIC_V2) {
-        // Deferred journal: only startup recovery may judge it.
-        return Ok(None);
-    }
-    if bytes.len() < 8 + 12 + 4 || !bytes.starts_with(DELETE_JOURNAL_MAGIC) {
-        return Ok(None);
-    }
-    decode_delete_journal_v1(&bytes)
-}
-
-fn decode_delete_journal_v1(bytes: &[u8]) -> Result<Option<(u64, Vec<u8>)>> {
-    let body = &bytes[8..bytes.len() - 4];
-    let crc = u32::from_le_bytes(
-        bytes[bytes.len() - 4..]
-            .try_into()
-            .expect("crc slice has fixed length"),
-    );
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(body);
-    if hasher.finalize() != crc {
-        return Ok(None);
-    }
-    let data_end = u64::from_le_bytes(body[0..8].try_into().expect("u64 slice"));
-    let footer_len = u32::from_le_bytes(body[8..12].try_into().expect("u32 slice")) as usize;
-    if body.len() < 12 + footer_len {
-        return Ok(None);
-    }
-    Ok(Some((data_end, body[12..12 + footer_len].to_vec())))
-}
-
-/// The decoded form of a deferred (V02) journal.
-pub struct DeferredDeleteJournal {
-    pub segment_path: PathBuf,
-    pub new_data_end: u64,
-    pub new_footer: Vec<u8>,
-    pub old_data_end: u64,
-    pub old_footer: Vec<u8>,
-    pub image_checks: Vec<ImageDurabilityCheck>,
-}
-
-fn read_delete_journal_v2(journal: &Path) -> Result<Option<DeferredDeleteJournal>> {
-    let Ok(bytes) = fs::read(journal) else {
-        return Ok(None);
-    };
-    if !bytes.starts_with(DELETE_JOURNAL_MAGIC_V2) {
-        return Ok(None);
-    }
-    // A journal always sits next to its segment: "<segment>.del".
-    let segment_path = {
-        let text = journal.to_string_lossy();
-        let stripped = text.strip_suffix(".del").unwrap_or(&text);
-        PathBuf::from(stripped)
-    };
-    if bytes.len() < 8 + 4 {
-        return Ok(None);
+/// CRC-校验过的日志正文：去掉魔数与校验和，`None` 表示文件缺失、魔数不符或校验不过。
+fn legacy_journal_body(journal: &Path, magic: &[u8; 8]) -> Option<Vec<u8>> {
+    let bytes = fs::read(journal).ok()?;
+    if bytes.len() < 8 + 4 || !bytes.starts_with(magic) {
+        return None;
     }
     let body = &bytes[8..bytes.len() - 4];
     let crc = u32::from_le_bytes(
@@ -1969,178 +1739,230 @@ fn read_delete_journal_v2(journal: &Path) -> Result<Option<DeferredDeleteJournal
     );
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(body);
-    if hasher.finalize() != crc {
-        return Ok(None);
-    }
+    (hasher.finalize() == crc).then(|| body.to_vec())
+}
+
+/// V01 日志：重写目标的 `(data_end, footer)`。
+fn read_legacy_journal_v1(journal: &Path) -> Option<(u64, Vec<u8>)> {
+    let body = legacy_journal_body(journal, DELETE_JOURNAL_MAGIC)?;
     let mut cursor = 0usize;
-    let take_u64 = |cursor: &mut usize| -> Option<u64> {
-        let next = cursor.checked_add(8)?;
-        let slice = body.get(*cursor..next)?;
-        *cursor = next;
-        Some(u64::from_le_bytes(slice.try_into().expect("u64 slice")))
-    };
-    let take_u32 = |cursor: &mut usize| -> Option<u32> {
-        let next = cursor.checked_add(4)?;
-        let slice = body.get(*cursor..next)?;
-        *cursor = next;
-        Some(u32::from_le_bytes(slice.try_into().expect("u32 slice")))
-    };
-    let Some(new_data_end) = take_u64(&mut cursor) else {
+    let data_end = legacy_take(&body, &mut cursor, 8)
+        .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))?;
+    let footer_len = legacy_take(&body, &mut cursor, 4)
+        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))? as usize;
+    let footer = legacy_take(&body, &mut cursor, footer_len)?.to_vec();
+    Some((data_end, footer))
+}
+
+/// V02 日志；不是这个魔数（包括 memtable 的同名 `.del` sidecar）返回 `Ok(None)`。
+fn read_legacy_journal_v2(journal: &Path) -> Result<Option<LegacyDeferredJournal>> {
+    let Some(body) = legacy_journal_body(journal, DELETE_JOURNAL_MAGIC_V2) else {
         return Ok(None);
     };
-    let Some(new_len) = take_u32(&mut cursor).map(|len| len as usize) else {
-        return Ok(None);
+    let mut cursor = 0usize;
+    let take = |cursor: &mut usize, len: usize| -> Result<Vec<u8>> {
+        legacy_take(&body, cursor, len)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| {
+                TaibaiError::Storage(format!(
+                    "truncated legacy delete journal: {}",
+                    journal.display()
+                ))
+            })
     };
-    let Some(new_footer) = body.get(cursor..cursor + new_len).map(|s| s.to_vec()) else {
-        return Ok(None);
-    };
-    cursor += new_len;
-    let Some(old_data_end) = take_u64(&mut cursor) else {
-        return Ok(None);
-    };
-    let Some(old_len) = take_u32(&mut cursor).map(|len| len as usize) else {
-        return Ok(None);
-    };
-    let Some(old_footer) = body.get(cursor..cursor + old_len).map(|s| s.to_vec()) else {
-        return Ok(None);
-    };
-    cursor += old_len;
-    let Some(check_count) = take_u32(&mut cursor).map(|len| len as usize) else {
-        return Ok(None);
-    };
-    let mut image_checks = Vec::with_capacity(check_count);
+    let _new_data_end = take(&mut cursor, 8)?;
+    // 新 footer 不用读：它要么已经在段里（保留），要么马上被旧 footer 盖掉（撤销）。
+    let _new_len = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap()) as usize;
+    let _new_footer = take(&mut cursor, _new_len)?;
+    let old_data_end = u64::from_le_bytes(take(&mut cursor, 8)?.try_into().unwrap());
+    let old_len = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap()) as usize;
+    let old_footer = take(&mut cursor, old_len)?;
+    let check_count = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap());
+    let mut image_checks = Vec::with_capacity(check_count.min(1 << 16) as usize);
     for _ in 0..check_count {
-        let Some(uuid_bytes) = body.get(cursor..cursor + 16).map(|s| s.to_vec()) else {
-            return Ok(None);
-        };
-        cursor += 16;
-        let memtable_id = uuid::Uuid::from_slice(&uuid_bytes).map_err(|error| {
-            TaibaiError::Storage(format!("bad memtable id in journal: {error}"))
+        let memtable_id = uuid::Uuid::from_slice(&take(&mut cursor, 16)?).map_err(|error| {
+            TaibaiError::Storage(format!("bad memtable id in legacy delete journal: {error}"))
         })?;
-        let Some(part_len) = take_u32(&mut cursor).map(|len| len as usize) else {
-            return Ok(None);
-        };
-        let Some(part_slice) = body.get(cursor..cursor + part_len) else {
-            return Ok(None);
-        };
-        let partition = String::from_utf8_lossy(part_slice).into_owned();
-        cursor += part_len;
-        let Some(expected_rows) = take_u64(&mut cursor) else {
-            return Ok(None);
-        };
+        let part_len = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap()) as usize;
+        let partition = String::from_utf8_lossy(&take(&mut cursor, part_len)?).into_owned();
+        let expected_rows = u64::from_le_bytes(take(&mut cursor, 8)?.try_into().unwrap());
         image_checks.push(ImageDurabilityCheck {
             memtable_id,
             partition,
             expected_rows,
         });
     }
-    Ok(Some(DeferredDeleteJournal {
-        segment_path,
-        new_data_end,
-        new_footer,
+    Ok(Some(LegacyDeferredJournal {
         old_data_end,
         old_footer,
         image_checks,
     }))
 }
 
-/// Whether the journal at `journal` carries the deferred (V02) magic.
-fn journal_is_deferred(journal: &Path) -> bool {
-    let Ok(mut file) = fs::File::open(journal) else {
-        return false;
-    };
-    let mut magic = [0u8; 8];
-    use std::io::Read as _;
-    file.read_exact(&mut magic)
-        .is_ok_and(|_| magic == *DELETE_JOURNAL_MAGIC_V2)
+fn legacy_take<'a>(body: &'a [u8], cursor: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = cursor.checked_add(len).filter(|end| *end <= body.len())?;
+    let slice = &body[*cursor..end];
+    *cursor = end;
+    Some(slice)
 }
 
-/// Startup-time judgement of deferred (V02) delete-footer journals, one
-/// table directory at a time. Single-writer per data dir means nothing is
-/// in flight here, so the decision is safe to make now:
-///
-/// - embedded footer unreadable → the rewrite was interrupted mid-apply →
-///   roll BACK to the journal's old footer (the statement cannot have
-///   completed);
-/// - footer readable and every image check's durable-tail watermark met →
-///   the statement completed after the rewrite → roll FORWARD (journal is
-///   stale, just remove it);
-/// - footer readable but any watermark unmet → the crash landed between
-///   the tombstones and the image commit → roll BACK, restoring the
-///   matched rows (the statement is lost, the table is consistent).
-///
-/// Every performed rollback is recorded in `<data_dir>/.taibai-footer-
-/// rollbacks` (durable before the journal is removed) so engine startup can
-/// compensate standbys that already applied the pre-rollback
-/// DeleteFooterRewrite event — see `drain_footer_rollback_compensations`.
-///
-/// Effect verification instead of step tracking mirrors the flush-intent
-/// arbitration in the durable tail.
-pub fn recover_statement_footer_journals(table_dir: &Path) {
+/// 启动时收尾一个表目录里的旧版删除日志。只在升级后的首次启动有活干。出错只告警、
+/// 日志原样留给下次启动：一个修不好的段不能拖住整个库的启动。
+pub(crate) fn recover_legacy_delete_journals(table_dir: &Path) {
     let Ok(entries) = fs::read_dir(table_dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        let journal = entry.path();
+        let Some(segment_name) = journal
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".del"))
+        else {
             continue;
         };
-        if !name.ends_with(".del") {
+        // Memtable 的 tombstone sidecar 也叫 `.del`，归 durable tail 管。
+        if !crate::storage::segment::store::is_segment_filename(segment_name) {
             continue;
         }
-        let journal = match read_delete_journal_v2(&path) {
-            Ok(Some(journal)) => journal,
-            Ok(None) => continue, // V01 (or absent): discovery's repair owns it
-            Err(error) => {
-                tracing::warn!(
-                    journal = %path.display(),
-                    error = %error,
-                    "statement journal unreadable; leaving it for discovery repair"
-                );
-                continue;
-            }
-        };
-        let segment = &journal.segment_path;
-        let roll_forward = SegmentReader::read_dat_footer_source(segment, None).is_ok()
-            && !journal.image_checks.is_empty()
-            && journal.image_checks.iter().all(|check| {
-                crate::storage::core::durable_tail::durable_tail_rows_for_memtable(
-                    table_dir,
-                    check.memtable_id,
-                ) >= check.expected_rows
-            });
-        if roll_forward {
-            tracing::info!(
-                segment = %segment.display(),
-                "statement journal: tombstone rewrite confirmed by durable images; rolling forward"
-            );
-        } else {
-            tracing::warn!(
-                segment = %segment.display(),
-                checks = journal.image_checks.len(),
-                "statement journal: images not durable; rolling footer back to pre-statement state"
-            );
-            if let Err(error) = SegmentReader::apply_footer_bytes_with_retry(
-                segment,
-                journal.old_data_end,
-                &journal.old_footer,
-            ) {
-                tracing::error!(
-                    segment = %segment.display(),
-                    error = %error,
-                    "statement journal rollback failed; journal kept for the next startup"
-                );
-                continue;
-            }
-            // Record the rollback BEFORE removing the journal, and durably:
-            // a crash in between leaves both, and the next startup judges the
-            // (idempotent) rollback again and re-records it.
-            record_footer_rollback(table_dir, segment);
+        let segment = table_dir.join(segment_name);
+        match read_legacy_journal_v2(&journal) {
+            Ok(Some(deferred)) => recover_legacy_deferred(table_dir, &segment, &journal, deferred),
+            Ok(None) => recover_legacy_immediate(&segment, &journal),
+            Err(error) => tracing::warn!(
+                journal = %journal.display(),
+                error = %error,
+                "legacy delete journal unreadable; leaving it for the next startup"
+            ),
         }
-        let _ = fs::remove_file(&path);
     }
 }
 
+/// V01：把一次没做完的 footer 重写补完。只能向前——这次删除已经对外发出去了。
+fn recover_legacy_immediate(segment: &Path, journal: &Path) {
+    let segment_intact = SegmentReader::read_dat_footer_source(segment, None).is_ok();
+    let Some((data_end, footer)) = read_legacy_journal_v1(journal) else {
+        if segment_intact {
+            // 重写其实做完了，只是没来得及删日志。
+            let _ = fs::remove_file(journal);
+        } else {
+            tracing::error!(
+                journal = %journal.display(),
+                segment = %segment.display(),
+                "legacy delete journal is unreadable and the segment footer is broken; journal kept"
+            );
+        }
+        return;
+    };
+    if segment_intact {
+        let _ = fs::remove_file(journal);
+        return;
+    }
+    tracing::warn!(
+        segment = %segment.display(),
+        "completing an interrupted delete-footer rewrite from its legacy journal"
+    );
+    if let Err(error) = apply_footer_bytes_with_retry(segment, data_end, &footer) {
+        tracing::error!(
+            segment = %segment.display(),
+            error = %error,
+            "legacy delete-footer rewrite could not be completed; journal kept for the next startup"
+        );
+        return;
+    }
+    let _ = fs::remove_file(journal);
+}
+
+/// V02：语句的其它腿落盘了就保留新 footer，否则回到旧 footer。
+fn recover_legacy_deferred(
+    table_dir: &Path,
+    segment: &Path,
+    journal: &Path,
+    deferred: LegacyDeferredJournal,
+) {
+    let roll_forward = SegmentReader::read_dat_footer_source(segment, None).is_ok()
+        && !deferred.image_checks.is_empty()
+        && deferred.image_checks.iter().all(|check| {
+            crate::storage::core::durable_tail::durable_tail_rows_for_memtable(
+                table_dir,
+                check.memtable_id,
+            ) >= check.expected_rows
+        });
+    if roll_forward {
+        tracing::info!(
+            segment = %segment.display(),
+            "legacy delete journal: statement confirmed by durable images; keeping the footer"
+        );
+    } else {
+        tracing::warn!(
+            segment = %segment.display(),
+            checks = deferred.image_checks.len(),
+            "legacy delete journal: images not durable; restoring the pre-statement footer"
+        );
+        if let Err(error) =
+            apply_footer_bytes_with_retry(segment, deferred.old_data_end, &deferred.old_footer)
+        {
+            tracing::error!(
+                segment = %segment.display(),
+                error = %error,
+                "legacy delete journal rollback failed; journal kept for the next startup"
+            );
+            return;
+        }
+        // 先记补偿再删日志：中间崩溃的话，下次启动幂等地再判一次、再记一次。
+        record_footer_rollback(segment);
+    }
+    let _ = fs::remove_file(journal);
+}
+
+/// 测试夹具：旧版本的日志早就没有生产代码会写了，只有测试还需要造出来验证收尾逻辑。
+#[cfg(test)]
+pub(crate) mod legacy_journal_writers {
+    use super::*;
+
+    fn write_journal_file(journal: &Path, magic: &[u8; 8], body: &[u8]) {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(body);
+        let mut bytes = Vec::with_capacity(12 + body.len());
+        bytes.extend_from_slice(magic);
+        bytes.extend_from_slice(body);
+        bytes.extend_from_slice(&hasher.finalize().to_le_bytes());
+        fs::write(journal, bytes).expect("write legacy delete journal");
+    }
+
+    pub(crate) fn write_immediate(journal: &Path, data_end: u64, footer: &[u8]) {
+        let mut body = Vec::with_capacity(footer.len() + 12);
+        body.extend_from_slice(&data_end.to_le_bytes());
+        body.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+        body.extend_from_slice(footer);
+        write_journal_file(journal, DELETE_JOURNAL_MAGIC, &body);
+    }
+
+    pub(crate) fn write_deferred(
+        journal: &Path,
+        new_data_end: u64,
+        new_footer: &[u8],
+        old_data_end: u64,
+        old_footer: &[u8],
+        image_checks: &[ImageDurabilityCheck],
+    ) {
+        let mut body = Vec::with_capacity(new_footer.len() + old_footer.len() + 28);
+        body.extend_from_slice(&new_data_end.to_le_bytes());
+        body.extend_from_slice(&(new_footer.len() as u32).to_le_bytes());
+        body.extend_from_slice(new_footer);
+        body.extend_from_slice(&old_data_end.to_le_bytes());
+        body.extend_from_slice(&(old_footer.len() as u32).to_le_bytes());
+        body.extend_from_slice(old_footer);
+        body.extend_from_slice(&(image_checks.len() as u32).to_le_bytes());
+        for check in image_checks {
+            body.extend_from_slice(check.memtable_id.as_bytes());
+            body.extend_from_slice(&(check.partition.len() as u32).to_le_bytes());
+            body.extend_from_slice(check.partition.as_bytes());
+            body.extend_from_slice(&check.expected_rows.to_le_bytes());
+        }
+        write_journal_file(journal, DELETE_JOURNAL_MAGIC_V2, &body);
+    }
+}
 // ---------------------------------------------------------------------------
 // Standby compensation for rolled-back footer rewrites
 //
@@ -2161,7 +1983,11 @@ pub fn footer_rollback_log_path(data_dir: &Path) -> PathBuf {
 /// recovery just performed. Best-effort beyond the rollback itself: a lost
 /// record only delays standby convergence (the standby diverges until
 /// re-bootstrapped), it cannot corrupt the primary.
-fn record_footer_rollback(table_dir: &Path, segment_path: &Path) {
+/// `segment_path` is a segment file directly inside `<data_dir>/<db>/<table>/`.
+pub(crate) fn record_footer_rollback(segment_path: &Path) {
+    let Some(table_dir) = segment_path.parent() else {
+        return;
+    };
     let Some(table) = table_dir.file_name().and_then(|name| name.to_str()) else {
         return;
     };
@@ -2196,7 +2022,7 @@ fn record_footer_rollback(table_dir: &Path, segment_path: &Path) {
 }
 
 /// Drain the rollback compensation log: for every recorded rollback, read
-/// the segment's CURRENT (post-recovery) embedded footer state and hand it
+/// the segment's CURRENT (post-recovery) visible delete state and hand it
 /// to `emit` — the caller turns each `(segment, bitmap, deleted_count)`
 /// triple into a DeleteFooterRewrite replication event, which is idempotent
 /// on standbys because the bitmap is absolute. The log is truncated
@@ -2218,29 +2044,21 @@ pub fn drain_footer_rollback_compensations(
             continue;
         };
         let segment_path = PathBuf::from(segment);
-        match read_embedded_footer(&segment_path) {
-            Ok(source) => match parse_segment_footer(&source.footer) {
-                Ok(parsed) => {
-                    tracing::info!(
-                        db,
-                        table,
-                        segment = %segment_path.display(),
-                        "emitting footer-rollback compensation event"
-                    );
-                    emit(
-                        &segment_path,
-                        &parsed.delete_bitmap,
-                        parsed.deleted_row_count,
-                    );
-                }
-                Err(error) => tracing::warn!(
+        // 经 reader 取的是完整可见状态（footer ∪ 删除向量），不是 footer 本身。
+        match SegmentReader::open(&segment_path) {
+            Ok(reader) => {
+                tracing::info!(
                     db,
                     table,
                     segment = %segment_path.display(),
-                    error = %error,
-                    "rollback compensation: footer unparseable; skipping"
-                ),
-            },
+                    "emitting footer-rollback compensation event"
+                );
+                emit(
+                    &segment_path,
+                    reader.delete_bitmap(),
+                    reader.deleted_row_count(),
+                );
+            }
             Err(error) => tracing::warn!(
                 db,
                 table,

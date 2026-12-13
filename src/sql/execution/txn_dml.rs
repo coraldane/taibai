@@ -7,7 +7,7 @@
 //! transaction only). ROLLBACK drops the registry entry — no durable state
 //! was touched, which also makes a crash equivalent to ROLLBACK. COMMIT
 //! materializes everything under the table mutation locks right before the
-//! memtable visibility flip, reusing the same journaled footer rewrites as
+//! memtable visibility flip, publishing to the same deletion vectors as
 //! auto-commit DML.
 //!
 //! Scope: tables with primary keys, unique or secondary indexes, HOT
@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 use crate::common::error::{Result, TaibaiError};
 use crate::storage::catalog::schema::TableMeta;
+use crate::storage::deletion_vector::StatementKind;
+use crate::storage::segment_manager::{DeleteTarget, ProvisionalDeletes};
 use crate::storage::core::memtable::MemTable;
 use crate::storage::core::txn_mutations::{filter_batch_excluding_positions, TxnMutations};
 use crate::storage::segment::delete_bitmap;
@@ -989,28 +991,29 @@ pub(crate) fn exec_update_in_txn(
 // ---------------------------------------------------------------------------
 
 /// Durable state written by [`materialize_txn_mutations_at_commit`] that must
-/// be finalized — journals and memtable guards cleared — once COMMIT's tail
-/// fsync (or its segment-flush rescue) makes the transaction's images
-/// durable. Kept opaque to the caller; consumed by
+/// be finalized — provisional deletes settled, memtable guards cleared — once
+/// COMMIT's tail fsync (or its segment-flush rescue) makes the transaction's
+/// images durable. Kept opaque to the caller; consumed by
 /// [`finish_materialization`].
 #[derive(Default)]
 pub(crate) struct TxnMaterialization {
-    footers: Vec<(String, String, std::path::PathBuf, Vec<u8>, u64)>,
+    /// 每张表最多一条：那条语句在该表所有段上的删除腿。
+    deletes: Vec<ProvisionalDeletes>,
     memtables: Vec<(String, String, uuid::Uuid)>,
 }
 
 /// Materialize the transaction's deferred mutations: physically remove the
-/// memtable rows, rewrite the segment footers with the union tombstones,
-/// publish the deferred change events, fix the catalog counters. Runs under
-/// the same table/partition mutation locks as auto-commit DML. Called by the
-/// engine right before the memtable visibility flip, so concurrent readers
-/// never observe old and new rows at the same time.
+/// memtable rows, publish the union tombstones to the segments' deletion
+/// vectors, publish the deferred change events, fix the catalog counters.
+/// Runs under the same table/partition mutation locks as auto-commit DML.
+/// Called by the engine right before the memtable visibility flip, so
+/// concurrent readers never observe old and new rows at the same time.
 ///
-/// Every tombstone leg runs under the DEFERRED journal lifecycle carrying
-/// the transaction's own memtables as the image watermark, mirroring
-/// auto-commit UPDATE: a crash between this materialization and COMMIT's
-/// tail fsync rolls the tombstones back at startup instead of deleting rows
-/// whose replacement images were lost.
+/// Every table's tombstone leg is one provisional statement carrying the
+/// transaction's own memtables as the image watermark, mirroring auto-commit
+/// UPDATE: a crash between this materialization and COMMIT's tail fsync rolls
+/// the tombstones back at startup instead of deleting rows whose replacement
+/// images were lost.
 pub(crate) fn materialize_txn_mutations_at_commit(
     engine: &Engine,
     txn_id: u64,
@@ -1030,25 +1033,15 @@ pub(crate) fn materialize_txn_mutations_at_commit(
 }
 
 /// After COMMIT made the transaction's images durable (tail fsync or the
-/// segment-flush redrive), the deferred journals and memtable guards written
-/// by materialization are unconditionally correct: clear them under the same
-/// locks they were written under. The footer clear is ownership-checked, so
-/// a later statement's journal on the same segment is never discarded.
-/// Best-effort — a leftover is re-judged by startup recovery, which finds
-/// the watermark satisfied and rolls forward.
+/// segment-flush redrive), the provisional deletes and memtable guards written
+/// by materialization are unconditionally correct: settle and clear them.
+/// Settling is keyed by the statement's own number, so it cannot touch a
+/// later statement's deletes. Best-effort — a leftover is confirmed by
+/// startup recovery, which finds the watermark satisfied.
 pub(crate) fn finish_materialization(engine: &Engine, done: TxnMaterialization) {
     let mgr = engine.segment_mgr();
-    for (db, table, seg_path, bitmap, deleted) in &done.footers {
-        let table_dir = engine.data_dir().join(db).join(table);
-        let seg_path = seg_path.clone();
-        let bitmap = bitmap.clone();
-        let deleted = *deleted;
-        let _ = mgr.with_table_mutation_lock(db, table, || {
-            crate::storage::segment::reader::clear_deferred_delete_journal_for_statement(
-                &table_dir, &seg_path, &bitmap, deleted,
-            );
-            Ok(())
-        });
+    for provisional in &done.deletes {
+        mgr.settle_deletes(provisional);
     }
     for (db, table, memtable_id) in &done.memtables {
         let table_dir = engine.data_dir().join(db).join(table);
@@ -1092,41 +1085,34 @@ fn materialize_tables(
                 ));
             }
             // 2. Segment tombstones: union the recorded ids into the fresh
-            //    footer bitmap (the segment may have grown since planning)
-            //    and rewrite via the journaled, idempotent path — DEFERRED,
-            //    carrying the watermark, so a crash before COMMIT's tail
-            //    fsync restores the pre-statement footers.
+            //    delete state (the segment may have grown since planning) and
+            //    publish every segment of this table as ONE statement —
+            //    provisional, carrying the watermark, so a crash before
+            //    COMMIT's tail fsync restores the pre-statement state.
+            let mut targets = Vec::with_capacity(table_mutations.segments.len());
             for entry in &table_mutations.segments {
                 let reader = mgr.open_reader(&entry.path)?;
                 let total_rows = reader.row_count();
-                let bitmap_bytes = total_rows.div_ceil(8) as usize;
-                let mut bitmap = vec![0u8; bitmap_bytes];
-                let footer_bitmap = reader.delete_bitmap();
-                let copy_len = footer_bitmap.len().min(bitmap_bytes);
-                bitmap[..copy_len].copy_from_slice(&footer_bitmap[..copy_len]);
+                let mut bitmap = vec![0u8; total_rows.div_ceil(8) as usize];
+                let visible = reader.delete_bitmap();
+                let copy_len = visible.len().min(bitmap.len());
+                bitmap[..copy_len].copy_from_slice(&visible[..copy_len]);
                 for &row_id in &entry.row_ids {
                     if (row_id as usize) < total_rows as usize {
                         delete_bitmap::mark_deleted(&mut bitmap, row_id);
                     }
                 }
-                let deleted_count: u64 = bitmap.iter().map(|byte| byte.count_ones() as u64).sum();
-                drop(reader);
-                mgr.rewrite_delete_footer_with_mode(
-                    &entry.path,
-                    &bitmap,
-                    deleted_count,
-                    crate::storage::segment::reader::FooterRewriteMode::Deferred(
-                        watermark.as_slice().to_vec(),
-                    ),
-                )?;
-                done.footers.push((
-                    table_mutations.db.clone(),
-                    table_mutations.table.clone(),
-                    entry.path.clone(),
+                targets.push(DeleteTarget {
+                    path: entry.path.clone(),
                     bitmap,
-                    deleted_count,
-                ));
+                });
             }
+            let publication = mgr.publish_deletes(
+                &targets,
+                &StatementKind::Provisional(watermark.as_slice().to_vec()),
+            )?;
+            done.deletes
+                .extend(publication.provisional.iter().cloned());
             // 3. Deferred change events, matching the auto-commit order:
             //    deletions first, then the post-update images.
             for batch in &table_mutations.deferred_delete_batches {
@@ -1185,7 +1171,7 @@ fn materialize_memtable(
     engine: &Engine,
     memtable: &Arc<MemTable>,
     positions: &BTreeSet<u32>,
-    watermark: &[crate::storage::segment::reader::ImageDurabilityCheck],
+    watermark: &[crate::storage::deletion_vector::ImageDurabilityCheck],
 ) -> Result<()> {
     let Some(snapshot) = memtable.read_snapshot_arc() else {
         return Err(TaibaiError::Internal(

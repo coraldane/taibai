@@ -38,9 +38,9 @@ replication:
 - `SegmentUpdate`（`Prefix`/`Final`）：flush 后活动段的可见前缀推进、seal 后
   段定稿。事件只带元数据；备机按需用 `REPL_SEGMENT_FETCH` 拉取段字节，
   tmp+rename 原子落盘，然后清理被覆盖的 tail 与 memtable。
-- `DeleteFooterRewrite`：DELETE/REPLACE 的段级墓碑。位图是段的绝对删除
-  状态（非增量），备机幂等重写本地 footer；段尚未送达时先排队，段到位后
-  补应用。
+- `DeleteFooterRewrite`：DELETE/REPLACE/UPDATE 的段级删除。位图是段的绝对删除
+  状态（非增量），备机把它幂等地应用到自己这份段的删除向量里（段文件同样
+  不动）；段尚未送达时先排队，段到位后补应用。
 - `SegmentsReplaced`：compaction/UPDATE 的段替换。备机拉取新段、删除退役段。
 - `SegmentsRemoved`：TTL 分区清理删除的段文件。
 - `CatalogSnapshot`：DDL 后整库 catalog JSON 快照（空载荷 = DROP DATABASE）。

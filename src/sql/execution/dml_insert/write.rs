@@ -387,29 +387,12 @@ pub fn exec_replace(
 
     profile.phase("cleanup");
     // The staged replacement rows are durable: the tombstone legs are now
-    // unconditionally correct. Clear the deferred journals under a brief
-    // second table-lock acquisition — journals are only ever written under
-    // this lock, so the ownership-matched clear cannot race a concurrent
-    // statement replacing the same journal path. Best effort: a leftover is
-    // re-judged by startup recovery, which finds the watermark met and rolls
-    // forward.
-    if !undo.segment_footers.is_empty() {
-        let table_dir = engine.data_dir().join(db).join(table);
-        let journal_segments: Vec<(std::path::PathBuf, Vec<u8>, u64)> = undo
-            .segment_footers
-            .iter()
-            .map(|(path, _, _, bitmap, deleted)| (path.clone(), bitmap.clone(), *deleted))
-            .collect();
-        let _ = engine
-            .segment_mgr()
-            .with_table_mutation_lock(db, table, || {
-                for (path, bitmap, deleted) in &journal_segments {
-                    crate::storage::segment::reader::clear_deferred_delete_journal_for_statement(
-                        &table_dir, path, bitmap, *deleted,
-                    );
-                }
-                Ok(())
-            });
+    // unconditionally correct. Settling is keyed by the statement's own
+    // number, so it cannot touch a later statement's deletes. Best effort: a
+    // leftover is confirmed by startup recovery, which finds the watermark
+    // met.
+    if let Some(provisional) = &undo.provisional {
+        engine.segment_mgr().settle_deletes(provisional);
     }
     // The replacement rows are durable, so the memtable legs' guarded
     // sidecars are unconditionally correct: drop their guards (a leftover

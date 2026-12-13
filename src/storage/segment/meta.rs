@@ -44,8 +44,14 @@ pub struct SidecarFooter {
 pub struct SegmentMetaSnapshot {
     pub data_end: u64,
     pub row_count: u64,
+    /// footer 自己的物理删除位图。之后删的行在删除向量里，不在这里。
     pub delete_bitmap: Vec<u8>,
+    /// footer 的删除加上删除向量里 footer 还没有的行：一个 reader 此刻报的数字。
     pub deleted_row_count: u64,
+    /// 这段的段 ID，和算 `deleted_row_count` 时登记在册的删除向量。删除向量发布之后
+    /// 段管理器拿着它们判断这份快照旧了没有，没旧就只把行数换新，不重读 footer。
+    segment_id: uuid::Uuid,
+    deletion_vector: Option<std::sync::Arc<crate::storage::deletion_vector::DeletionVector>>,
     /// Resident index: schema, segment zone maps, and 12 bytes per row group
     /// (a `u32` footer offset and a `u64` row count). Row-group records —
     /// per-column sizes, zone maps, CRCs, sums — are decoded from `footer` on
@@ -69,6 +75,33 @@ impl SegmentMetaSnapshot {
     /// size is the real one.
     pub fn estimated_heap_bytes(&self) -> u64 {
         std::mem::size_of::<Self>() as u64 + self.index.heap_bytes() + self.footer.len() as u64
+    }
+
+    /// 这份快照的删除行数是不是还是这个段此刻的：期间没有发布过新的删除向量。
+    pub(crate) fn deletion_is_current(&self, segment_path: &Path) -> bool {
+        crate::storage::deletion_vector::same_vector(
+            crate::storage::deletion_vector::lookup(segment_path, self.segment_id).as_ref(),
+            self.deletion_vector.as_ref(),
+        )
+    }
+
+    /// 同一份 footer 元数据，删除行数换成一次删除发布之后的数字。footer 不因为删行
+    /// 改动，所以除了删除行数和它对应的向量，其余原样共享。这份快照来自升级前落盘的
+    /// 旧段时返回 `None`：它的段 ID 是这次发布才补上的，快照里记的全零 ID 已经不对，
+    /// 只能重读。
+    pub(crate) fn refreshed_after_publish(
+        &self,
+        segment_path: &Path,
+        deleted_row_count: u64,
+    ) -> Option<Self> {
+        if self.segment_id.is_nil() {
+            return None;
+        }
+        Some(Self {
+            deleted_row_count,
+            deletion_vector: crate::storage::deletion_vector::lookup(segment_path, self.segment_id),
+            ..self.clone()
+        })
     }
 
     /// The segment's own schema, in footer column order.
@@ -166,7 +199,18 @@ pub fn read_embedded_footer(segment_path: &Path) -> Result<SidecarFooter> {
 }
 
 pub fn read_embedded_segment_meta(segment_path: &Path) -> Result<SegmentMetaSnapshot> {
-    segment_meta_snapshot(read_embedded_footer(segment_path)?)
+    let mut snapshot = segment_meta_snapshot(read_embedded_footer(segment_path)?)?;
+    // 删除向量叠进删除行数：调用方拿到的就是一个 reader 此刻会报的数字。
+    let deletion = crate::storage::deletion_vector::visible_deletion(
+        segment_path,
+        &snapshot.delete_bitmap,
+        snapshot.deleted_row_count,
+        snapshot.row_count,
+    );
+    snapshot.deleted_row_count = deletion.deleted;
+    snapshot.segment_id = deletion.segment_id;
+    snapshot.deletion_vector = deletion.vector;
+    Ok(snapshot)
 }
 
 fn segment_meta_snapshot(source: SidecarFooter) -> Result<SegmentMetaSnapshot> {
@@ -182,6 +226,8 @@ fn segment_meta_snapshot(source: SidecarFooter) -> Result<SegmentMetaSnapshot> {
         row_count,
         delete_bitmap,
         deleted_row_count,
+        segment_id: uuid::Uuid::nil(),
+        deletion_vector: None,
         index,
         footer: source.footer.into(),
     })

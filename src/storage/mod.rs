@@ -3,6 +3,7 @@ pub mod catalog;
 pub mod codec;
 pub mod column_encoding;
 pub mod core;
+pub mod deletion_vector;
 pub mod index;
 pub mod partition;
 pub mod replication;

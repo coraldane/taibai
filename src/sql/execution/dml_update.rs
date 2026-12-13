@@ -29,9 +29,9 @@ type MemtableUpdateOutcome = (
     Vec<(usize, ScalarValue)>,
 );
 
-/// Per segment: (path, full-length new bitmap, new deleted count, undo =
-/// previous bitmap bytes + previous deleted count).
-type FooterReinsertEntry = (std::path::PathBuf, Vec<u8>, u64, (Vec<u8>, u64));
+/// Per segment: (path, the complete delete state it should report after the
+/// statement — footer ∪ deletion vector).
+type FooterReinsertEntry = (std::path::PathBuf, Vec<u8>);
 
 /// Compatibility entry point for callers using the default UTC conversion.
 pub fn exec_update(
@@ -228,8 +228,8 @@ pub(crate) fn exec_update_with_timezone(
         // Ordering is correctness-load-bearing: the dry run below touches
         // NOTHING durable; uniqueness validation runs on its output before
         // any footer is rewritten, so a key collision aborts the statement
-        // with zero side effects. Only after validation do the footers
-        // tombstone (with undo on IO failure) and the images insert.
+        // with zero side effects. Only after validation are the matched
+        // rows tombstoned and the images inserted.
         let mut segment_plan = plan_segment_rows_for_reinsert(
             mgr,
             index_maintenance,
@@ -310,7 +310,7 @@ pub(crate) fn exec_update_with_timezone(
             // path) are covered by the memtable checks above.
             let mut planned_tombstones: std::collections::HashMap<std::path::PathBuf, Vec<u8>> =
                 std::collections::HashMap::new();
-            for (seg_path, new_bitmap, _, _) in &segment_plan.footers {
+            for (seg_path, new_bitmap) in &segment_plan.footers {
                 planned_tombstones.insert(seg_path.clone(), new_bitmap.clone());
             }
             let mut sweep_needed = false;
@@ -508,8 +508,8 @@ pub(crate) fn exec_update_with_timezone(
         // Phase 2a, ordered for statement atomicity:
         //   1. Stage the images into a PRIVATE transaction (invisible until
         //      its commit; nothing durable is rewritten).
-        //   2. Tombstone the footers (apply_footers undoes its own partial
-        //      rewrites on IO failure).
+        //   2. Tombstone the matched rows (every segment switches together,
+        //      so an IO failure publishes nothing).
         //   3. Publish the staged rows with one commit.
         // Any failure before step 3 rolls the private transaction back and
         // the table is exactly as before. The previous order (footers first,
@@ -582,50 +582,52 @@ pub(crate) fn exec_update_with_timezone(
         // Same id the staging ran under; read from the outcome so the pair
         // cannot drift apart at a call site.
         let image_txn = staged_images.txn_id;
-        // Durability watermark for the deferred footer journals: the staged
-        // images live in the private transaction's memtables; once their
-        // tails are durable, recovery may keep the tombstones (roll forward),
-        // otherwise it restores the pre-statement footers (roll back).
+        // Durability watermark for the provisional delete statement: the staged
+        // images live in the private transaction's memtables; once their tails
+        // are durable, recovery may keep the tombstones (roll forward),
+        // otherwise it revives the pre-statement rows (roll back).
         if !segment_plan.footers.is_empty() {
             mutation_started.set(true);
         }
-        if let Err(error) = segment_plan.apply_footers_deferred(mgr, image_watermark.as_slice()) {
-            // apply_footers undoes its own partial rewrites; discard the
-            // staged images (still invisible) as above.
-            if let Err(rollback_error) = engine.batch_writer().rollback_txn(image_txn) {
-                tracing::error!(
-                    db,
-                    table,
-                    txn_id = image_txn,
-                    error = %rollback_error,
-                    "UPDATE footer-apply rollback failed; staged images may linger invisibly"
-                );
+        let provisional = match segment_plan.apply_footers_deferred(mgr, image_watermark.as_slice()) {
+            Ok(provisional) => provisional,
+            Err(error) => {
+                // 没有一个段的删除发出去；丢弃暂存的新行（仍然不可见），同上。
+                if let Err(rollback_error) = engine.batch_writer().rollback_txn(image_txn) {
+                    tracing::error!(
+                        db,
+                        table,
+                        txn_id = image_txn,
+                        error = %rollback_error,
+                        "UPDATE delete-apply rollback failed; staged images may linger invisibly"
+                    );
+                }
+                let _ = engine.txn_mutations().remove(image_txn);
+                return Err(error);
             }
-            let _ = engine.txn_mutations().remove(image_txn);
-            return Err(error);
-        }
+        };
         if let Err(error) = engine.batch_writer().commit_txn_under_table_lock(image_txn) {
             // The visibility flip inside commit may already have happened
             // (ambiguous commit — the engine's established semantics for a
             // failed durable-tail wait). The statement's effects are
-            // consistent either way: footers tombstoned + images visible, or
-            // neither. Nothing to roll back here.
+            // consistent either way: tombstoned + images visible, or neither.
+            // The unsettled delete statement is left for startup recovery to
+            // judge by watermark. Nothing to roll back here.
             tracing::error!(
                 db,
                 table,
                 txn_id = image_txn,
                 error = %error,
-                "UPDATE image commit failed after footers applied; transaction fate ambiguous"
+                "UPDATE image commit failed after deletes applied; transaction fate ambiguous"
             );
             let _ = engine.txn_mutations().remove(image_txn);
             return Err(error);
         }
         let _ = engine.txn_mutations().remove(image_txn);
         // The commit is durable: the tombstone leg is now unconditionally
-        // correct. Clear the deferred journals (best effort — a leftover is
-        // re-judged by startup recovery, which will find the watermark met).
-        for (seg_path, ..) in &segment_plan.footers {
-            crate::storage::segment::reader::clear_deferred_delete_journal(seg_path);
+        // correct.
+        if let Some(provisional) = &provisional {
+            mgr.settle_deletes(provisional);
         }
 
         let mut tail_persist_failed = false;
@@ -1045,14 +1047,13 @@ pub(crate) fn build_update_mask(
 
 /// Dry-run plan of the segment leg of an auto-commit UPDATE (tombstone +
 /// reinsert). Phase 1 (`collect`) scans and gathers everything the
-/// validation needs WITHOUT touching a single footer; phase 2 (`apply`)
-/// tombstones footers (with undo) and hands the image batches to the
-/// caller for insertion. Keeping validation ahead of every footer write is
+/// validation needs WITHOUT publishing a single tombstone; phase 2 (`apply`)
+/// publishes the tombstones and hands the image batches to the caller for
+/// insertion. Keeping validation ahead of every publish is
 /// what makes a uniqueness failure a clean abort — the previous single-pass
 /// shape tombstoned rows first and lost them on the error path.
 struct SegmentReinsertPlan {
-    /// Per segment: (path, full-length new bitmap, new deleted count,
-    /// undo = previous bitmap bytes + previous deleted count).
+    /// Per segment: path and the delete state it should report afterwards.
     footers: Vec<FooterReinsertEntry>,
     image_batches: Vec<RecordBatch>,
     index_maintenance: crate::sql::execution::dml_delete::DeleteIndexMaintenance,
@@ -1149,8 +1150,7 @@ fn plan_segment_rows_for_reinsert(
         }
         let aligned_predicate =
             predicate.and_then(|pred| reader.align_row_group_predicate(table_schema, pred).ok());
-        let footer_bitmap = reader.delete_bitmap().to_vec();
-        let base_deleted = reader.deleted_row_count();
+        let footer_bitmap = reader.delete_bitmap();
         // Compose a FULL-LENGTH bitmap (footer bitmaps only cover rows that
         // had deletions when they were written): mark_deleted on a short
         // slice is a silent no-op.
@@ -1158,7 +1158,6 @@ fn plan_segment_rows_for_reinsert(
         let mut new_bitmap = vec![0u8; bitmap_bytes];
         let copy_len = footer_bitmap.len().min(bitmap_bytes);
         new_bitmap[..copy_len].copy_from_slice(&footer_bitmap[..copy_len]);
-        let mut newly_deleted = 0u64;
         let segment_id =
             maintaining.then(|| index_maintenance.intern_segment(&seg_path.to_string_lossy()));
         let mut segment_matched = false;
@@ -1202,7 +1201,6 @@ fn plan_segment_rows_for_reinsert(
                         &mut new_bitmap,
                         absolute_row,
                     );
-                    newly_deleted += 1;
                 }
             }
             if let Some(segment_id) = segment_id {
@@ -1251,13 +1249,8 @@ fn plan_segment_rows_for_reinsert(
         }
         drop(reader);
         if segment_matched {
-            budget.charge(new_bitmap.len().saturating_add(footer_bitmap.len()))?;
-            footers.push((
-                seg_path,
-                new_bitmap,
-                base_deleted + newly_deleted,
-                (footer_bitmap, base_deleted),
-            ));
+            budget.charge(new_bitmap.len())?;
+            footers.push((seg_path, new_bitmap));
         }
     }
     if let Some(pending) = image_pending.take() {
@@ -1272,51 +1265,43 @@ fn plan_segment_rows_for_reinsert(
 }
 
 impl SegmentReinsertPlan {
-    /// Phase 2a: tombstone every collected footer under the DEFERRED journal
-    /// lifecycle — each rewrite's journal also records the pre-statement
-    /// footer (undo) and the statement's image watermark, and survives until
-    /// the caller clears it after the images are durable. A crash anywhere
-    /// in between rolls the footers back at startup
-    /// (`recover_statement_footer_journals`).
+    /// Phase 2a: tombstone every collected row as ONE provisional delete
+    /// statement — its record carries the statement's image watermark and
+    /// stays revocable until the caller settles it after the images are
+    /// durable. A crash anywhere in between is judged at startup by that
+    /// watermark (`storage::deletion_vector::load_table`).
     ///
-    /// On failure the already applied footers are restored from their undo
-    /// snapshots, so an IO error is a clean abort rather than a half-deleted
-    /// table. Each restore rewrite runs under the IMMEDIATE journal
-    /// lifecycle, which overwrites and consumes the deferred journal of the
-    /// same segment — the directory holds no pending statement state after a
-    /// successful undo.
+    /// Every segment switches together, so an IO error here leaves the table
+    /// exactly as it was: nothing to undo.
     fn apply_footers_deferred(
         &self,
         mgr: &crate::storage::segment_manager::SegmentManager,
-        image_checks: &[crate::storage::segment::reader::ImageDurabilityCheck],
-    ) -> Result<()> {
+        image_checks: &[crate::storage::deletion_vector::ImageDurabilityCheck],
+    ) -> Result<Option<crate::storage::segment_manager::ProvisionalDeletes>> {
         // Matched segment rows imply staged image rows imply a non-empty
         // watermark. An empty watermark here means the collection ran before
-        // the staging (the regression this asserts against): every journal
-        // would carry a watermark that can never be satisfied, and any crash
-        // in the commit→clear window would resurrect the old rows next to
-        // the committed images.
+        // the staging (the regression this asserts against): the statement
+        // could never be proven durable, and any crash in the
+        // commit→settle window would resurrect the old rows next to the
+        // committed images.
         debug_assert!(
             self.footers.is_empty() || !image_checks.is_empty(),
-            "deferred footer journals of a matched UPDATE must carry a non-empty image watermark"
+            "provisional deletes of a matched UPDATE must carry a non-empty image watermark"
         );
-        let mut applied = std::collections::VecDeque::<(std::path::PathBuf, Vec<u8>, u64)>::new();
-        for (seg_path, new_bitmap, new_deleted, (old_bitmap, old_deleted)) in &self.footers {
-            if let Err(error) = mgr.rewrite_delete_footer_with_mode(
-                seg_path,
-                new_bitmap,
-                *new_deleted,
-                crate::storage::segment::reader::FooterRewriteMode::Deferred(image_checks.to_vec()),
-            ) {
-                // Roll the applied footers back: the statement aborts with
-                // the table exactly as it was.
-                while let Some((path, bitmap, deleted)) = applied.pop_front() {
-                    let _ = mgr.rewrite_delete_footer(&path, &bitmap, deleted);
-                }
-                return Err(error);
-            }
-            applied.push_back((seg_path.clone(), old_bitmap.clone(), *old_deleted));
-        }
-        Ok(())
+        let targets: Vec<crate::storage::segment_manager::DeleteTarget> = self
+            .footers
+            .iter()
+            .map(|(seg_path, new_bitmap, ..)| crate::storage::segment_manager::DeleteTarget {
+                path: seg_path.clone(),
+                bitmap: new_bitmap.clone(),
+            })
+            .collect();
+        let publication = mgr.publish_deletes(
+            &targets,
+            &crate::storage::deletion_vector::StatementKind::Provisional(
+                image_checks.to_vec(),
+            ),
+        )?;
+        Ok(publication.provisional)
     }
 }

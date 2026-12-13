@@ -10,6 +10,8 @@ use std::path::PathBuf;
 
 use crate::sql::execution::dml_delete::{restore_replace_memtable_undo, ReplaceDeleteUndo};
 use crate::storage::catalog::schema::TableMeta;
+use crate::storage::deletion_vector::StatementKind;
+use crate::storage::segment_manager::DeleteTarget;
 use crate::storage::index::sort_key::compare_scalars_for_sort;
 use crate::storage::partition::pruning::ZoneMap;
 use crate::storage::segment::delete_bitmap;
@@ -62,13 +64,13 @@ pub(super) struct ReplaceConflictLocations {
     pub fallback: Vec<bool>,
 }
 
-/// Delete rows conflicting with the REPLACE key sets. Segment legs rewrite
-/// footers under the DEFERRED journal lifecycle: the caller passes the
+/// Delete rows conflicting with the REPLACE key sets. The segment legs are
+/// published as ONE provisional delete statement: the caller passes the
 /// durability watermark of the REPLACE's staged replacement rows, so a crash
-/// between a footer's fsync and the staged insert's commit restores the old
-/// rows at startup instead of losing them (the same protocol as UPDATE's
-/// tombstone leg). The caller must have staged those rows into the private
-/// transaction BEFORE calling, so the watermark references real memtables.
+/// between the publish and the staged insert's commit revives the old rows at
+/// startup instead of losing them (the same protocol as UPDATE's tombstone
+/// leg). The caller must have staged those rows into the private transaction
+/// BEFORE calling, so the watermark references real memtables.
 ///
 /// The caller holds the table mutation lock.
 pub(crate) fn delete_replace_conflicts_under_table_lock(
@@ -78,7 +80,7 @@ pub(crate) fn delete_replace_conflicts_under_table_lock(
     table_meta: &TableMeta,
     key_sets: &[(Vec<usize>, HashSet<Vec<ScalarValue>>)],
     locations: ReplaceConflictLocations,
-    image_checks: &[crate::storage::segment::reader::ImageDurabilityCheck],
+    image_checks: &[crate::storage::deletion_vector::ImageDurabilityCheck],
 ) -> Result<ReplaceDeleteUndo> {
     let table_dir = engine.data_dir().join(db).join(table);
     let mut undo = ReplaceDeleteUndo::default();
@@ -130,6 +132,10 @@ pub(crate) fn delete_replace_conflicts_under_table_lock(
             .insert(location.row_id);
     }
     let mgr = engine.segment_mgr();
+    // 每个段：(路径, 发布前的完整删除状态, 发布后的完整删除状态)。先把所有段的匹配
+    // 和校验做完，再一起发布：任何一个段读失败时，没有删除发出去。
+    let mut planned: Vec<(PathBuf, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut deleted_rows: u64 = 0;
     let segment_paths = if fallback_key_sets.is_empty() {
         direct_rows.keys().map(PathBuf::from).collect::<Vec<_>>()
     } else {
@@ -165,7 +171,6 @@ pub(crate) fn delete_replace_conflicts_under_table_lock(
             continue;
         }
         let old_bitmap = reader.delete_bitmap().to_vec();
-        let old_deleted = reader.deleted_row_count();
         let mut new_bitmap = old_bitmap.clone();
         new_bitmap.resize(total_rows.div_ceil(8) as usize, 0);
         let mut newly_deleted = 0u64;
@@ -245,29 +250,36 @@ pub(crate) fn delete_replace_conflicts_under_table_lock(
         if newly_deleted == 0 {
             continue;
         }
-        undo.segment_footers.push((
-            seg_path.clone(),
-            old_bitmap,
-            old_deleted,
-            new_bitmap.clone(),
-            old_deleted + newly_deleted,
-        ));
-        // Deferred lifecycle: the journal also records the pre-rewrite footer
-        // (undo) and the REPLACE staging's durability watermark. The restore
-        // paths below rewrite with the IMMEDIATE lifecycle, which overwrites
-        // this segment's journal and removes it on landing, so an in-process
-        // rollback leaves no journal behind either.
-        if let Err(error) = mgr.rewrite_delete_footer_with_mode(
-            &seg_path,
-            &new_bitmap,
-            old_deleted + newly_deleted,
-            crate::storage::segment::reader::FooterRewriteMode::Deferred(image_checks.to_vec()),
-        ) {
-            let _ = restore_replace_delete_under_table_lock(engine, &undo);
-            return Err(error);
-        }
-        undo.deleted_rows += newly_deleted;
+        deleted_rows += newly_deleted;
+        planned.push((seg_path, old_bitmap, new_bitmap));
     }
+    if planned.is_empty() {
+        return Ok(undo);
+    }
+
+    // Every segment's conflict rows go out as ONE provisional statement. Its
+    // record carries the REPLACE staging's durability watermark, and the
+    // caller settles it once the replacement rows are durable. A crash before
+    // that revives the old rows at startup. Publishing everything at once
+    // also means a failure here deletes nothing, so there is no partial
+    // state to restore.
+    let targets: Vec<DeleteTarget> = planned
+        .iter()
+        .map(|(path, _, new_bitmap)| DeleteTarget {
+            path: path.clone(),
+            bitmap: new_bitmap.clone(),
+        })
+        .collect();
+    let publication = mgr.publish_deletes(
+        &targets,
+        &StatementKind::Provisional(image_checks.to_vec()),
+    )?;
+    undo.segment_footers = planned
+        .iter()
+        .map(|(path, old_bitmap, _)| (path.clone(), old_bitmap.clone()))
+        .collect();
+    undo.provisional = publication.provisional;
+    undo.deleted_rows = deleted_rows;
     Ok(undo)
 }
 
@@ -366,26 +378,32 @@ fn replace_keys_may_match_row_group_from_refs(
         })
 }
 
+/// Roll the conflict deletes back: every segment's delete state is set back
+/// to what it reported before the statement. The restore is itself one
+/// (single-leg) publication, so it supersedes the provisional statement on
+/// exactly the segments it touched and leaves no revocable state behind.
 pub(crate) fn restore_replace_delete_under_table_lock(
     engine: &Engine,
     undo: &ReplaceDeleteUndo,
 ) -> Result<()> {
     let mut first_error = restore_replace_memtable_undo(engine, undo).err();
-    for (path, bitmap, deleted_count, ..) in undo.segment_footers.iter().rev() {
-        // The restore rewrites with the IMMEDIATE lifecycle, which overwrites
-        // any deferred journal at the same path and removes it on landing;
-        // the explicit clear below makes that guarantee independent of the
-        // rewrite's own journal handling.
+    if !undo.segment_footers.is_empty() {
+        let targets: Vec<DeleteTarget> = undo
+            .segment_footers
+            .iter()
+            .map(|(path, bitmap)| DeleteTarget {
+                path: path.clone(),
+                bitmap: bitmap.clone(),
+            })
+            .collect();
         if let Err(error) = engine
             .segment_mgr()
-            .rewrite_delete_footer(path, bitmap, *deleted_count)
+            .publish_deletes(&targets, &StatementKind::Final)
         {
             if first_error.is_none() {
                 first_error = Some(error);
             }
-            continue;
         }
-        crate::storage::segment::reader::clear_deferred_delete_journal(path);
     }
     match first_error {
         Some(error) => Err(error),

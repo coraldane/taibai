@@ -11,7 +11,7 @@
 //! points, whose collection point is structurally tied to the staging act.
 
 use crate::common::error::{Result, TaibaiError};
-use crate::storage::segment::reader::ImageDurabilityCheck;
+use crate::storage::deletion_vector::ImageDurabilityCheck;
 
 use super::engine::Engine;
 
