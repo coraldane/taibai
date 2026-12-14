@@ -73,6 +73,11 @@ seq 高水位持久化在 `<data>/wal/replication_seq`（主）与
 超出环形窗口时主库返回明确错误——需要重新执行 bootstrap。备机指数退避
 （1s→30s）重连。
 
+备机进程被硬杀（`kill -9`）后从持久化 applied 水位续传，重放幂等（tail
+按 LSN 去重、侧车按代次覆盖、段 tmp+rename、清单提交按版本幂等），
+`tests/standby_hard_kill_test.rs` 用两个真实进程验收。主库自身硬杀后事件环
+为空，落后备机仍需走 bootstrap（在线 bootstrap 尚未实现）。
+
 ## 网络协议
 
 复用 taibai 二进制协议（帧头 7 字节）新增消息：

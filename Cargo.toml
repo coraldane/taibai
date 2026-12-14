@@ -357,3 +357,7 @@ path = "tests/insert_overwrite_test.rs"
 [[test]]
 name = "kill9_acceptance_test"
 path = "tests/kill9_acceptance_test.rs"
+
+[[test]]
+name = "standby_hard_kill_test"
+path = "tests/standby_hard_kill_test.rs"
