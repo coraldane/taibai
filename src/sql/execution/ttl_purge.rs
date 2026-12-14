@@ -385,7 +385,12 @@ fn remove_partition_files(
             let _ = std::fs::remove_file(&sidecar);
         }
     }
-    mgr.emit_segments_removed(table_dir, &removed);
+    if !removed.is_empty() {
+        // The committed manifest records the retirement (replicated as a
+        // ManifestCommit with retired segment names) so the standby drops the
+        // same files.
+        mgr.shadow_sync_sealed(table_dir);
+    }
     Ok(file_rows)
 }
 

@@ -493,99 +493,6 @@ async fn apply(
             )?;
             applied.advance(seq, true)?;
         }
-        ReplicationEvent::SegmentsReplaced {
-            db,
-            table,
-            new_segments,
-            retired,
-        } => {
-            for segment in &new_segments {
-                let bytes = match fetch_segment(
-                    engine,
-                    framed,
-                    deferred,
-                    deferred_bytes,
-                    &db,
-                    &table,
-                    segment,
-                )
-                .await?
-                {
-                    Some(bytes) => bytes,
-                    // The primary proved (via its replication ring) that this
-                    // replacement was itself retired by a later compaction/TTL
-                    // whose events follow this one in the stream. Skipping the
-                    // write converges: the later event ships the newer segment
-                    // and this event's retired-file removals still apply.
-                    // (A hard fetch error below still fails the applier, so a
-                    // missing file without provable retirement cannot silently
-                    // drop rows.)
-                    None => {
-                        tracing::info!(
-                            db = %db,
-                            table = %table,
-                            segment = %segment,
-                            "replacement segment superseded on primary; skipping write"
-                        );
-                        continue;
-                    }
-                };
-                let dest = engine.data_dir().join(&db).join(&table).join(segment);
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let tmp = dest.with_extension("repl_tmp");
-                {
-                    use std::io::Write;
-                    let mut file = std::fs::File::create(&tmp)?;
-                    file.write_all(&bytes)?;
-                    file.sync_all()?;
-                }
-                crate::storage::segment::meta::atomic_replace(&tmp, &dest)?;
-            }
-            for segment in retired.iter().chain(new_segments.iter()) {
-                pending_rewrites.remove(segment);
-            }
-            let table_dir = engine.data_dir().join(&db).join(&table);
-            for segment in &retired {
-                let path = table_dir.join(segment);
-                if path.exists() {
-                    let _ = std::fs::remove_file(&path);
-                    let _ = std::fs::remove_file(crate::storage::segment::meta::sidecar_meta_path(
-                        &path,
-                    ));
-                }
-                retire_pending_memtables(
-                    engine,
-                    &table_dir,
-                    pending_retirements.remove(segment).unwrap_or_default(),
-                )?;
-            }
-            applied.advance(seq, true)?;
-        }
-        ReplicationEvent::SegmentsRemoved {
-            db,
-            table,
-            segments,
-        } => {
-            let table_dir = engine.data_dir().join(&db).join(&table);
-            for segment in &segments {
-                pending_rewrites.remove(segment);
-                let path = table_dir.join(segment);
-                if path.exists() {
-                    let _ = std::fs::remove_file(&path);
-                    let _ = std::fs::remove_file(crate::storage::segment::meta::sidecar_meta_path(
-                        &path,
-                    ));
-                }
-                retire_pending_memtables(
-                    engine,
-                    &table_dir,
-                    pending_retirements.remove(segment).unwrap_or_default(),
-                )?;
-            }
-            applied.advance(seq, true)?;
-        }
         ReplicationEvent::CatalogSnapshot { db, json } => {
             let dest = engine
                 .data_dir()
@@ -634,6 +541,7 @@ async fn apply(
             record,
             bitmaps,
             retired_memtables,
+            retired_segments,
         } => {
             // The commit log drives structural convergence: a newly applied
             // commit names the segments it added (fetch their bytes now if
@@ -676,30 +584,47 @@ async fn apply(
                     )?;
                 }
             }
-            if effects.applied {
-                materialize_added_segments(
-                    engine,
-                    framed,
-                    deferred,
-                    deferred_bytes,
-                    &db,
-                    &table,
-                    &effects.added,
-                )
-                .await?;
-                let table_dir = engine.data_dir().join(&db).join(&table);
-                for relative in &effects.retired {
-                    if let Some(name) = relative.file_name().and_then(|name| name.to_str()) {
-                        pending_rewrites.remove(name);
-                    }
-                    let path = table_dir.join(relative);
-                    if path.exists() {
-                        let _ = std::fs::remove_file(&path);
-                        let _ = std::fs::remove_file(
-                            crate::storage::segment::meta::sidecar_meta_path(&path),
-                        );
+            // Fetch added segments even on a replay: the mirror persists a
+            // version before the bytes land, so a crash in between must be
+            // healed when the primary re-sends the same commit.
+            let added_entries: Vec<crate::storage::manifest::SegmentEntry> = match &record {
+                crate::storage::manifest::ManifestRecord::Commit { added, .. } => added
+                    .iter()
+                    .map(|addition| addition.entry.clone())
+                    .collect(),
+                crate::storage::manifest::ManifestRecord::Snapshot { .. } => Vec::new(),
+            };
+            materialize_added_segments(
+                engine,
+                framed,
+                deferred,
+                deferred_bytes,
+                &db,
+                &table,
+                &added_entries,
+            )
+            .await?;
+            let table_dir = engine.data_dir().join(&db).join(&table);
+            for relative in retired_segments
+                .iter()
+                .map(std::path::PathBuf::from)
+                .chain(effects.retired.iter().cloned())
+            {
+                if let Some(name) = relative.file_name().and_then(|name| name.to_str()) {
+                    pending_rewrites.remove(name);
+                    if let Some(ids) = pending_retirements.remove(name) {
+                        retire_pending_memtables(engine, &table_dir, ids)?;
                     }
                 }
+                let path = table_dir.join(&relative);
+                if path.exists() {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(crate::storage::segment::meta::sidecar_meta_path(
+                        &path,
+                    ));
+                }
+            }
+            if effects.applied {
                 if let Err(error) = verify_manifest_effects(engine, &db, &table, &effects) {
                     record_divergence();
                     tracing::error!(
@@ -798,9 +723,8 @@ fn verify_manifest_effects(
 /// Fetch the bytes of every segment a manifest commit added that is not on
 /// disk yet. Names are never reused (the primary's `.segment-seq.hwm`
 /// makes that a write-path invariant), so an existing file is never stale
-/// and the fetch can skip it. A fetch answered with SEGMENT_GONE means the
-/// commit's segment was already retired on the primary — the retirement
-/// event later in the stream accounts for its rows.
+/// and the fetch can skip it. A fetch answered with SEGMENT_GONE means a
+/// later manifest commit in the ring already retired the segment.
 #[allow(clippy::too_many_arguments)]
 async fn materialize_added_segments(
     engine: &crate::sql::execution::Engine,
@@ -1053,8 +977,8 @@ fn table_schema(
 /// Stream a segment file from the primary. Frames that arrive while the
 /// fetch is in flight (later replication events) are buffered in `deferred`
 /// so apply order is preserved. `Ok(None)` means the primary answered
-/// SEGMENT_GONE: the segment was retired by a compaction/TTL event later in
-/// this stream, so the triggering update is stale and must be skipped.
+/// SEGMENT_GONE: the segment was retired by a later manifest commit in the
+/// stream, so the triggering update is stale and must be skipped.
 #[allow(clippy::type_complexity)]
 async fn fetch_segment(
     engine: &crate::sql::execution::Engine,

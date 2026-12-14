@@ -397,12 +397,6 @@ impl SegmentManager {
                 continue;
             }
             self.note_segments_changed(db, table);
-            let names = committed
-                .iter()
-                .filter_map(|path| path.file_name())
-                .map(|name| name.to_string_lossy().into_owned())
-                .collect::<Vec<_>>();
-            self.emit_segments_removed(table_dir, &names);
             removed += committed.len() as u64;
         }
         Ok(removed)
@@ -480,15 +474,6 @@ impl SegmentManager {
                 continue;
             }
             self.note_segments_changed(db, table);
-            let names = committed
-                .iter()
-                .map(|candidate| candidate.path.clone())
-                .filter_map(|path| {
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                })
-                .collect::<Vec<_>>();
-            self.emit_segments_removed(table_dir, &names);
             rows_reclaimed += committed
                 .iter()
                 .map(|candidate| {

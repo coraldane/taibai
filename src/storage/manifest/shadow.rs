@@ -229,6 +229,7 @@ fn publish_commit(
     record: &ManifestRecord,
     bitmaps: &[(PathBuf, Vec<u8>, u64)],
     retirements: &[(Uuid, String)],
+    retired_segments: &[String],
 ) {
     let Some(log) = replication_sink(table_dir) else {
         return;
@@ -316,6 +317,7 @@ fn publish_commit(
             },
             bitmaps,
             retired_memtables,
+            retired_segments: retired_segments.to_vec(),
         },
     );
 }
@@ -380,6 +382,11 @@ pub fn sync(table_dir: &Path, observed: &[Identity]) -> Result<()> {
         .filter(|entry| !present.contains(&entry.id))
         .map(|entry| entry.id)
         .collect();
+    let retired_segments: Vec<String> = retired
+        .iter()
+        .filter_map(|id| state.manifest.get(id))
+        .map(|entry| relative_name(table_dir, &entry.path))
+        .collect();
     if added.is_empty() && retired.is_empty() && deleted.is_empty() {
         if commits_durable() {
             // 这次对齐没有要写的记录，但重放信任需要持久标记：补上，之后
@@ -402,7 +409,7 @@ pub fn sync(table_dir: &Path, observed: &[Identity]) -> Result<()> {
     append_record(table_dir, &record, commits_durable())?;
     state.manifest.apply(&record);
     state.version = version;
-    publish_commit(table_dir, &record, &[], &[]);
+    publish_commit(table_dir, &record, &[], &[], &retired_segments);
     state.reconciled = true;
     state.reads_ready = true;
     state.reads_disabled = false;
@@ -454,7 +461,7 @@ pub fn record_deleted(
     append_record(table_dir, &record, commits_durable())?;
     state.manifest.apply(&record);
     state.version = version;
-    publish_commit(table_dir, &record, bitmaps, &[]);
+    publish_commit(table_dir, &record, bitmaps, &[], &[]);
     Ok(())
 }
 
@@ -482,7 +489,7 @@ pub fn carry_sidecars(
     append_record(table_dir, &record, commits_durable())?;
     state.manifest.apply(&record);
     state.version = version;
-    publish_commit(table_dir, &record, bitmaps, retirements);
+    publish_commit(table_dir, &record, bitmaps, retirements, &[]);
     Ok(())
 }
 
@@ -588,7 +595,7 @@ pub fn add_sealed(table_dir: &Path, identities: &[Identity]) -> Result<()> {
     append_record(table_dir, &record, commits_durable())?;
     state.manifest.apply(&record);
     state.version = version;
-    publish_commit(table_dir, &record, &[], &[]);
+    publish_commit(table_dir, &record, &[], &[], &[]);
     Ok(())
 }
 
@@ -623,6 +630,11 @@ pub fn replace_sealed(table_dir: &Path, added: &[Identity], retired: &[Uuid]) ->
         .copied()
         .filter(|id| !id.is_nil() && state.manifest.get(id).is_some())
         .collect();
+    let retired_segments: Vec<String> = retired
+        .iter()
+        .filter_map(|id| state.manifest.get(id))
+        .map(|entry| relative_name(table_dir, &entry.path))
+        .collect();
     if additions.is_empty() && retired.is_empty() {
         return Ok(());
     }
@@ -637,7 +649,7 @@ pub fn replace_sealed(table_dir: &Path, added: &[Identity], retired: &[Uuid]) ->
     append_record(table_dir, &record, commits_durable())?;
     state.manifest.apply(&record);
     state.version = version;
-    publish_commit(table_dir, &record, &[], &[]);
+    publish_commit(table_dir, &record, &[], &[], &retired_segments);
     Ok(())
 }
 

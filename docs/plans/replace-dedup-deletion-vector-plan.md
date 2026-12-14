@@ -278,7 +278,7 @@
 - **主库出口**：清单的四个提交点（`sync`、`record_deleted`、`add_sealed`、`replace_sealed`）在落盘并应用后各镜像一条事件。复制主库启动时注册清单出口（`manifest::shadow::set_replication_sink`），此后影子清单强制开启，且提交一律 fsync——备机按版本号对账的前提是主库不能丢掉已发出的提交。
 - **备机镜像**：`replication::manifest_mirror` 按 `(db, table)` 维护一份 `TableManifest`：只接受连号（收到 = 当前 + 1），更旧版本幂等忽略，同版本不同内容报「manifest conflict」，跳号报「manifest gap，需重新 bootstrap」。版本持久化在 `<data>/wal/replication_manifest_versions`（每提交 fsync + `atomic_replace`），备机重启后从已持久水位续号，不会把在途提交误判成断档。
 - **测试**：事件编解码往返并入 `event_codec_round_trips`；镜像单测覆盖连号、幂等重放、同版本冲突、重启后从磁盘续号、按表隔离；`tests/replication_test.rs::standby_manifest_versions_align_with_primary` 端到端断言「备机镜像版本 == 主库清单日志重放出的版本」。全库单测 1003 通过（4 ignored），复制相关集成测试全绿。
-- **这一片仍是影子**：结构数据继续走 R1 事件（`SegmentUpdate` / `SegmentsReplaced` / `SegmentsRemoved`），镜像只证明两端的提交序列一致；切换结构事件是步 6 的下一步。（步 6 之四已把删除位图与 memtable 退休并入提交侧车；`SegmentsReplaced` / `SegmentsRemoved` 仍在 R1。）
+- **这一片仍是影子**：结构数据当时继续走 R1 事件（`SegmentUpdate` / `SegmentsReplaced` / `SegmentsRemoved`），镜像只证明两端的提交序列一致。（步 6 之四已把删除位图与 memtable 退休并入提交侧车；步 6 之五把结构替换/退役也并入提交并删掉了 `SegmentsReplaced` / `SegmentsRemoved`。）
 
 ### 已完成：验收 1–3 实测（`examples/stage2_acceptance_bench.rs`，release）
 
@@ -298,9 +298,9 @@
 ### 已完成：步 6 之三 提交驱动的段搬运与退役
 
 - **新增段由提交搬运**：备机应用一条新提交时，`CommitEffects.added` 里的段若本地不存在，立即走 `REPL_SEGMENT_FETCH` 拉字节、tmp+rename 原子落盘；已存在则跳过（段名复用被写入端的 `.segment-seq.hwm` 禁掉，文件存在即最新）。拉取遇 `REPL_SEGMENT_GONE` 说明主库已把它退役，流里稍后的退休事件负责行数据，跳过不算失败。
-- **退役段由提交清删**：`CommitEffects.retired` 携带镜像清单里该段 ID 对应的相对路径（镜像不认识的段跳过），备机据此删除本地段文件、元数据侧车和挂起的删除位图重放；与后续 `SegmentsReplaced`/`SegmentsRemoved` 的删除幂等重叠。
+- **退役段由提交清删**：`CommitEffects.retired` 携带镜像清单里该段 ID 对应的相对路径（镜像不认识的段跳过），备机据此删除本地段文件、元数据侧车和挂起的删除位图重放；当时与后续 `SegmentsReplaced`/`SegmentsRemoved` 的删除幂等重叠（这两类事件已在步 6 之五退场，退役段路径改由 `ManifestCommit.retired_segments` 侧车直接携带）。
 - **对账更紧**：搬运发生在 `verify_manifest_effects` 之前，正常路径下提交新增的段已经落盘，段头 ID 必须与提交一致；此前「文件尚未送达就跳过」的分支只剩 bootstrap 播种等边缘情况。
-- **R1 事件不退场**（当时状态；步 6 之四已把这两类信息并入 `ManifestCommit` 侧车，`DeleteFooterRewrite` 退场）。
+- **R1 事件不退场**（当时状态；步 6 之四已把这两类信息并入 `ManifestCommit` 侧车，`DeleteFooterRewrite` 退场；步 6 之五退场 `SegmentsReplaced`/`SegmentsRemoved`）。
 - **测试**：镜像单测补退役路径断言（版本 4 退役已知段 → `retired == ["seg_00002.dat"]`，冲突用例改到同版本不同内容）；`tests/replication_test.rs` 两条端到端（DELETE / UPDATE / OPTIMIZE / DDL 全流程 + 版本对齐）全绿。
 
 ### 已完成：验收 7 之一 硬杀窗口（`INSERT OVERWRITE`）
@@ -341,6 +341,14 @@
 - **测试**：事件编解码往返补侧车（含纯载体提交）；`standby_converges_and_survives_restart`、`standby_follows_...` 与 `standby_hard_kill_test`、在线 bootstrap、清单读路径套件全绿；测试并行下两个主库出口互不串台（按目录登记）。
 - **升级约束**：事件线格式整体变化（删一个 tag、改两个事件的载荷），主备必须同版本；旧备机接入会在解码时报未知 tag / 截断，不会静默错位。
 
+### 已完成：步 6 之五 结构事件退场（提交单一驱动）
+
+- **事件退场**：删除 `SegmentsReplaced`（tag 4）与 `SegmentsRemoved`（tag 5）两个 R1 结构事件，编解码、topic/内存估算与单测一并移除；`RepLog::segment_retired` 改为在事件环的 `ManifestCommit` 里查 `retired_segments`，继续为竞态中的 `REPL_SEGMENT_FETCH` 回答 `REPL_SEGMENT_GONE`。
+- **退役路径随提交走**：`ManifestCommit` 新增第三组侧车 `retired_segments: Vec<String>`（与 `record.retired` 的段 ID 一一对应，主库影子清单在应用提交前按 ID 解析出相对路径名）。备机清删退役段不再依赖镜像清单跨重启或 bootstrap 记住段 ID→路径：提交事件自带文件名，镜像路径作为并集兜底；重放时也执行清删（幂等），并顺带退役挂在该段上的排队 memtable 与挂起位图。
+- **重放补拉新增段**：备机处理 `ManifestCommit` 时，新增段按事件记录里的 `added` 拉取缺失字节，不再只在 `effects.applied` 时搬运——修复「镜像已持久提交版本、段字节尚未落盘」的崩溃窗口；`SEGMENT_GONE` 仍按事件环里的退役记录跳过。
+- **主库覆盖**：compaction/UPDATE 替换、维护退役继续由 `shadow::sync` / `replace_sealed` 的提交携带退役段；TTL 分区清理（`ttl_purge::remove_partition_files`）在删除段文件后触发 `shadow_sync_sealed`，把清理结果记成退休提交。原 `emit_segments_replaced` / `emit_segments_removed` 与 `db_table_from_segment_path` 路径转换辅助函数删除。
+- **测试**：`event_codec_round_trips` 覆盖 `retired_segments` 侧车；`storage::replication` 单测全绿，`tests/replication_test.rs` 两条端到端全绿（主备收敛、重启、版本对齐）；清单/清单读路径/TTL 清理套件全绿；全量 `cargo test --no-fail-fast` 75 个套件全绿（EXIT=0）。
+
 ### 并发扫描下的逐行变更
 
 上面的基准是单线程顺序跑的，测不到「别的线程正在扫表时删行」。另写了一个程序 `examples/delete_race_stress.rs`（`cargo run --release --example delete_race_stress [行数] [轮数] [forced]`）：一个线程不停地扫同一张表，主线程每轮删一行、改一行、替换一行，每条语句返回之后立刻查这一行。50 万行的单段表，300 轮共 900 条单行语句。
@@ -375,8 +383,7 @@
 
 ### 没开始
 
-- 步 1 的收尾：影子记录与对账已接到段发布点，删除数已并入提交，长跑对账零漂移；读、写入校验、压缩与查询规划的段枚举都已走清单可见集合，不可用时退回目录（见上）。还差——清单持久化后不再依赖启动时的目录 bootstrap，并以此去掉对目录权威的依赖（这一步与步 3 交汇）。
-- 步 3–6。
+- 建造顺序里的步 1–6 均已落地（步 3 的验收口径由步 1 收尾的「主键索引权威化，压缩/DDL 后不再全表重建」覆盖；步 4 写路径的索引增量文件全量解码改造仍属性能遗留，见「顺带查到、还没有解决的问题」第 2 条）。本节暂无未开始的计划步骤。
 
 ## 参考
 

@@ -170,62 +170,6 @@ impl SegmentManager {
         self.rep_log.get()
     }
 
-    /// Emit a `SegmentsReplaced` after a compaction/UPDATE replacement commit
-    /// (derive db/table from the final segment path).
-    pub(crate) fn emit_segments_replaced(&self, final_path: &Path, old_segments: &[PathBuf]) {
-        let Some(log) = self.rep_log() else {
-            return;
-        };
-        let Some((db, table)) = db_table_from_segment_path(final_path) else {
-            return;
-        };
-        let Some(new_name) = final_path.file_name().and_then(|name| name.to_str()) else {
-            return;
-        };
-        let retired = old_segments
-            .iter()
-            .filter(|old| old.as_path() != final_path)
-            .filter_map(|old| old.file_name().and_then(|name| name.to_str()))
-            .map(str::to_string)
-            .collect();
-        log.enqueue(
-            crate::storage::replication::ReplicationEvent::SegmentsReplaced {
-                db,
-                table,
-                new_segments: vec![new_name.to_string()],
-                retired,
-            },
-        );
-    }
-
-    /// Emit a `SegmentsRemoved` for a TTL/DROP purge batch (db/table derived
-    /// from the table dir).
-    pub(crate) fn emit_segments_removed(&self, table_dir: &Path, segments: &[String]) {
-        if segments.is_empty() {
-            return;
-        }
-        let Some(log) = self.rep_log() else {
-            return;
-        };
-        let Some(table) = table_dir.file_name().and_then(|name| name.to_str()) else {
-            return;
-        };
-        let Some(db) = table_dir
-            .parent()
-            .and_then(|parent| parent.file_name())
-            .and_then(|name| name.to_str())
-        else {
-            return;
-        };
-        log.enqueue(
-            crate::storage::replication::ReplicationEvent::SegmentsRemoved {
-                db: db.to_string(),
-                table: table.to_string(),
-                segments: segments.to_vec(),
-            },
-        );
-    }
-
     /// Current active segment file name for `(db, table, partition)`.
     pub(crate) fn active_segment_name_for(
         &self,
@@ -2004,7 +1948,6 @@ impl SegmentManager {
         // epoch here so no caller can forget (persisted unique-index
         // snapshots pointing at the old segments must refresh).
         self.bump_flush_epoch_for_segment(final_path);
-        self.emit_segments_replaced(final_path, old_segments);
         self.shadow_sync_sealed(table_dir);
         Ok(())
     }
@@ -3169,18 +3112,6 @@ pub(crate) fn read_replace_journal(journal: &Path) -> Option<Vec<PathBuf>> {
         pos += len;
     }
     Some(olds)
-}
-
-/// `<data>/<db>/<table>/<segment>` path -> `(db, table)`.
-fn db_table_from_segment_path(path: &Path) -> Option<(String, String)> {
-    let table = path.parent()?.file_name()?.to_string_lossy().to_string();
-    let db = path
-        .parent()?
-        .parent()?
-        .file_name()?
-        .to_string_lossy()
-        .to_string();
-    Some((db, table))
 }
 
 /// Test-only re-exports of the replacement journal internals.

@@ -22,10 +22,11 @@
 //!   only carries sidecars (the carrier commit).
 //!
 //! R1 scope cuts (documented in docs/operations/replication.md):
-//! memtable DELETE/UPDATE sidecars ship as [`ReplicationEvent::TailMutation`]
-//! (segment replacements as `SegmentsReplaced`); TTL and DDL events land in
-//! R2; a primary with `replication.enabled` rejects bulk/RELAXED direct
-//! writes (the only WAL bypass) and a standby engine is read-only.
+//! memtable DELETE/UPDATE sidecars ship as [`ReplicationEvent::TailMutation`];
+//! structural add/retire rides `ManifestCommit` (`added` entries plus the
+//! `retired_segments` sidecar names); SQL-level TTL/DDL events land in R2;
+//! a primary with `replication.enabled` rejects bulk/RELAXED direct writes
+//! (the only WAL bypass) and a standby engine is read-only.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -89,21 +90,6 @@ pub enum ReplicationEvent {
         /// The primary's encoded sidecar payload, verbatim.
         payload: Vec<u8>,
     },
-    /// Compaction / UPDATE segment replacement: `new_segments` replace
-    /// `retired`. Standby fetches each new segment, writes it, removes the
-    /// retired files.
-    SegmentsReplaced {
-        db: String,
-        table: String,
-        new_segments: Vec<String>,
-        retired: Vec<String>,
-    },
-    /// Whole segment files removed (TTL partition purge, DROP cleanup).
-    SegmentsRemoved {
-        db: String,
-        table: String,
-        segments: Vec<String>,
-    },
     /// Full catalog snapshot for one database (DDL replication). Standby
     /// replaces its `<data>/meta/catalogs/<db>.json` and reloads.
     CatalogSnapshot { db: String, json: Vec<u8> },
@@ -127,6 +113,9 @@ pub enum ReplicationEvent {
         record: crate::storage::manifest::ManifestRecord,
         bitmaps: Vec<ManifestCommitBitmap>,
         retired_memtables: Vec<ManifestCommitRetirement>,
+        /// 退役段相对表目录的路径名（与 `record.retired` 的段 ID 一一对应）。
+        /// 备机据此清删本地文件，不依赖镜像清单跨重启记住段 ID→路径。
+        retired_segments: Vec<String>,
     },
 }
 
@@ -188,8 +177,6 @@ impl SegmentUpdateKind {
 
 const TAG_TAIL_APPEND: u16 = 1;
 const TAG_SEGMENT_UPDATE: u16 = 2;
-const TAG_SEGMENTS_REPLACED: u16 = 4;
-const TAG_SEGMENTS_REMOVED: u16 = 5;
 const TAG_CATALOG_SNAPSHOT: u16 = 6;
 const TAG_AUTH_SNAPSHOT: u16 = 7;
 const TAG_TAIL_MUTATION: u16 = 8;
@@ -247,37 +234,6 @@ impl ReplicationEvent {
                 put_str(&mut buf, segment);
                 buf.push(kind.tag());
             }
-            Self::SegmentsReplaced {
-                db,
-                table,
-                new_segments,
-                retired,
-            } => {
-                buf.extend_from_slice(&TAG_SEGMENTS_REPLACED.to_le_bytes());
-                put_str(&mut buf, db);
-                put_str(&mut buf, table);
-                buf.extend_from_slice(&(new_segments.len() as u32).to_le_bytes());
-                for name in new_segments {
-                    put_str(&mut buf, name);
-                }
-                buf.extend_from_slice(&(retired.len() as u32).to_le_bytes());
-                for name in retired {
-                    put_str(&mut buf, name);
-                }
-            }
-            Self::SegmentsRemoved {
-                db,
-                table,
-                segments,
-            } => {
-                buf.extend_from_slice(&TAG_SEGMENTS_REMOVED.to_le_bytes());
-                put_str(&mut buf, db);
-                put_str(&mut buf, table);
-                buf.extend_from_slice(&(segments.len() as u32).to_le_bytes());
-                for name in segments {
-                    put_str(&mut buf, name);
-                }
-            }
             Self::CatalogSnapshot { db, json } => {
                 buf.extend_from_slice(&TAG_CATALOG_SNAPSHOT.to_le_bytes());
                 put_str(&mut buf, db);
@@ -295,6 +251,7 @@ impl ReplicationEvent {
                 record,
                 bitmaps,
                 retired_memtables,
+                retired_segments,
             } => {
                 buf.extend_from_slice(&TAG_MANIFEST_COMMIT.to_le_bytes());
                 put_str(&mut buf, db);
@@ -311,6 +268,10 @@ impl ReplicationEvent {
                 for retirement in retired_memtables {
                     sidecars.extend_from_slice(retirement.memtable_id.as_bytes());
                     put_str(&mut sidecars, &retirement.segment);
+                }
+                sidecars.extend_from_slice(&(retired_segments.len() as u32).to_le_bytes());
+                for segment in retired_segments {
+                    put_str(&mut sidecars, segment);
                 }
                 buf.extend_from_slice(&(sidecars.len() as u32).to_le_bytes());
                 buf.extend_from_slice(&sidecars);
@@ -377,28 +338,6 @@ impl ReplicationEvent {
                     payload,
                 })
             }
-            TAG_SEGMENTS_REPLACED => {
-                let db = decoder.read_str("db")?;
-                let table = decoder.read_str("table")?;
-                let new_segments = decode_str_vec(&mut decoder)?;
-                let retired = decode_str_vec(&mut decoder)?;
-                Ok(Self::SegmentsReplaced {
-                    db,
-                    table,
-                    new_segments,
-                    retired,
-                })
-            }
-            TAG_SEGMENTS_REMOVED => {
-                let db = decoder.read_str("db")?;
-                let table = decoder.read_str("table")?;
-                let segments = decode_str_vec(&mut decoder)?;
-                Ok(Self::SegmentsRemoved {
-                    db,
-                    table,
-                    segments,
-                })
-            }
             TAG_CATALOG_SNAPSHOT => {
                 let db = decoder.read_str("db")?;
                 let json_len = decoder.read_u32()? as usize;
@@ -444,6 +383,11 @@ impl ReplicationEvent {
                         segment,
                     });
                 }
+                let retired_segment_count = sidecars.read_u32()? as usize;
+                let mut retired_segments = Vec::with_capacity(retired_segment_count.min(4096));
+                for _ in 0..retired_segment_count {
+                    retired_segments.push(sidecars.read_str("retired segment")?);
+                }
                 let remaining = &decoder.bytes[decoder.cursor..];
                 let record = crate::storage::manifest::log::decode_from(remaining)?;
                 Ok(Self::ManifestCommit {
@@ -452,6 +396,7 @@ impl ReplicationEvent {
                     record,
                     bitmaps,
                     retired_memtables,
+                    retired_segments,
                 })
             }
             tag => Err(TaibaiError::Storage(format!(
@@ -466,9 +411,7 @@ impl ReplicationEvent {
             Self::TailAppend { db, table, .. }
             | Self::TailMutation { db, table, .. }
             | Self::SegmentUpdate { db, table, .. }
-            | Self::SegmentsReplaced { db, table, .. }
-            | Self::SegmentsRemoved { db, table, .. } => Some((db, table)),
-            Self::ManifestCommit { db, table, .. } => Some((db, table)),
+            | Self::ManifestCommit { db, table, .. } => Some((db, table)),
             Self::CatalogSnapshot { .. } | Self::AuthSnapshot { .. } => None,
         }
     }
@@ -514,19 +457,6 @@ impl<'a> Decoder<'a> {
         String::from_utf8(raw.to_vec())
             .map_err(|_| TaibaiError::Storage(format!("invalid UTF-8 in {what}")))
     }
-
-    fn read_str_vec(&mut self, what: &str) -> Result<Vec<String>> {
-        let count = self.read_u32()? as usize;
-        let mut out = Vec::with_capacity(count.min(4096));
-        for _ in 0..count {
-            out.push(self.read_str(what)?);
-        }
-        Ok(out)
-    }
-}
-
-fn decode_str_vec(decoder: &mut Decoder<'_>) -> Result<Vec<String>> {
-    decoder.read_str_vec("names")
 }
 
 // ---------------------------------------------------------------------------
@@ -567,24 +497,6 @@ fn estimated_event_bytes(event: &ReplicationEvent) -> u64 {
         ReplicationEvent::SegmentUpdate {
             db, table, segment, ..
         } => WORDS + (db.len() + table.len() + segment.len()) as u64,
-        ReplicationEvent::SegmentsReplaced {
-            db,
-            table,
-            new_segments,
-            retired,
-        } => {
-            let names: usize = new_segments.iter().map(String::len).sum::<usize>()
-                + retired.iter().map(String::len).sum::<usize>();
-            WORDS + (db.len() + table.len()) as u64 + names as u64
-        }
-        ReplicationEvent::SegmentsRemoved {
-            db,
-            table,
-            segments,
-        } => {
-            let names: usize = segments.iter().map(String::len).sum();
-            WORDS + (db.len() + table.len()) as u64 + names as u64
-        }
         ReplicationEvent::CatalogSnapshot { db, json } => WORDS + (db.len() + json.len()) as u64,
         ReplicationEvent::AuthSnapshot { json } => WORDS + json.len() as u64,
         ReplicationEvent::ManifestCommit {
@@ -593,12 +505,17 @@ fn estimated_event_bytes(event: &ReplicationEvent) -> u64 {
             record,
             bitmaps,
             retired_memtables,
+            retired_segments,
         } => {
             let sidecars: u64 = bitmaps
                 .iter()
                 .map(|bitmap| (bitmap.segment.len() + bitmap.bitmap.len()) as u64 + 24)
                 .sum::<u64>()
-                + (retired_memtables.len() as u64) * 40;
+                + (retired_memtables.len() as u64) * 40
+                + retired_segments
+                    .iter()
+                    .map(|segment| segment.len() as u64 + 4)
+                    .sum::<u64>();
             WORDS
                 + (db.len() + table.len()) as u64
                 + crate::storage::manifest::log::encoded_len(record)
@@ -684,17 +601,12 @@ impl RepLog {
             .iter()
             .rev()
             .any(|(_, event)| match event.as_ref() {
-                ReplicationEvent::SegmentsReplaced {
+                ReplicationEvent::ManifestCommit {
                     db: d,
                     table: t,
-                    retired,
+                    retired_segments,
                     ..
-                } => d == db && t == table && retired.iter().any(|name| name == segment),
-                ReplicationEvent::SegmentsRemoved {
-                    db: d,
-                    table: t,
-                    segments,
-                } => d == db && t == table && segments.iter().any(|name| name == segment),
+                } => d == db && t == table && retired_segments.iter().any(|name| name == segment),
                 _ => false,
             })
     }

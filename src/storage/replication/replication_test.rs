@@ -73,6 +73,7 @@ fn event_codec_round_trips() {
                 memtable_id: Uuid::new_v4(),
                 segment: "seg_00007.dat".into(),
             }],
+            retired_segments: vec!["seg_00001.dat".into()],
         },
         ReplicationEvent::ManifestCommit {
             db: "main".into(),
@@ -89,6 +90,7 @@ fn event_codec_round_trips() {
                 deleted: 8,
             }],
             retired_memtables: Vec::new(),
+            retired_segments: Vec::new(),
         },
     ] {
         let decoded = ReplicationEvent::decode(&event.encode()).unwrap();

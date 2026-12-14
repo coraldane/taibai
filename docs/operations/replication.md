@@ -40,19 +40,18 @@ replication:
   tmp+rename 原子落盘。段所接替的 tail 与 memtable 不在这里退——退休信息
   随 `ManifestCommit` 的侧车送达（见下），备机要等提交证明「段已持有这些行」
   才清 tail，避免崩溃窗口里同一批行被重放两遍。
-- `SegmentsReplaced`：compaction/UPDATE 的段替换。备机拉取新段、删除退役段。
-- `SegmentsRemoved`：TTL 分区清理删除的段文件。
 - `CatalogSnapshot`：DDL 后整库 catalog JSON 快照（空载荷 = DROP DATABASE）。
   备机原子替换并重载内存 catalog——**主库建表后备机立即可查询**。
 - `AuthSnapshot`：用户/角色/授权语句后的 auth.json 快照。
-- `ManifestCommit`：主库每次清单提交（封存、压缩替换/退役、删除数变化）镜像
-  一条，载荷是整条 `ManifestRecord` 加 `db`/`table`，再挂两组侧车：
-  `bitmaps`（DELETE/REPLACE/UPDATE 之后的段级绝对删除位图，非增量）与
-  `retired_memtables`（一次 flush 组接替掉的 tail/memtable 及它们落入的段）。
-  没有自然提交可搭时（例如只删了活动段、或只是 flush 退休），主库追加一条
-  **空变更的载体提交**（版本 +1）专门运这两组侧车，把位图钉在产生它的那个
-  seq 上。备机按表维护清单版本：只接受连号，旧版本幂等忽略，同版本不同内容
-  报分叉错误，跳号要求重新 bootstrap。版本持久化在
+- `ManifestCommit`：主库每次清单提交（封存、压缩替换/退役、TTL 清理、删除数
+  变化）镜像一条，载荷是整条 `ManifestRecord` 加 `db`/`table`，再挂三组侧车：
+  `bitmaps`（DELETE/REPLACE/UPDATE 之后的段级绝对删除位图，非增量）、
+  `retired_memtables`（一次 flush 组接替掉的 tail/memtable 及它们落入的段）与
+  `retired_segments`（`record.retired` 里段 ID 对应的相对路径名，备机据此直
+  接清删本地文件）。没有自然提交可搭时（例如只删了活动段、或只是 flush 退休），
+  主库追加一条**空变更的载体提交**（版本 +1）专门运这些侧车，把位图钉在产生
+  它的那个 seq 上。备机按表维护清单版本：只接受连号，旧版本幂等忽略，同版本
+  不同内容报分叉错误，跳号要求重新 bootstrap。版本持久化在
   `<data>/wal/replication_manifest_versions`。
 - **侧车的落地**：位图是对应段的完整删除状态，备机幂等地并入本地删除向量
   （段文件不动）：段已在本地就当场发布，尚未送达就先排队，等 `SegmentUpdate`
@@ -60,9 +59,12 @@ replication:
   仍高于本地视图时才发布。memtable 退休同理：段已在本地就清 tail 并退役
   复制的 memtable，否则排队到段落地；段被替换/清理时也顺带退役。
 - **结构收敛由提交驱动**：备机应用一条新提交时，提交里新增的段若本地不存在
-  就当场拉取字节落盘（`REPL_SEGMENT_FETCH`；段名不复用，已存在即最新），
-  退役的段按镜像清单里的路径删除本地文件与元数据侧车。即便某条 R1 结构事件
-  丢失，提交也能把段文件补齐。
+  就当场拉取字节落盘（`REPL_SEGMENT_FETCH`；段名不复用，已存在即最新），重放
+  时也补拉缺失段以修复「镜像已持久版本、字节尚未落盘」的崩溃窗口；退役的段按
+  `retired_segments` 侧车（以及与镜像清单路径的并集）删除本地文件与元数据侧
+  车，并退役挂在该段上的 memtable。compaction/UPDATE 替换、TTL 分区清理与
+  维护退役都经清单提交（主库 TTL 删完段文件后触发影子清单对账）收敛，不再
+  有独立的结构事件。
 - **提交与本机对账**：每条新应用的提交断言的事实都与本机文件核对——已存在段
   的段头 ID 必须与提交一致，删除数提交的目标值必须与本地删除向量（footer ∪
   向量）一致；不一致打 ERROR 并拒绝推进 applied seq
@@ -71,10 +73,11 @@ replication:
 seq 高水位持久化在 `<data>/wal/replication_seq`（主）与
 `<data>/wal/replication_applied`（备），崩溃/重启后从持久化位点续传。
 
-> **线格式是整体升级**：步 6 收官把 `DeleteFooterRewrite` 事件删除、把
-> `SegmentUpdate` 的 memtable 清单移进 `ManifestCommit` 侧车，事件编码随之
-> 变化。主备必须在同一个版本上运行；旧备机接入新主库会在解码时显式报错
-> （未知 tag / 载荷截断），不会静默错位。
+> **线格式是整体升级**：步 6 收官删除了 `DeleteFooterRewrite`、
+> `SegmentsReplaced`、`SegmentsRemoved` 三个事件，把 `SegmentUpdate` 的
+> memtable 清单与退役段路径移进 `ManifestCommit` 侧车，事件编码随之变化。
+> 主备必须在同一个版本上运行；旧备机接入新主库会在解码时显式报错（未知 tag
+> / 载荷截断），不会静默错位。
 
 ## 引导与续传
 
@@ -127,7 +130,7 @@ catalog/auth，逐段 `REPL_SEGMENT_FETCH` 拉取并校验行数，把切点位�
 | REPL_SEGMENT_FETCH | 0x72 | 备→主 | `[db][table][segment][offset u64][max_chunk u32]` |
 | REPL_SEGMENT_CHUNK | 0x73 | 主→备 | `[total_len u64][offset u64][chunk]` |
 | REPL_ACK | 0x74 | 备→主 | `[applied_seq u64]` |
-| REPL_SEGMENT_GONE | 0x75 | 主→备 | 空。请求的段已被 compaction/TTL 淘汰（事件环可证明）；备机跳过触发它的 `SegmentUpdate`，行数据由流中稍后的 `SegmentsReplaced`/`SegmentsRemoved` 交付。无退休记录的缺失文件仍返回 ERROR |
+| REPL_SEGMENT_GONE | 0x75 | 主→备 | 空。请求的段已被之后的 `ManifestCommit` 退役（事件环里的 `retired_segments` 可证明）；备机跳过触发它的 `SegmentUpdate`，行数据由流中稍后的清单提交交付。无退休记录的缺失文件仍返回 ERROR |
 | REPL_BOOTSTRAP_BEGIN | 0x76 | 主→备 | `BootstrapCut::encode`：切点 seq、db、catalog/auth 字节、逐表清单版本 + 段（名字、行数、完整删除位图）；段体不内联，备机走 REPL_SEGMENT_FETCH |
 | REPL_BOOTSTRAP_DONE | 0x77 | 备→主 | 空。备机安装完切点；主库在切点 seq 启动实时桥 |
 
