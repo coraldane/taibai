@@ -170,33 +170,6 @@ impl SegmentManager {
         self.rep_log.get()
     }
 
-    /// Emit a `DeleteFooterRewrite` (derive db/table from the segment path).
-    pub(crate) fn emit_delete_footer_rewrite(
-        &self,
-        path: &Path,
-        bitmap: &[u8],
-        deleted_count: u64,
-    ) {
-        let Some(log) = self.rep_log() else {
-            return;
-        };
-        let Some((db, table)) = db_table_from_segment_path(path) else {
-            return;
-        };
-        let Some(segment) = path.file_name().and_then(|name| name.to_str()) else {
-            return;
-        };
-        log.enqueue(
-            crate::storage::replication::ReplicationEvent::DeleteFooterRewrite {
-                db,
-                table,
-                segment: segment.to_string(),
-                bitmap: bitmap.to_vec(),
-                deleted_count,
-            },
-        );
-    }
-
     /// Emit a `SegmentsReplaced` after a compaction/UPDATE replacement commit
     /// (derive db/table from the final segment path).
     pub(crate) fn emit_segments_replaced(&self, final_path: &Path, old_segments: &[PathBuf]) {
@@ -270,12 +243,13 @@ impl SegmentManager {
     /// Enqueue a `SegmentUpdate` for replication (no-op without a log).
     /// `new_segment = Some(name)` marks a freshly written sealed segment
     /// (`Final`); `None` marks the active segment's published prefix.
+    /// Memtable retirements ride the manifest commit as sidecars instead of
+    /// this event (see [`Self::shadow_carry_flushed_memtables`]).
     pub(crate) fn emit_segment_update(
         &self,
         db: &str,
         table: &str,
         partition_key: &str,
-        memtable_ids: Vec<uuid::Uuid>,
         new_segment: Option<&str>,
     ) {
         let Some(log) = self.rep_log() else {
@@ -302,7 +276,6 @@ impl SegmentManager {
                 table: table.to_string(),
                 segment,
                 kind,
-                memtable_ids,
             },
         );
     }
@@ -335,7 +308,6 @@ impl SegmentManager {
                 table: table.to_string(),
                 segment: name.to_string(),
                 kind: crate::storage::replication::SegmentUpdateKind::Final,
-                memtable_ids: Vec::new(),
             },
         );
     }
@@ -1077,18 +1049,79 @@ impl SegmentManager {
         &self,
         any_target: &Path,
         changes: &[crate::storage::manifest::DeleteChange],
+        bitmaps: &[(PathBuf, Vec<u8>, u64)],
     ) {
-        if changes.is_empty() || !crate::storage::manifest::shadow::enabled() {
+        if (changes.is_empty() && bitmaps.is_empty())
+            || !crate::storage::manifest::shadow::enabled()
+        {
             return;
         }
         let Some(table_dir) = any_target.parent() else {
             return;
         };
-        if let Err(error) = crate::storage::manifest::shadow::record_deleted(table_dir, changes) {
+        if let Err(error) =
+            crate::storage::manifest::shadow::record_deleted(table_dir, changes, bitmaps)
+        {
             tracing::warn!(
                 table_dir = %table_dir.display(),
                 %error,
                 "manifest shadow: delete commit failed"
+            );
+            self.disable_manifest_reads(table_dir);
+        }
+    }
+
+    /// 把段删除位图搭到一条空清单提交上发布（复制主库的删除状态出口）。
+    /// 备机按版本顺序重放：段已落地就地发布删除向量，未落地先排队。
+    pub(crate) fn shadow_carry_bitmap(&self, path: &Path, bitmap: &[u8], deleted_count: u64) {
+        use crate::storage::manifest::shadow;
+        let Some(table_dir) = path.parent() else {
+            return;
+        };
+        if !shadow::enabled() {
+            return;
+        }
+        let bitmaps = [(path.to_path_buf(), bitmap.to_vec(), deleted_count)];
+        if let Err(error) = shadow::carry_sidecars(table_dir, &bitmaps, &[]) {
+            tracing::warn!(
+                table_dir = %table_dir.display(),
+                path = %path.display(),
+                %error,
+                "manifest shadow: bitmap carrier commit failed"
+            );
+            self.disable_manifest_reads(table_dir);
+        }
+    }
+
+    /// 把「这些 memtable 的行已落进该段」告诉备机：备机据此清掉对应
+    /// tail 并退役复制的 memtable，避免重启时同一批行被重放两遍。
+    pub(crate) fn shadow_carry_flushed_memtables(
+        &self,
+        table_dir: &Path,
+        db: &str,
+        table: &str,
+        partition_key: &str,
+        new_segment: Option<&str>,
+        memtables: &[uuid::Uuid],
+    ) {
+        use crate::storage::manifest::shadow;
+        if memtables.is_empty() || !shadow::enabled() {
+            return;
+        }
+        let segment = match new_segment {
+            Some(name) => name.to_string(),
+            None => match self.active_segment_name_for(db, table, partition_key) {
+                Some(name) => name,
+                None => return,
+            },
+        };
+        let retirements: Vec<(uuid::Uuid, String)> =
+            memtables.iter().map(|id| (*id, segment.clone())).collect();
+        if let Err(error) = shadow::carry_sidecars(table_dir, &[], &retirements) {
+            tracing::warn!(
+                table_dir = %table_dir.display(),
+                %error,
+                "manifest shadow: retirement carrier commit failed"
             );
             self.disable_manifest_reads(table_dir);
         }
@@ -2039,15 +2072,16 @@ impl SegmentManager {
         drop(readers);
 
         let mut changed = false;
+        let mut bitmaps: Vec<(PathBuf, Vec<u8>, u64)> = Vec::new();
         for (target, outcome) in targets.iter().zip(&publication.outcomes) {
             if outcome.changed {
                 changed = true;
                 self.refresh_after_delete_publish(&target.path, outcome.deleted_count);
-                self.emit_delete_footer_rewrite(
-                    &target.path,
-                    &outcome.bitmap,
+                bitmaps.push((
+                    target.path.clone(),
+                    outcome.bitmap.clone(),
                     outcome.deleted_count,
-                );
+                ));
             } else if let Some(state) = self.state_for_segment_path(&target.path) {
                 // Nothing switched, so every cached view of the segment is
                 // still right. Callers do treat a delete statement as a
@@ -2076,7 +2110,7 @@ impl SegmentManager {
             })
             .collect();
         if let Some(first) = targets.first() {
-            self.shadow_record_deletes(&first.path, &changes);
+            self.shadow_record_deletes(&first.path, &changes, &bitmaps);
         }
         Ok(DeletePublication {
             outcomes: targets

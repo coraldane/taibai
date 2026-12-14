@@ -2020,7 +2020,15 @@ impl BatchWriter {
             );
         }
         let group_ids: Vec<uuid::Uuid> = frozen.iter().map(|(mt, _)| mt.id()).collect();
-        segment_mgr.emit_segment_update(&db, &table, &partition_key, group_ids, None);
+        segment_mgr.shadow_carry_flushed_memtables(
+            &table_dir,
+            &db,
+            &table,
+            &partition_key,
+            None,
+            &group_ids,
+        );
+        segment_mgr.emit_segment_update(&db, &table, &partition_key, None);
         tracing::debug!(
             table = %table,
             rows = merged.num_rows(),
@@ -2236,13 +2244,15 @@ impl BatchWriter {
             .target
             .expect("append outcome carries its watermark");
         let group_ids: Vec<uuid::Uuid> = locked.iter().map(|(mt, _)| mt.id()).collect();
-        segment_mgr.emit_segment_update(
+        segment_mgr.shadow_carry_flushed_memtables(
+            table_dir,
             db,
             table,
             partition_key,
-            group_ids,
             Some(segment_file_name.as_str()),
+            &group_ids,
         );
+        segment_mgr.emit_segment_update(db, table, partition_key, Some(segment_file_name.as_str()));
         tracing::debug!(
             table,
             rows = merged.num_rows(),
@@ -2343,13 +2353,15 @@ impl BatchWriter {
             );
         }
         let group_ids: Vec<uuid::Uuid> = locked.iter().map(|(mt, _)| mt.id()).collect();
-        segment_mgr.emit_segment_update(
+        segment_mgr.shadow_carry_flushed_memtables(
+            table_dir,
             db,
             table,
             partition_key,
-            group_ids,
             Some(segment_file_name.as_str()),
+            &group_ids,
         );
+        segment_mgr.emit_segment_update(db, table, partition_key, Some(segment_file_name.as_str()));
         tracing::debug!(
             table,
             rows = merged.num_rows(),

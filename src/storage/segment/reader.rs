@@ -1975,12 +1975,13 @@ pub(crate) mod legacy_journal_writers {
 // ---------------------------------------------------------------------------
 // Standby compensation for rolled-back footer rewrites
 //
-// A primary may have shipped a DeleteFooterRewrite event for a rewrite that
-// startup recovery subsequently rolled back; without compensation the
-// standby keeps the tombstones forever. Recovery records each rollback in
-// `<data_dir>/.taibai-footer-rollbacks` and the engine, once RepLog is
-// wired, drains the log and re-emits the segment's current (restored)
-// footer state as an idempotent absolute-bitmap event.
+// A primary may have shipped a delete bitmap (a ManifestCommit sidecar) for
+// a rewrite that startup recovery subsequently rolled back; without
+// compensation the standby keeps the tombstones forever. Recovery records
+// each rollback in `<data_dir>/.taibai-footer-rollbacks` and the engine,
+// once RepLog is wired, drains the log and re-publishes the segment's
+// current (restored) footer state as an idempotent absolute-bitmap carrier
+// commit.
 // ---------------------------------------------------------------------------
 
 /// Path of the rollback compensation log under a data directory.
@@ -2033,8 +2034,8 @@ pub(crate) fn record_footer_rollback(segment_path: &Path) {
 /// Drain the rollback compensation log: for every recorded rollback, read
 /// the segment's CURRENT (post-recovery) visible delete state and hand it
 /// to `emit` — the caller turns each `(segment, bitmap, deleted_count)`
-/// triple into a DeleteFooterRewrite replication event, which is idempotent
-/// on standbys because the bitmap is absolute. The log is truncated
+/// triple into a bitmap carrier commit, which is idempotent on standbys
+/// because the bitmap is absolute. The log is truncated
 /// afterwards. A missing log is a no-op; unreadable records (segment since
 /// dropped, footer corrupt) are skipped with a warning.
 pub fn drain_footer_rollback_compensations(

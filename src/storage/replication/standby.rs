@@ -185,8 +185,9 @@ async fn connect_and_stream(
     // Delete tombstones for segments the standby has not received yet: the
     // primary can tombstone an ACTIVE segment before any SegmentUpdate
     // shipped it. Queued rewrites are applied when the segment materializes.
-    let mut pending_rewrites: std::collections::HashMap<String, Vec<(Vec<u8>, u64)>> =
-        std::collections::HashMap::new();
+    let mut pending_rewrites: PendingRewrites = std::collections::HashMap::new();
+    // Memtable retirements whose target segment has not been fetched yet.
+    let mut pending_retirements: PendingRetirements = std::collections::HashMap::new();
     let mut since_ack = 0u64;
     loop {
         if stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -204,6 +205,7 @@ async fn connect_and_stream(
                 &mut deferred_bytes,
                 &mut tail_rows_cache,
                 &mut pending_rewrites,
+                &mut pending_retirements,
             )
             .await?;
             since_ack += 1;
@@ -254,6 +256,7 @@ async fn connect_and_stream(
                     &mut deferred_bytes,
                     &mut tail_rows_cache,
                     &mut pending_rewrites,
+                    &mut pending_retirements,
                 )
                 .await?;
                 since_ack += 1;
@@ -279,6 +282,7 @@ async fn connect_and_stream(
                     &mut deferred_bytes,
                     &mut tail_rows_cache,
                     &mut pending_rewrites,
+                    &mut pending_retirements,
                 )
                 .await?;
                 since_ack = 0;
@@ -300,7 +304,8 @@ async fn apply(
     deferred: &mut VecDeque<(u64, ReplicationEvent, u64)>,
     deferred_bytes: &mut u64,
     tail_rows_cache: &mut std::collections::HashMap<String, u64>,
-    pending_rewrites: &mut std::collections::HashMap<String, Vec<(Vec<u8>, u64)>>,
+    pending_rewrites: &mut PendingRewrites,
+    pending_retirements: &mut PendingRetirements,
 ) -> Result<()> {
     match event {
         ReplicationEvent::TailAppend {
@@ -406,7 +411,6 @@ async fn apply(
             table,
             segment,
             kind,
-            memtable_ids,
         } => {
             let bytes = match fetch_segment(
                 engine,
@@ -450,21 +454,20 @@ async fn apply(
             }
             tracing::info!(seq, db = %db, table = %table, segment = %segment, bytes = bytes.len(), "standby fetched segment");
             crate::storage::segment::meta::atomic_replace(&tmp, &dest)?;
-            // Retire the spilled memtables AND remove their tail files, so a
-            // standby restart cannot recover the same rows a second time
-            // (the segment now durably holds them).
-            let table_dir = engine.data_dir().join(&db).join(&table);
-            for id in &memtable_ids {
-                crate::storage::core::durable_tail::clear(&table_dir, *id)?;
-            }
-            if kind == SegmentUpdateKind::Final || !memtable_ids.is_empty() {
-                engine
-                    .memtable_manager()
-                    .retire_replicated_memtables(&memtable_ids);
-            }
             // The fetched bytes carry the primary's CURRENT tombstone state,
-            // which includes any queued rewrites for this segment.
-            pending_rewrites.remove(&segment);
+            // which covers any sidecar queued for this segment before the
+            // fetch; retirements queued with it apply now.
+            let table_dir = engine.data_dir().join(&db).join(&table);
+            apply_pending_sidecars(
+                engine,
+                &table_dir,
+                &segment,
+                pending_rewrites,
+                pending_retirements,
+            )?;
+            if kind == SegmentUpdateKind::Final {
+                tracing::debug!(seq, segment = %segment, "standby segment update finalized");
+            }
             applied.advance(seq, true)?;
         }
         ReplicationEvent::TailMutation {
@@ -488,35 +491,6 @@ async fn apply(
                 sequence,
                 &payload,
             )?;
-            applied.advance(seq, true)?;
-        }
-        ReplicationEvent::DeleteFooterRewrite {
-            db,
-            table,
-            segment,
-            bitmap,
-            deleted_count,
-        } => {
-            let path = engine.data_dir().join(&db).join(&table).join(&segment);
-            if path.exists() {
-                // The event carries the segment's complete delete state, so
-                // applying it is idempotent. It lands in the deletion vector
-                // exactly as on the primary: the segment file is not touched.
-                let target = crate::storage::segment_manager::DeleteTarget {
-                    path: path.clone(),
-                    bitmap: bitmap.clone(),
-                };
-                engine.segment_mgr().publish_deletes(
-                    std::slice::from_ref(&target),
-                    &crate::storage::deletion_vector::StatementKind::Final,
-                )?;
-            } else {
-                // Segment not shipped yet: queue; applied when it materializes.
-                pending_rewrites
-                    .entry(segment)
-                    .or_default()
-                    .push((bitmap, deleted_count));
-            }
             applied.advance(seq, true)?;
         }
         ReplicationEvent::SegmentsReplaced {
@@ -572,14 +546,20 @@ async fn apply(
             for segment in retired.iter().chain(new_segments.iter()) {
                 pending_rewrites.remove(segment);
             }
+            let table_dir = engine.data_dir().join(&db).join(&table);
             for segment in &retired {
-                let path = engine.data_dir().join(&db).join(&table).join(segment);
+                let path = table_dir.join(segment);
                 if path.exists() {
                     let _ = std::fs::remove_file(&path);
                     let _ = std::fs::remove_file(crate::storage::segment::meta::sidecar_meta_path(
                         &path,
                     ));
                 }
+                retire_pending_memtables(
+                    engine,
+                    &table_dir,
+                    pending_retirements.remove(segment).unwrap_or_default(),
+                )?;
             }
             applied.advance(seq, true)?;
         }
@@ -588,15 +568,21 @@ async fn apply(
             table,
             segments,
         } => {
+            let table_dir = engine.data_dir().join(&db).join(&table);
             for segment in &segments {
                 pending_rewrites.remove(segment);
-                let path = engine.data_dir().join(&db).join(&table).join(segment);
+                let path = table_dir.join(segment);
                 if path.exists() {
                     let _ = std::fs::remove_file(&path);
                     let _ = std::fs::remove_file(crate::storage::segment::meta::sidecar_meta_path(
                         &path,
                     ));
                 }
+                retire_pending_memtables(
+                    engine,
+                    &table_dir,
+                    pending_retirements.remove(segment).unwrap_or_default(),
+                )?;
             }
             applied.advance(seq, true)?;
         }
@@ -642,20 +628,54 @@ async fn apply(
             engine.auth_manager().reload()?;
             applied.advance(seq, true)?;
         }
-        ReplicationEvent::ManifestCommit { db, table, record } => {
+        ReplicationEvent::ManifestCommit {
+            db,
+            table,
+            record,
+            bitmaps,
+            retired_memtables,
+        } => {
             // The commit log drives structural convergence: a newly applied
             // commit names the segments it added (fetch their bytes now if
             // missing) and the ones it retired (drop the local copies). The
-            // R1 events that follow still carry memtable-retirement and
-            // delete-footer information; the commit closes the window where
-            // a segment is committed on the primary but its R1 shipment is
-            // still behind in the stream.
+            // commit also carries the sidecars that have no manifest entry
+            // of their own: segment delete bitmaps and memtable retirements.
             let effects = super::manifest_mirror::apply_record(
                 engine.data_dir(),
                 &db,
                 &table,
                 &record,
             )?;
+            let table_dir = engine.data_dir().join(&db).join(&table);
+            // Sidecar bitmaps land before the commit's delete cross-check
+            // reads the local deletion vectors. Applying only when the local
+            // view is behind keeps replays idempotent (and restores deletes a
+            // crash lost after the mirror persisted the version).
+            for sidecar in &bitmaps {
+                let path = table_dir.join(&sidecar.segment);
+                if !path.exists() {
+                    // Segment not fetched yet: wait for its SegmentUpdate.
+                    pending_rewrites
+                        .entry(sidecar.segment.clone())
+                        .or_default()
+                        .push((sidecar.bitmap.clone(), sidecar.deleted));
+                    continue;
+                }
+                let local = engine
+                    .segment_mgr()
+                    .open_reader_cached(&path)?
+                    .deleted_row_count();
+                if local < sidecar.deleted {
+                    let target = crate::storage::segment_manager::DeleteTarget {
+                        path,
+                        bitmap: sidecar.bitmap.clone(),
+                    };
+                    engine.segment_mgr().publish_deletes(
+                        std::slice::from_ref(&target),
+                        &crate::storage::deletion_vector::StatementKind::Final,
+                    )?;
+                }
+            }
             if effects.applied {
                 materialize_added_segments(
                     engine,
@@ -690,6 +710,17 @@ async fn apply(
                         "standby diverged from the primary manifest"
                     );
                     return Err(error);
+                }
+            }
+            for retirement in &retired_memtables {
+                let path = table_dir.join(&retirement.segment);
+                if path.exists() {
+                    retire_pending_memtables(engine, &table_dir, vec![retirement.memtable_id])?;
+                } else {
+                    pending_retirements
+                        .entry(retirement.segment.clone())
+                        .or_default()
+                        .push(retirement.memtable_id);
                 }
             }
             applied.advance(seq, false)?;
@@ -822,6 +853,64 @@ async fn materialize_added_segments(
     Ok(())
 }
 
+type PendingRewrites = std::collections::HashMap<String, Vec<(Vec<u8>, u64)>>;
+type PendingRetirements = std::collections::HashMap<String, Vec<uuid::Uuid>>;
+
+/// Apply sidecars queued before the segment's bytes arrived. The fetched
+/// copy carries the primary's state at fetch time, which is at least as new
+/// as anything queued: a queued bitmap is published only when its delete
+/// count still exceeds the local view (a queued deletion lost in the window
+/// between its commit and the fetch). Retirements always apply — the
+/// segment now durably holds those rows.
+fn apply_pending_sidecars(
+    engine: &crate::sql::execution::Engine,
+    table_dir: &std::path::Path,
+    segment: &str,
+    pending_rewrites: &mut PendingRewrites,
+    pending_retirements: &mut PendingRetirements,
+) -> Result<()> {
+    if let Some(rewrites) = pending_rewrites.remove(segment) {
+        if let Some((bitmap, deleted)) = rewrites.into_iter().last() {
+            let path = table_dir.join(segment);
+            let local = engine
+                .segment_mgr()
+                .open_reader_cached(&path)?
+                .deleted_row_count();
+            if deleted > local {
+                let target = crate::storage::segment_manager::DeleteTarget { path, bitmap };
+                engine.segment_mgr().publish_deletes(
+                    std::slice::from_ref(&target),
+                    &crate::storage::deletion_vector::StatementKind::Final,
+                )?;
+            }
+        }
+    }
+    retire_pending_memtables(
+        engine,
+        table_dir,
+        pending_retirements.remove(segment).unwrap_or_default(),
+    )
+}
+
+/// Retire replicated memtables (and their durable tails) whose rows a
+/// segment now holds for good.
+fn retire_pending_memtables(
+    engine: &crate::sql::execution::Engine,
+    table_dir: &std::path::Path,
+    memtable_ids: Vec<uuid::Uuid>,
+) -> Result<()> {
+    if memtable_ids.is_empty() {
+        return Ok(());
+    }
+    for id in &memtable_ids {
+        crate::storage::core::durable_tail::clear(table_dir, *id)?;
+    }
+    engine
+        .memtable_manager()
+        .retire_replicated_memtables(&memtable_ids);
+    Ok(())
+}
+
 /// Install an online bootstrap cut: wipe the configured database's local
 /// tables, write the cut's catalog/auth, fetch and verify every segment,
 /// apply its delete bitmap, seed the manifest mirror, then confirm with
@@ -839,12 +928,14 @@ async fn apply_bootstrap(
     deferred: &mut VecDeque<(u64, ReplicationEvent, u64)>,
     deferred_bytes: &mut u64,
     tail_rows_cache: &mut std::collections::HashMap<String, u64>,
-    pending_rewrites: &mut std::collections::HashMap<String, Vec<(Vec<u8>, u64)>>,
+    pending_rewrites: &mut PendingRewrites,
+    pending_retirements: &mut PendingRetirements,
 ) -> Result<()> {
     deferred.clear();
     *deferred_bytes = 0;
     tail_rows_cache.clear();
     pending_rewrites.clear();
+    pending_retirements.clear();
 
     let db = cut.db.clone();
     // Tear the database down to empty table directories; the cut is the

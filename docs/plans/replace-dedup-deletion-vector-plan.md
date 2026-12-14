@@ -278,7 +278,7 @@
 - **主库出口**：清单的四个提交点（`sync`、`record_deleted`、`add_sealed`、`replace_sealed`）在落盘并应用后各镜像一条事件。复制主库启动时注册清单出口（`manifest::shadow::set_replication_sink`），此后影子清单强制开启，且提交一律 fsync——备机按版本号对账的前提是主库不能丢掉已发出的提交。
 - **备机镜像**：`replication::manifest_mirror` 按 `(db, table)` 维护一份 `TableManifest`：只接受连号（收到 = 当前 + 1），更旧版本幂等忽略，同版本不同内容报「manifest conflict」，跳号报「manifest gap，需重新 bootstrap」。版本持久化在 `<data>/wal/replication_manifest_versions`（每提交 fsync + `atomic_replace`），备机重启后从已持久水位续号，不会把在途提交误判成断档。
 - **测试**：事件编解码往返并入 `event_codec_round_trips`；镜像单测覆盖连号、幂等重放、同版本冲突、重启后从磁盘续号、按表隔离；`tests/replication_test.rs::standby_manifest_versions_align_with_primary` 端到端断言「备机镜像版本 == 主库清单日志重放出的版本」。全库单测 1003 通过（4 ignored），复制相关集成测试全绿。
-- **这一片仍是影子**：结构数据继续走 R1 事件（`SegmentUpdate` / `SegmentsReplaced` / `SegmentsRemoved` / `DeleteFooterRewrite`），镜像只证明两端的提交序列一致；切换结构事件是步 6 的下一步。
+- **这一片仍是影子**：结构数据继续走 R1 事件（`SegmentUpdate` / `SegmentsReplaced` / `SegmentsRemoved`），镜像只证明两端的提交序列一致；切换结构事件是步 6 的下一步。（步 6 之四已把删除位图与 memtable 退休并入提交侧车；`SegmentsReplaced` / `SegmentsRemoved` 仍在 R1。）
 
 ### 已完成：验收 1–3 实测（`examples/stage2_acceptance_bench.rs`，release）
 
@@ -300,7 +300,7 @@
 - **新增段由提交搬运**：备机应用一条新提交时，`CommitEffects.added` 里的段若本地不存在，立即走 `REPL_SEGMENT_FETCH` 拉字节、tmp+rename 原子落盘；已存在则跳过（段名复用被写入端的 `.segment-seq.hwm` 禁掉，文件存在即最新）。拉取遇 `REPL_SEGMENT_GONE` 说明主库已把它退役，流里稍后的退休事件负责行数据，跳过不算失败。
 - **退役段由提交清删**：`CommitEffects.retired` 携带镜像清单里该段 ID 对应的相对路径（镜像不认识的段跳过），备机据此删除本地段文件、元数据侧车和挂起的删除位图重放；与后续 `SegmentsReplaced`/`SegmentsRemoved` 的删除幂等重叠。
 - **对账更紧**：搬运发生在 `verify_manifest_effects` 之前，正常路径下提交新增的段已经落盘，段头 ID 必须与提交一致；此前「文件尚未送达就跳过」的分支只剩 bootstrap 播种等边缘情况。
-- **R1 事件不退场**：`SegmentUpdate` 仍携带 memtable 退休清单、`DeleteFooterRewrite` 仍携带删除位图——这两类信息不在清单里，留待下一步合并。
+- **R1 事件不退场**（当时状态；步 6 之四已把这两类信息并入 `ManifestCommit` 侧车，`DeleteFooterRewrite` 退场）。
 - **测试**：镜像单测补退役路径断言（版本 4 退役已知段 → `retired == ["seg_00002.dat"]`，冲突用例改到同版本不同内容）；`tests/replication_test.rs` 两条端到端（DELETE / UPDATE / OPTIMIZE / DDL 全流程 + 版本对齐）全绿。
 
 ### 已完成：验收 7 之一 硬杀窗口（`INSERT OVERWRITE`）
@@ -331,9 +331,15 @@
 - **测试**：主库 `ring_capacity: 16`，备机初始收敛后硬杀，主库再写 10 代 `INSERT OVERWRITE`（各带 FLUSH）把备机水位挤出环；重启备机后自动 bootstrap 收敛到最新代（断言主库日志出现「serving an online bootstrap」），随后再写一代验证实时桥从切点续上。实测约 8 秒。
 - 这一步同时解锁验收 7 的主库侧：主库硬杀后事件环为空，重启的备机会自动走在线 bootstrap，不再需要冷备份。
 
-### 没开始
+### 已完成：步 6 之四 复制旁挂信息并入清单提交（删除位图 / memtable 退休）
 
-- 步 6 剩余：memtable 退休清单与删除位图仍在 R1 事件里（清单不携带这两类信息）。删除位图「改为按段拉取」看似省环内存，但直接拉主库当前位图会拿到比事件 seq 更新的状态，后续提交对账（删除数目标值）会被提前应用撞出假分歧；要么给位图加版本化文件名，要么在提交点按 seq 固定快照，需先定这一层。
+- **事件收敛**：`DeleteFooterRewrite` 事件退场。删除位图与 memtable 退休清单改为 `ManifestCommit` 的两个可选侧车：`bitmaps: Vec<ManifestCommitBitmap>`（段名、绝对位图、删除数）与 `retired_memtables: Vec<ManifestCommitRetirement>`（memtable ID → 它落入的段）。编码在清单记录之前加一段长度前缀的侧车区，事件仍自描述。`SegmentUpdate` 只剩 `db/table/segment/kind`。
+- **载体提交**：没有自然提交可搭时（只删活动段、只 flush 退休），主库追加一条空变更的清单提交（版本 +1），把侧车钉在产生它们的那个 seq 上。空提交在清单里是合法的版本推进（`TableManifest::apply` 对版本更高的空 `Commit` 只加版本）。旁挂信息只走事件，不进本地清单日志——清单对账仍然只认段集合与删除数。
+- **主库出口**：`publish_deletes` 把 changed 段的位图与删除数一起交给 `shadow::record_deleted`，一条提交同时落删除数与侧车；`batch_writer` 两条 flush 落段路径在发出 `SegmentUpdate` 之前调 `shadow_carry_flushed_memtables` 发退休侧车；启动恢复回滚 footer 的补偿改为位图载体提交（原 `DeleteFooterRewrite` 发送点）。清单出口改为**按数据目录登记**：同一进程托管多个主库（测试场景）时，各自的事件只进自己的 ring。
+- **备机落地**：`ManifestCommit` 的位图在 `verify_manifest_effects` 之前并入本地删除向量（段已在本地就按「本地删除数仍落后」发布 `publish_deletes(Final)`，否则排队）；退休侧车在段已落地时清 tail + `retire_replicated_memtables`，否则排队。`SegmentUpdate` 拉段落盘后统一 drain 排队侧车：旧位图只在其删除数仍高于本地视图时才发布（拉到的字节本身至少同样新，倒退会复活已删行）；排队退休总是执行。替换/清理事件会顺带退役其段的排队 memtable。
+- **对账顺序**：位图先于删除数对账落地，避免「提交说 5 行、本地向量还是 0」的假分歧；重放提交时本地视图已至少同样新，发布被守卫吃掉，幂等。
+- **测试**：事件编解码往返补侧车（含纯载体提交）；`standby_converges_and_survives_restart`、`standby_follows_...` 与 `standby_hard_kill_test`、在线 bootstrap、清单读路径套件全绿；测试并行下两个主库出口互不串台（按目录登记）。
+- **升级约束**：事件线格式整体变化（删一个 tag、改两个事件的载荷），主备必须同版本；旧备机接入会在解码时报未知 tag / 截断，不会静默错位。
 
 ### 并发扫描下的逐行变更
 

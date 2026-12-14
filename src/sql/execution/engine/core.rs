@@ -182,18 +182,18 @@ impl Engine {
             crate::storage::core::durable_tail::set_rep_log(Arc::clone(&log));
             // 清单提交也必须镜像：备机按清单版本号对账（步 6 影子阶段）。
             // 设置后清单一律开启、提交 fsync。
-            crate::storage::manifest::shadow::set_replication_sink(Arc::clone(&log));
+            crate::storage::manifest::shadow::set_replication_sink(data_dir, Arc::clone(&log));
             Some(log)
         } else {
             None
         };
         // Footer rewrites rolled back by startup recovery above may already
-        // have been shipped to standbys; re-emit the recovered footer states
-        // as compensation events (no-op without the rollback log).
+        // have been shipped to standbys; re-publish the recovered delete
+        // states as bitmap carrier commits (no-op without the rollback log).
         crate::storage::segment::reader::drain_footer_rollback_compensations(
             data_dir,
             |path, bitmap, deleted_count| {
-                segment_mgr.emit_delete_footer_rewrite(path, bitmap, deleted_count)
+                segment_mgr.shadow_carry_bitmap(path, bitmap, deleted_count)
             },
         );
 

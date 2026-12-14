@@ -15,13 +15,17 @@
 //!   or is final (`Final`, after a seal). Segment bytes are fetched by the
 //!   standby on demand (`REPL_SEGMENT_FETCH`), so the in-memory event ring
 //!   holds metadata only.
+//! - [`ReplicationEvent::ManifestCommit`]: the primary's per-table manifest
+//!   commit, carrying optional sidecars: absolute delete bitmaps for the
+//!   segments the statement tombstoned and the memtable retirements of a
+//!   flush group. A commit with empty manifest changes still ships when it
+//!   only carries sidecars (the carrier commit).
 //!
 //! R1 scope cuts (documented in docs/operations/replication.md):
 //! memtable DELETE/UPDATE sidecars ship as [`ReplicationEvent::TailMutation`]
-//! (segment-level tombstones as `DeleteFooterRewrite`, replacements as
-//! `SegmentsReplaced`); TTL and DDL events land in R2; a primary with
-//! `replication.enabled` rejects bulk/RELAXED direct writes (the only WAL
-//! bypass) and a standby engine is read-only.
+//! (segment replacements as `SegmentsReplaced`); TTL and DDL events land in
+//! R2; a primary with `replication.enabled` rejects bulk/RELAXED direct
+//! writes (the only WAL bypass) and a standby engine is read-only.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -56,14 +60,14 @@ pub enum ReplicationEvent {
     },
     /// A segment's readable content advanced. `Prefix(data_end)` after a
     /// flush landed row groups in the active segment; `Final` after a seal.
-    /// The `memtable_ids` are the tails the segment now supersedes; the
-    /// standby clears them once the bytes are in place.
+    /// Memtable retirements do NOT ride this event: they ship as
+    /// [`ReplicationEvent::ManifestCommit`] sidecars, so the standby clears a
+    /// tail only when the commit proves a segment holds its rows.
     SegmentUpdate {
         db: String,
         table: String,
         segment: String,
         kind: SegmentUpdateKind,
-        memtable_ids: Vec<Uuid>,
     },
     /// A memtable-level mutation shipped as the EXACT sidecar bytes the
     /// primary wrote (`.del` positions or `.upd` update set). The standby's
@@ -85,16 +89,6 @@ pub enum ReplicationEvent {
         /// The primary's encoded sidecar payload, verbatim.
         payload: Vec<u8>,
     },
-    /// DELETE tombstones materialized into a segment footer. The bitmap is
-    /// the segment's ABSOLUTE delete state (not a delta), so standby apply
-    /// is idempotent.
-    DeleteFooterRewrite {
-        db: String,
-        table: String,
-        segment: String,
-        bitmap: Vec<u8>,
-        deleted_count: u64,
-    },
     /// Compaction / UPDATE segment replacement: `new_segments` replace
     /// `retired`. Standby fetches each new segment, writes it, removes the
     /// retired files.
@@ -115,18 +109,44 @@ pub enum ReplicationEvent {
     CatalogSnapshot { db: String, json: Vec<u8> },
     /// Full auth store snapshot (user/role/GRANT statements).
     AuthSnapshot { json: Vec<u8> },
-    /// One of the primary's manifest commits for a table (step 6 migration
-    /// shadow phase). Structural data still flows through the R1 events;
-    /// this event mirrors the primary's per-table manifest version so the
-    /// standby can prove it applied the same commit sequence. The pair
-    /// `(version, record)` is carried whole: a standby that already holds
-    /// this version treats the event as an idempotent replay, and the same
-    /// version with different contents is a hard error.
+    /// One of the primary's manifest commits for a table. The record carries
+    /// the structural changes (`added` / `retired` / `deleted`); the sidecars
+    /// carry the two payloads that cannot be re-derived from the record:
+    /// ABSOLUTE delete bitmaps for the segments a statement tombstoned, and
+    /// the memtable retirements of one flush group (memtable id + the
+    /// segment file that now holds its rows). The pair `(version, record)`
+    /// is carried whole: a standby that already holds this version treats
+    /// the event as an idempotent replay, and the same version with
+    /// different contents is a hard error. Sidecars ride the event only (not
+    /// the manifest log): a carrier commit with empty changes exists solely
+    /// to ship them at the primary's exact commit point, which pins each
+    /// bitmap to the seq that produced it.
     ManifestCommit {
         db: String,
         table: String,
         record: crate::storage::manifest::ManifestRecord,
+        bitmaps: Vec<ManifestCommitBitmap>,
+        retired_memtables: Vec<ManifestCommitRetirement>,
     },
+}
+
+/// One absolute delete bitmap shipped with a [`ReplicationEvent::ManifestCommit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestCommitBitmap {
+    /// Segment file name relative to the table directory.
+    pub segment: String,
+    /// The segment's complete delete state (footer ∪ deletion vector).
+    pub bitmap: Vec<u8>,
+    pub deleted: u64,
+}
+
+/// One memtable retired by a flush group inside a
+/// [`ReplicationEvent::ManifestCommit`]: `segment` is the file that now
+/// holds the memtable's rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestCommitRetirement {
+    pub memtable_id: Uuid,
+    pub segment: String,
 }
 
 /// One added segment inside a [`ReplicationEvent::ManifestCommit`]: a
@@ -168,7 +188,6 @@ impl SegmentUpdateKind {
 
 const TAG_TAIL_APPEND: u16 = 1;
 const TAG_SEGMENT_UPDATE: u16 = 2;
-const TAG_DELETE_FOOTER_REWRITE: u16 = 3;
 const TAG_SEGMENTS_REPLACED: u16 = 4;
 const TAG_SEGMENTS_REMOVED: u16 = 5;
 const TAG_CATALOG_SNAPSHOT: u16 = 6;
@@ -221,32 +240,12 @@ impl ReplicationEvent {
                 table,
                 segment,
                 kind,
-                memtable_ids,
             } => {
                 buf.extend_from_slice(&TAG_SEGMENT_UPDATE.to_le_bytes());
                 put_str(&mut buf, db);
                 put_str(&mut buf, table);
                 put_str(&mut buf, segment);
                 buf.push(kind.tag());
-                buf.extend_from_slice(&(memtable_ids.len() as u32).to_le_bytes());
-                for id in memtable_ids {
-                    buf.extend_from_slice(id.as_bytes());
-                }
-            }
-            Self::DeleteFooterRewrite {
-                db,
-                table,
-                segment,
-                bitmap,
-                deleted_count,
-            } => {
-                buf.extend_from_slice(&TAG_DELETE_FOOTER_REWRITE.to_le_bytes());
-                put_str(&mut buf, db);
-                put_str(&mut buf, table);
-                put_str(&mut buf, segment);
-                buf.extend_from_slice(deleted_count.to_le_bytes().as_slice());
-                buf.extend_from_slice(&(bitmap.len() as u32).to_le_bytes());
-                buf.extend_from_slice(bitmap);
             }
             Self::SegmentsReplaced {
                 db,
@@ -290,10 +289,31 @@ impl ReplicationEvent {
                 buf.extend_from_slice(&(json.len() as u32).to_le_bytes());
                 buf.extend_from_slice(json);
             }
-            Self::ManifestCommit { db, table, record } => {
+            Self::ManifestCommit {
+                db,
+                table,
+                record,
+                bitmaps,
+                retired_memtables,
+            } => {
                 buf.extend_from_slice(&TAG_MANIFEST_COMMIT.to_le_bytes());
                 put_str(&mut buf, db);
                 put_str(&mut buf, table);
+                let mut sidecars = Vec::with_capacity(64);
+                sidecars.extend_from_slice(&(bitmaps.len() as u32).to_le_bytes());
+                for bitmap in bitmaps {
+                    put_str(&mut sidecars, &bitmap.segment);
+                    sidecars.extend_from_slice(&(bitmap.bitmap.len() as u32).to_le_bytes());
+                    sidecars.extend_from_slice(&bitmap.bitmap);
+                    sidecars.extend_from_slice(&bitmap.deleted.to_le_bytes());
+                }
+                sidecars.extend_from_slice(&(retired_memtables.len() as u32).to_le_bytes());
+                for retirement in retired_memtables {
+                    sidecars.extend_from_slice(retirement.memtable_id.as_bytes());
+                    put_str(&mut sidecars, &retirement.segment);
+                }
+                buf.extend_from_slice(&(sidecars.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&sidecars);
                 crate::storage::manifest::log::encode_into(&mut buf, record);
             }
         }
@@ -330,19 +350,11 @@ impl ReplicationEvent {
                 let table = decoder.read_str("table")?;
                 let segment = decoder.read_str("segment")?;
                 let kind = SegmentUpdateKind::from_tag(decoder.take(1, "kind")?[0])?;
-                let count = decoder.read_u32()? as usize;
-                let mut memtable_ids = Vec::with_capacity(count.min(4096));
-                for _ in 0..count {
-                    memtable_ids.push(Uuid::from_slice(decoder.take(16, "memtable id")?).map_err(
-                        |error| TaibaiError::Storage(format!("invalid memtable id: {error}")),
-                    )?);
-                }
                 Ok(Self::SegmentUpdate {
                     db,
                     table,
                     segment,
                     kind,
-                    memtable_ids,
                 })
             }
             TAG_TAIL_MUTATION => {
@@ -363,21 +375,6 @@ impl ReplicationEvent {
                     is_update,
                     sequence,
                     payload,
-                })
-            }
-            TAG_DELETE_FOOTER_REWRITE => {
-                let db = decoder.read_str("db")?;
-                let table = decoder.read_str("table")?;
-                let segment = decoder.read_str("segment")?;
-                let deleted_count = decoder.read_u64()?;
-                let bitmap_len = decoder.read_u32()? as usize;
-                let bitmap = decoder.take(bitmap_len, "bitmap")?.to_vec();
-                Ok(Self::DeleteFooterRewrite {
-                    db,
-                    table,
-                    segment,
-                    bitmap,
-                    deleted_count,
                 })
             }
             TAG_SEGMENTS_REPLACED => {
@@ -416,9 +413,46 @@ impl ReplicationEvent {
             TAG_MANIFEST_COMMIT => {
                 let db = decoder.read_str("db")?;
                 let table = decoder.read_str("table")?;
+                let sidecar_len = decoder.read_u32()? as usize;
+                let mut sidecars = Decoder {
+                    bytes: decoder.take(sidecar_len, "manifest sidecars")?,
+                    cursor: 0,
+                };
+                let bitmap_count = sidecars.read_u32()? as usize;
+                let mut bitmaps = Vec::with_capacity(bitmap_count.min(1024));
+                for _ in 0..bitmap_count {
+                    let segment = sidecars.read_str("bitmap segment")?;
+                    let len = sidecars.read_u32()? as usize;
+                    let bitmap = sidecars.take(len, "bitmap")?.to_vec();
+                    let deleted = sidecars.read_u64()?;
+                    bitmaps.push(ManifestCommitBitmap {
+                        segment,
+                        bitmap,
+                        deleted,
+                    });
+                }
+                let retirement_count = sidecars.read_u32()? as usize;
+                let mut retired_memtables = Vec::with_capacity(retirement_count.min(4096));
+                for _ in 0..retirement_count {
+                    let memtable_id = Uuid::from_slice(sidecars.take(16, "memtable id")?)
+                        .map_err(|error| {
+                            TaibaiError::Storage(format!("invalid memtable id: {error}"))
+                        })?;
+                    let segment = sidecars.read_str("retirement segment")?;
+                    retired_memtables.push(ManifestCommitRetirement {
+                        memtable_id,
+                        segment,
+                    });
+                }
                 let remaining = &decoder.bytes[decoder.cursor..];
                 let record = crate::storage::manifest::log::decode_from(remaining)?;
-                Ok(Self::ManifestCommit { db, table, record })
+                Ok(Self::ManifestCommit {
+                    db,
+                    table,
+                    record,
+                    bitmaps,
+                    retired_memtables,
+                })
             }
             tag => Err(TaibaiError::Storage(format!(
                 "unknown replication event tag {tag}"
@@ -432,7 +466,6 @@ impl ReplicationEvent {
             Self::TailAppend { db, table, .. }
             | Self::TailMutation { db, table, .. }
             | Self::SegmentUpdate { db, table, .. }
-            | Self::DeleteFooterRewrite { db, table, .. }
             | Self::SegmentsReplaced { db, table, .. }
             | Self::SegmentsRemoved { db, table, .. } => Some((db, table)),
             Self::ManifestCommit { db, table, .. } => Some((db, table)),
@@ -531,24 +564,9 @@ fn estimated_event_bytes(event: &ReplicationEvent) -> u64 {
         ReplicationEvent::TailMutation {
             db, table, payload, ..
         } => WORDS + (db.len() + table.len() + payload.len()) as u64,
-        ReplicationEvent::DeleteFooterRewrite {
-            db,
-            table,
-            segment,
-            bitmap,
-            ..
-        } => WORDS + (db.len() + table.len() + segment.len() + bitmap.len()) as u64,
         ReplicationEvent::SegmentUpdate {
-            db,
-            table,
-            segment,
-            memtable_ids,
-            ..
-        } => {
-            WORDS
-                + (db.len() + table.len() + segment.len()) as u64
-                + (memtable_ids.len() as u64) * 16
-        }
+            db, table, segment, ..
+        } => WORDS + (db.len() + table.len() + segment.len()) as u64,
         ReplicationEvent::SegmentsReplaced {
             db,
             table,
@@ -569,8 +587,22 @@ fn estimated_event_bytes(event: &ReplicationEvent) -> u64 {
         }
         ReplicationEvent::CatalogSnapshot { db, json } => WORDS + (db.len() + json.len()) as u64,
         ReplicationEvent::AuthSnapshot { json } => WORDS + json.len() as u64,
-        ReplicationEvent::ManifestCommit { db, table, record } => {
-            WORDS + (db.len() + table.len()) as u64 + crate::storage::manifest::log::encoded_len(record)
+        ReplicationEvent::ManifestCommit {
+            db,
+            table,
+            record,
+            bitmaps,
+            retired_memtables,
+        } => {
+            let sidecars: u64 = bitmaps
+                .iter()
+                .map(|bitmap| (bitmap.segment.len() + bitmap.bitmap.len()) as u64 + 24)
+                .sum::<u64>()
+                + (retired_memtables.len() as u64) * 40;
+            WORDS
+                + (db.len() + table.len()) as u64
+                + crate::storage::manifest::log::encoded_len(record)
+                + sidecars
         }
     }
 }

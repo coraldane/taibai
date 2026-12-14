@@ -37,14 +37,12 @@ fn event_codec_round_trips() {
             table: "t".into(),
             segment: "seg_00001.dat".into(),
             kind: SegmentUpdateKind::Prefix,
-            memtable_ids: vec![Uuid::new_v4(), Uuid::new_v4()],
         },
         ReplicationEvent::SegmentUpdate {
             db: "main".into(),
             table: "t".into(),
             segment: "p2026_0001.dat".into(),
             kind: SegmentUpdateKind::Final,
-            memtable_ids: Vec::new(),
         },
         ReplicationEvent::ManifestCommit {
             db: "main".into(),
@@ -66,6 +64,31 @@ fn event_codec_round_trips() {
                     deleted: 9,
                 }],
             },
+            bitmaps: vec![ManifestCommitBitmap {
+                segment: "seg_00007.dat".into(),
+                bitmap: vec![0b1010_0001, 0, 0],
+                deleted: 3,
+            }],
+            retired_memtables: vec![ManifestCommitRetirement {
+                memtable_id: Uuid::new_v4(),
+                segment: "seg_00007.dat".into(),
+            }],
+        },
+        ReplicationEvent::ManifestCommit {
+            db: "main".into(),
+            table: "t".into(),
+            record: crate::storage::manifest::ManifestRecord::Commit {
+                version: 8,
+                added: Vec::new(),
+                retired: Vec::new(),
+                deleted: Vec::new(),
+            },
+            bitmaps: vec![ManifestCommitBitmap {
+                segment: "seg_00007.dat".into(),
+                bitmap: vec![0xff],
+                deleted: 8,
+            }],
+            retired_memtables: Vec::new(),
         },
     ] {
         let decoded = ReplicationEvent::decode(&event.encode()).unwrap();

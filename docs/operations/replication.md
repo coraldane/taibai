@@ -37,23 +37,32 @@ replication:
   文件并注册 spilled memtable（惰性解码，读路径零改动）。
 - `SegmentUpdate`（`Prefix`/`Final`）：flush 后活动段的可见前缀推进、seal 后
   段定稿。事件只带元数据；备机按需用 `REPL_SEGMENT_FETCH` 拉取段字节，
-  tmp+rename 原子落盘，然后清理被覆盖的 tail 与 memtable。
-- `DeleteFooterRewrite`：DELETE/REPLACE/UPDATE 的段级删除。位图是段的绝对删除
-  状态（非增量），备机把它幂等地应用到自己这份段的删除向量里（段文件同样
-  不动）；段尚未送达时先排队，段到位后补应用。
+  tmp+rename 原子落盘。段所接替的 tail 与 memtable 不在这里退——退休信息
+  随 `ManifestCommit` 的侧车送达（见下），备机要等提交证明「段已持有这些行」
+  才清 tail，避免崩溃窗口里同一批行被重放两遍。
 - `SegmentsReplaced`：compaction/UPDATE 的段替换。备机拉取新段、删除退役段。
 - `SegmentsRemoved`：TTL 分区清理删除的段文件。
 - `CatalogSnapshot`：DDL 后整库 catalog JSON 快照（空载荷 = DROP DATABASE）。
   备机原子替换并重载内存 catalog——**主库建表后备机立即可查询**。
 - `AuthSnapshot`：用户/角色/授权语句后的 auth.json 快照。
 - `ManifestCommit`：主库每次清单提交（封存、压缩替换/退役、删除数变化）镜像
-  一条，载荷是整条 `ManifestRecord` 加 `db`/`table`。备机按表维护清单版本：
-  只接受连号，旧版本幂等忽略，同版本不同内容报分叉错误，跳号要求重新
-  bootstrap。版本持久化在 `<data>/wal/replication_manifest_versions`。
+  一条，载荷是整条 `ManifestRecord` 加 `db`/`table`，再挂两组侧车：
+  `bitmaps`（DELETE/REPLACE/UPDATE 之后的段级绝对删除位图，非增量）与
+  `retired_memtables`（一次 flush 组接替掉的 tail/memtable 及它们落入的段）。
+  没有自然提交可搭时（例如只删了活动段、或只是 flush 退休），主库追加一条
+  **空变更的载体提交**（版本 +1）专门运这两组侧车，把位图钉在产生它的那个
+  seq 上。备机按表维护清单版本：只接受连号，旧版本幂等忽略，同版本不同内容
+  报分叉错误，跳号要求重新 bootstrap。版本持久化在
+  `<data>/wal/replication_manifest_versions`。
+- **侧车的落地**：位图是对应段的完整删除状态，备机幂等地并入本地删除向量
+  （段文件不动）：段已在本地就当场发布，尚未送达就先排队，等 `SegmentUpdate`
+  拉取落盘后补应用——拉到的字节本身至少同样新，排队的旧位图只在其删除数
+  仍高于本地视图时才发布。memtable 退休同理：段已在本地就清 tail 并退役
+  复制的 memtable，否则排队到段落地；段被替换/清理时也顺带退役。
 - **结构收敛由提交驱动**：备机应用一条新提交时，提交里新增的段若本地不存在
   就当场拉取字节落盘（`REPL_SEGMENT_FETCH`；段名不复用，已存在即最新），
-  退役的段按镜像清单里的路径删除本地文件与元数据侧车。R1 事件继续负责
-  memtable 退休与删除位图，但即便某条 R1 结构事件丢失，提交也能把段文件补齐。
+  退役的段按镜像清单里的路径删除本地文件与元数据侧车。即便某条 R1 结构事件
+  丢失，提交也能把段文件补齐。
 - **提交与本机对账**：每条新应用的提交断言的事实都与本机文件核对——已存在段
   的段头 ID 必须与提交一致，删除数提交的目标值必须与本地删除向量（footer ∪
   向量）一致；不一致打 ERROR 并拒绝推进 applied seq
@@ -61,6 +70,11 @@ replication:
 
 seq 高水位持久化在 `<data>/wal/replication_seq`（主）与
 `<data>/wal/replication_applied`（备），崩溃/重启后从持久化位点续传。
+
+> **线格式是整体升级**：步 6 收官把 `DeleteFooterRewrite` 事件删除、把
+> `SegmentUpdate` 的 memtable 清单移进 `ManifestCommit` 侧车，事件编码随之
+> 变化。主备必须在同一个版本上运行；旧备机接入新主库会在解码时显式报错
+> （未知 tag / 载荷截断），不会静默错位。
 
 ## 引导与续传
 

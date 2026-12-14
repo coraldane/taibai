@@ -35,9 +35,7 @@ use crate::common::error::Result;
 use crate::storage::segment::{SegmentReader, SEGMENT_HEADER_SIZE};
 
 use super::log::{append_record, read_all};
-use super::types::{
-    ManifestRecord, SegmentAddition, SegmentDeletion, SegmentEntry, TableManifest,
-};
+use super::types::{ManifestRecord, SegmentAddition, SegmentDeletion, SegmentEntry, TableManifest};
 
 /// 打开影子清单的环境变量。
 pub const ENABLE_ENV: &str = "TAIBAI_MANIFEST_SHADOW";
@@ -49,18 +47,34 @@ pub const READS_ENV: &str = "TAIBAI_MANIFEST_READS";
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
 static READS: OnceLock<bool> = OnceLock::new();
-/// 复制主库的清单提交出口（步 6 影子阶段）。设置后清单一律开启并以持久模式
-/// 提交——备机按版本号对账的前提是主库不能丢掉已经发出去的提交。
-static REP_SINK: OnceLock<Arc<crate::storage::replication::RepLog>> = OnceLock::new();
+/// 复制主库的清单提交出口（步 6 影子阶段）。按数据目录登记：同一进程可以
+/// 托管多个主库（测试里就是这样），每条提交镜像到它自己所属的那个出口。
+/// 设置后清单一律开启并以持久模式提交——备机按版本号对账的前提是主库不能
+/// 丢掉已经发出去的提交。
+static REP_SINKS: OnceLock<Mutex<HashMap<PathBuf, Arc<crate::storage::replication::RepLog>>>> =
+    OnceLock::new();
+
+fn rep_sinks() -> &'static Mutex<HashMap<PathBuf, Arc<crate::storage::replication::RepLog>>> {
+    REP_SINKS.get_or_init(Default::default)
+}
 
 /// 引擎以复制主库身份启动时调用；此后的清单提交都会镜像成
 /// [`crate::storage::replication::ReplicationEvent::ManifestCommit`]。
-pub fn set_replication_sink(log: Arc<crate::storage::replication::RepLog>) {
-    let _ = REP_SINK.set(log);
+pub fn set_replication_sink(data_dir: &Path, log: Arc<crate::storage::replication::RepLog>) {
+    let key = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    rep_sinks().lock().unwrap().insert(key, log);
 }
 
-fn replication_sink() -> Option<&'static Arc<crate::storage::replication::RepLog>> {
-    REP_SINK.get()
+fn replication_sink(table_dir: &Path) -> Option<Arc<crate::storage::replication::RepLog>> {
+    let canonical = std::fs::canonicalize(table_dir).ok()?;
+    let sinks = rep_sinks().lock().unwrap();
+    canonical
+        .ancestors()
+        .find_map(|ancestor| sinks.get(ancestor).cloned())
+}
+
+fn any_replication_sink() -> bool {
+    !rep_sinks().lock().unwrap().is_empty()
 }
 
 /// 读路径是否由清单驱动。
@@ -75,13 +89,12 @@ pub fn reads_enabled() -> bool {
 /// 清单驱动读路径下提交必须持久：可见性直接取自日志，崩溃丢掉一条就少一段。
 /// 复制主库同理：已经镜像给备机的版本不能再从本机日志里消失。
 fn commits_durable() -> bool {
-    reads_enabled() || replication_sink().is_some()
+    reads_enabled() || any_replication_sink()
 }
 
 /// 重启时有多少次「放弃重放、改走目录发现并 bootstrap」。读路径信任持久日志
 /// 后这个计数不再增长；集成测试用它证明重启没有退回去扫目录。
-static DIRECTORY_BOOTSTRAPS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static DIRECTORY_BOOTSTRAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn directory_bootstrap_count() -> u64 {
     DIRECTORY_BOOTSTRAPS.load(std::sync::atomic::Ordering::Relaxed)
@@ -93,7 +106,7 @@ pub(crate) fn note_directory_bootstrap() {
 
 /// 影子清单是否启用（进程内缓存一次环境变量）。读路径打开时也必须记录。
 pub fn enabled() -> bool {
-    if replication_sink().is_some() {
+    if any_replication_sink() {
         return true;
     }
     *ENABLED.get_or_init(|| {
@@ -211,8 +224,13 @@ pub fn forget_registry_entry(table_dir: &Path) {
 
 /// 把一条刚落盘的提交镜像给备机。路径换成相对表目录的名称，两端的数据目录
 /// 布局不必逐字相同；退役段只带 ID——备机的镜像清单里有同样的条目。
-fn publish_commit(table_dir: &Path, record: &ManifestRecord) {
-    let Some(log) = replication_sink() else {
+fn publish_commit(
+    table_dir: &Path,
+    record: &ManifestRecord,
+    bitmaps: &[(PathBuf, Vec<u8>, u64)],
+    retirements: &[(Uuid, String)],
+) {
+    let Some(log) = replication_sink(table_dir) else {
         return;
     };
     let ManifestRecord::Commit {
@@ -256,27 +274,60 @@ fn publish_commit(table_dir: &Path, record: &ManifestRecord) {
             }
         })
         .collect();
-    log.enqueue(crate::storage::replication::ReplicationEvent::ManifestCommit {
-        db: db.to_string(),
-        table: table.to_string(),
-        record: ManifestRecord::Commit {
-            version: *version,
-            added: added
-                .into_iter()
-                .map(|segment| SegmentAddition {
-                    entry: SegmentEntry {
-                        id: segment.id,
-                        path: PathBuf::from(segment.path),
-                        partition: segment.partition,
-                        rows: segment.rows,
-                        deleted: segment.deleted,
-                    },
-                })
-                .collect(),
-            retired: retired.clone(),
-            deleted: deleted.clone(),
+    let bitmaps = bitmaps
+        .iter()
+        .map(
+            |(path, bitmap, deleted)| crate::storage::replication::ManifestCommitBitmap {
+                segment: relative_name(table_dir, path),
+                bitmap: bitmap.clone(),
+                deleted: *deleted,
+            },
+        )
+        .collect();
+    let retired_memtables = retirements
+        .iter()
+        .map(
+            |(memtable_id, segment)| crate::storage::replication::ManifestCommitRetirement {
+                memtable_id: *memtable_id,
+                segment: segment.clone(),
+            },
+        )
+        .collect();
+    log.enqueue(
+        crate::storage::replication::ReplicationEvent::ManifestCommit {
+            db: db.to_string(),
+            table: table.to_string(),
+            record: ManifestRecord::Commit {
+                version: *version,
+                added: added
+                    .into_iter()
+                    .map(|segment| SegmentAddition {
+                        entry: SegmentEntry {
+                            id: segment.id,
+                            path: PathBuf::from(segment.path),
+                            partition: segment.partition,
+                            rows: segment.rows,
+                            deleted: segment.deleted,
+                        },
+                    })
+                    .collect(),
+                retired: retired.clone(),
+                deleted: deleted.clone(),
+            },
+            bitmaps,
+            retired_memtables,
         },
-    });
+    );
+}
+
+/// 段路径换成相对表目录的 `/` 分隔名称，两端数据目录布局不必逐字相同。
+fn relative_name(table_dir: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(table_dir).unwrap_or(path);
+    relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// 用观察到的已封存段身份集合与清单求差，并在有差异时追加一条提交。
@@ -351,7 +402,7 @@ pub fn sync(table_dir: &Path, observed: &[Identity]) -> Result<()> {
     append_record(table_dir, &record, commits_durable())?;
     state.manifest.apply(&record);
     state.version = version;
-    publish_commit(table_dir, &record);
+    publish_commit(table_dir, &record, &[], &[]);
     state.reconciled = true;
     state.reads_ready = true;
     state.reads_disabled = false;
@@ -361,8 +412,12 @@ pub fn sync(table_dir: &Path, observed: &[Identity]) -> Result<()> {
 /// 把一批段的最新删除数并入提交。只记已落在清单里的段（已封存）；活动段、
 /// 以及尚未被 `sync` 纳入的段直接跳过——它们封存时 `sync` 会用 footer 里的
 /// 当前删除数做种子。多条变化合成一条提交，版本只加一。
-pub fn record_deleted(table_dir: &Path, changes: &[DeleteChange]) -> Result<()> {
-    if changes.is_empty() {
+pub fn record_deleted(
+    table_dir: &Path,
+    changes: &[DeleteChange],
+    bitmaps: &[(PathBuf, Vec<u8>, u64)],
+) -> Result<()> {
+    if changes.is_empty() && bitmaps.is_empty() {
         return Ok(());
     }
     let state_cell = state_cell(table_dir);
@@ -385,7 +440,7 @@ pub fn record_deleted(table_dir: &Path, changes: &[DeleteChange]) -> Result<()> 
             _ => {}
         }
     }
-    if deleted.is_empty() {
+    if deleted.is_empty() && bitmaps.is_empty() {
         return Ok(());
     }
 
@@ -399,7 +454,35 @@ pub fn record_deleted(table_dir: &Path, changes: &[DeleteChange]) -> Result<()> 
     append_record(table_dir, &record, commits_durable())?;
     state.manifest.apply(&record);
     state.version = version;
-    publish_commit(table_dir, &record);
+    publish_commit(table_dir, &record, bitmaps, &[]);
+    Ok(())
+}
+
+/// 把只随复制事件走的旁挂信息（段删除位图、memento 退役）搭在一条空提交上
+/// 发布。本地清单本来就不落这两样，提交只用来给旁挂信息一个确定的版本号，
+/// 备机按版本顺序重放。没有旁挂信息且清单未开时什么都不做。
+pub fn carry_sidecars(
+    table_dir: &Path,
+    bitmaps: &[(PathBuf, Vec<u8>, u64)],
+    retirements: &[(Uuid, String)],
+) -> Result<()> {
+    if !enabled() || (bitmaps.is_empty() && retirements.is_empty()) {
+        return Ok(());
+    }
+    let state_cell = state_cell(table_dir);
+    let mut state = state_cell.lock().unwrap();
+    ensure_loaded(&mut state, table_dir)?;
+    let version = state.version + 1;
+    let record = ManifestRecord::Commit {
+        version,
+        added: Vec::new(),
+        retired: Vec::new(),
+        deleted: Vec::new(),
+    };
+    append_record(table_dir, &record, commits_durable())?;
+    state.manifest.apply(&record);
+    state.version = version;
+    publish_commit(table_dir, &record, bitmaps, retirements);
     Ok(())
 }
 
@@ -505,7 +588,7 @@ pub fn add_sealed(table_dir: &Path, identities: &[Identity]) -> Result<()> {
     append_record(table_dir, &record, commits_durable())?;
     state.manifest.apply(&record);
     state.version = version;
-    publish_commit(table_dir, &record);
+    publish_commit(table_dir, &record, &[], &[]);
     Ok(())
 }
 
@@ -554,7 +637,7 @@ pub fn replace_sealed(table_dir: &Path, added: &[Identity], retired: &[Uuid]) ->
     append_record(table_dir, &record, commits_durable())?;
     state.manifest.apply(&record);
     state.version = version;
-    publish_commit(table_dir, &record);
+    publish_commit(table_dir, &record, &[], &[]);
     Ok(())
 }
 
@@ -578,16 +661,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        bump(dir.path(), &[identity(a, "seg_00001.dat"), identity(b, "seg_00002.dat")])
-            .unwrap();
+        bump(
+            dir.path(),
+            &[identity(a, "seg_00001.dat"), identity(b, "seg_00002.dat")],
+        )
+        .unwrap();
         let records = read_all(dir.path()).unwrap();
         assert_eq!(records.len(), 1);
         let manifest = TableManifest::replay(&records);
         assert_eq!(manifest.len(), 2);
 
         // 集合不变：不再追加。
-        bump(dir.path(), &[identity(a, "seg_00001.dat"), identity(b, "seg_00002.dat")])
-            .unwrap();
+        bump(
+            dir.path(),
+            &[identity(a, "seg_00001.dat"), identity(b, "seg_00002.dat")],
+        )
+        .unwrap();
         assert_eq!(read_all(dir.path()).unwrap().len(), 1);
 
         // b 消失：追加一条退役；版本递增。
@@ -638,8 +727,12 @@ mod tests {
             dir.path(),
             &[
                 DeleteChange { id: a, deleted: 4 },
-                DeleteChange { id: unknown, deleted: 9 },
+                DeleteChange {
+                    id: unknown,
+                    deleted: 9,
+                },
             ],
+            &[],
         )
         .unwrap();
 
@@ -649,7 +742,7 @@ mod tests {
         assert_eq!(manifest.version(), 2);
 
         // 删除数没变就不再追加。
-        record_deleted(dir.path(), &[DeleteChange { id: a, deleted: 4 }]).unwrap();
+        record_deleted(dir.path(), &[DeleteChange { id: a, deleted: 4 }], &[]).unwrap();
         assert_eq!(read_all(dir.path()).unwrap().len(), 2);
     }
 
@@ -670,6 +763,7 @@ mod tests {
                 DeleteChange { id: a, deleted: 2 },
                 DeleteChange { id: b, deleted: 3 },
             ],
+            &[],
         )
         .unwrap();
 
