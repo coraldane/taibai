@@ -374,6 +374,11 @@ pub(super) fn unique_index_state_contains_any_key(
     for encoded in sorted_encoded_keys {
         if let Some(locations) = delta.key_locations.get(encoded.as_slice()) {
             for location in locations {
+                if location.segment_path.is_empty()
+                    && delta.placeholder_retired.contains(encoded.as_slice())
+                {
+                    continue;
+                }
                 if !tombstone_index.contains(location)
                     && !is_retired_path(&delta.retired_paths, &location.segment_path)
                     && unique_index_entry_location_is_live(segment_mgr, location)?
@@ -384,8 +389,12 @@ pub(super) fn unique_index_state_contains_any_key(
         }
     }
     for encoded in sorted_encoded_keys {
+        let placeholder_retired = delta.placeholder_retired.contains(encoded.as_slice());
         if !unique_index_layer_hidden(&delta, encoded, 0) {
             for location in state.base.find_locations(encoded)? {
+                if location.segment_path.is_empty() && placeholder_retired {
+                    continue;
+                }
                 if !tombstone_index.contains(&location)
                     && !is_retired_path(&delta.retired_paths, &location.segment_path)
                     && unique_index_entry_location_is_live(segment_mgr, &location)?
@@ -399,6 +408,9 @@ pub(super) fn unique_index_state_contains_any_key(
                 continue;
             }
             for location in run.base.find_locations(encoded)? {
+                if location.segment_path.is_empty() && placeholder_retired {
+                    continue;
+                }
                 if !tombstone_index.contains(&location)
                     && !is_retired_path(&delta.retired_paths, &location.segment_path)
                     && unique_index_entry_location_is_live(segment_mgr, &location)?
@@ -419,8 +431,12 @@ pub(super) fn unique_index_state_contains_key(
     let runs = state.runs_snapshot();
     let delta = state.delta.read().unwrap();
     let tombstone_index = UniqueTombstoneIndex::build(&delta.tombstones);
+    let placeholder_retired = delta.placeholder_retired.contains(encoded_key);
     if let Some(locations) = delta.key_locations.get(encoded_key) {
         for location in locations {
+            if location.segment_path.is_empty() && placeholder_retired {
+                continue;
+            }
             if !tombstone_index.contains(location)
                 && !is_retired_path(&delta.retired_paths, &location.segment_path)
                 && unique_index_entry_location_is_live(segment_mgr, location)?
@@ -431,6 +447,9 @@ pub(super) fn unique_index_state_contains_key(
     }
     if !unique_index_layer_hidden(&delta, encoded_key, 0) {
         for location in state.base.find_locations(encoded_key)? {
+            if location.segment_path.is_empty() && placeholder_retired {
+                continue;
+            }
             if !tombstone_index.contains(&location)
                 && !is_retired_path(&delta.retired_paths, &location.segment_path)
                 && unique_index_entry_location_is_live(segment_mgr, &location)?
@@ -444,6 +463,9 @@ pub(super) fn unique_index_state_contains_key(
             continue;
         }
         for location in run.base.find_locations(encoded_key)? {
+            if location.segment_path.is_empty() && placeholder_retired {
+                continue;
+            }
             if !tombstone_index.contains(&location)
                 && !is_retired_path(&delta.retired_paths, &location.segment_path)
                 && unique_index_entry_location_is_live(segment_mgr, &location)?

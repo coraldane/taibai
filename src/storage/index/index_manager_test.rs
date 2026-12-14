@@ -1397,6 +1397,94 @@ fn run_layer_spills_large_delta_and_reloads_without_merging_base() -> Result<()>
 }
 
 #[test]
+fn placeholder_entries_spill_into_runs_and_reload_small_delta() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let (_segment_mgr, manager, _seg) = setup_run_test(&dir)?;
+    let flush_count = UNIQUE_INDEX_RUN_FLUSH_MIN_ENTRIES as i64;
+    let placeholders: Vec<UniqueIndexEntry> = (1_000..1_000 + flush_count)
+        .map(|value| entry(value, (value % 16_384) as u64))
+        .collect();
+    assert!(manager.append_unique_index_entries("db", "t", "uk", placeholders)?);
+    assert!(flush_run_for_test(&manager, "db", "t", "uk")?);
+
+    let state = manager.load_unique_index_state("db", "t", "uk")?.unwrap();
+    assert_eq!(state.runs.read().unwrap().len(), 1);
+    assert_eq!(
+        state.delta.read().unwrap().entry_count,
+        0,
+        "placeholder-only delta must spill into the run layer"
+    );
+    assert_eq!(
+        manager.unique_key_exists(
+            "db",
+            "t",
+            "uk",
+            &[ScalarValue::Int64(Some(1_000))]
+        )?,
+        Some(true)
+    );
+    assert_eq!(
+        manager.unique_key_exists("db", "t", "uk", &[ScalarValue::Int64(Some(999))])?,
+        Some(false)
+    );
+
+    // A retired placeholder in a run layer must stay hidden once the key's
+    // real location supersedes it.
+    let retired = encode_unique_key(&[ScalarValue::Int64(Some(1_000))])?;
+    state.delta.write().unwrap().placeholder_retired.insert(retired);
+    assert_eq!(
+        manager.unique_key_exists(
+            "db",
+            "t",
+            "uk",
+            &[ScalarValue::Int64(Some(1_000))]
+        )?,
+        Some(false)
+    );
+    assert_eq!(
+        manager.unique_key_exists(
+            "db",
+            "t",
+            "uk",
+            &[ScalarValue::Int64(Some(1_001))]
+        )?,
+        Some(true)
+    );
+
+    // Removing a key hides its spilled placeholder with generation semantics.
+    let removed = vec![ScalarValue::Int64(Some(1_001))];
+    assert!(manager.remove_unique_index_keys("db", "t", "uk", &[removed.clone()])?);
+    assert_eq!(
+        manager.unique_key_exists("db", "t", "uk", &removed)?,
+        Some(false)
+    );
+
+    drop(manager);
+    let restarted_mgr = Arc::new(SegmentManager::new(dir.path())?);
+    let restarted = IndexManager::new_with_data_dir(
+        Arc::clone(&restarted_mgr),
+        dir.path().to_path_buf(),
+    );
+    let reloaded = restarted.load_unique_index_state("db", "t", "uk")?.unwrap();
+    assert_eq!(reloaded.runs.read().unwrap().len(), 1);
+    assert_eq!(reloaded.delta.read().unwrap().entry_count, 0);
+    assert_eq!(
+        restarted.unique_key_exists("db", "t", "uk", &removed)?,
+        Some(false)
+    );
+    assert_eq!(
+        restarted.unique_key_exists(
+            "db",
+            "t",
+            "uk",
+            &[ScalarValue::Int64(Some(1_002))]
+        )?,
+        Some(true)
+    );
+    Ok(())
+}
+
+#[test]
 fn generation_aware_removal_hides_run_layers_and_keeps_reinsert_visible() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let (_segment_mgr, manager, seg) = setup_run_test(&dir)?;

@@ -1540,10 +1540,17 @@ impl IndexManager {
             }
             let mut entries = Vec::new();
             for (key, locations) in &delta.key_locations {
+                // Memtable placeholders (empty segment path) are existence
+                // markers just like flushed locations; spilling them too keeps
+                // the append-only delta file bounded during imports. A
+                // placeholder already superseded by a real location is dead
+                // and stays dropped.
+                let key_placeholder_retired = delta.placeholder_retired.contains(key.as_slice());
                 for location in locations {
-                    if !location.segment_path.is_empty() {
-                        entries.push((key.clone(), location.clone()));
+                    if location.segment_path.is_empty() && key_placeholder_retired {
+                        continue;
                     }
+                    entries.push((key.clone(), location.clone()));
                 }
             }
             entries
