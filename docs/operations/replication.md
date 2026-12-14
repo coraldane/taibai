@@ -49,12 +49,15 @@ replication:
 - `ManifestCommit`：主库每次清单提交（封存、压缩替换/退役、删除数变化）镜像
   一条，载荷是整条 `ManifestRecord` 加 `db`/`table`。备机按表维护清单版本：
   只接受连号，旧版本幂等忽略，同版本不同内容报分叉错误，跳号要求重新
-  bootstrap。版本持久化在 `<data>/wal/replication_manifest_versions`。每条
-  新应用的提交还会与本机文件对账：已存在段的段头 ID 必须与提交一致，删除数
-  提交的目标值必须与本地删除向量（footer ∪ 向量）一致；不一致打 ERROR 并
-  拒绝推进 applied seq（`standby::divergence_count()` 供测试观测）。这是
-  「复制改走提交日志」的影子阶段：结构数据仍走上面的事件，镜像用于证明两端
-  的提交序列与物理状态一致。
+  bootstrap。版本持久化在 `<data>/wal/replication_manifest_versions`。
+- **结构收敛由提交驱动**：备机应用一条新提交时，提交里新增的段若本地不存在
+  就当场拉取字节落盘（`REPL_SEGMENT_FETCH`；段名不复用，已存在即最新），
+  退役的段按镜像清单里的路径删除本地文件与元数据侧车。R1 事件继续负责
+  memtable 退休与删除位图，但即便某条 R1 结构事件丢失，提交也能把段文件补齐。
+- **提交与本机对账**：每条新应用的提交断言的事实都与本机文件核对——已存在段
+  的段头 ID 必须与提交一致，删除数提交的目标值必须与本地删除向量（footer ∪
+  向量）一致；不一致打 ERROR 并拒绝推进 applied seq
+  （`standby::divergence_count()` 供测试观测）。
 
 seq 高水位持久化在 `<data>/wal/replication_seq`（主）与
 `<data>/wal/replication_applied`（备），崩溃/重启后从持久化位点续传。
@@ -108,4 +111,5 @@ REPL_HELLO 要求登录会话与 hello 用户一致，且用户持有 `REPLICATI
 | 备机 applier | `src/storage/replication/standby.rs` |
 | 备机清单版本镜像 | `src/storage/replication/manifest_mirror.rs` |
 | 备机清单对账（段 ID、删除数） | `src/storage/replication/standby.rs`（`verify_manifest_effects`） |
+| 备机提交驱动的段搬运/退役 | `src/storage/replication/standby.rs`（`materialize_added_segments`） |
 | 端到端测试 | `tests/replication_test.rs` |

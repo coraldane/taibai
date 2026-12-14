@@ -617,12 +617,13 @@ async fn apply(
             applied.advance(seq, true)?;
         }
         ReplicationEvent::ManifestCommit { db, table, record } => {
-            // Shadow phase (step 6): validate the commit sequence and, for a
-            // newly applied commit, cross-check the physical facts it asserts
-            // against this standby's own files (path -> segment id, per-segment
-            // delete counts). Structural bytes still arrive through the R1
-            // events; the commit log supplies the authoritative ordering the
-            // local state must agree with.
+            // The commit log drives structural convergence: a newly applied
+            // commit names the segments it added (fetch their bytes now if
+            // missing) and the ones it retired (drop the local copies). The
+            // R1 events that follow still carry memtable-retirement and
+            // delete-footer information; the commit closes the window where
+            // a segment is committed on the primary but its R1 shipment is
+            // still behind in the stream.
             let effects = super::manifest_mirror::apply_record(
                 engine.data_dir(),
                 &db,
@@ -630,6 +631,29 @@ async fn apply(
                 &record,
             )?;
             if effects.applied {
+                materialize_added_segments(
+                    engine,
+                    framed,
+                    deferred,
+                    deferred_bytes,
+                    &db,
+                    &table,
+                    &effects.added,
+                )
+                .await?;
+                let table_dir = engine.data_dir().join(&db).join(&table);
+                for relative in &effects.retired {
+                    if let Some(name) = relative.file_name().and_then(|name| name.to_str()) {
+                        pending_rewrites.remove(name);
+                    }
+                    let path = table_dir.join(relative);
+                    if path.exists() {
+                        let _ = std::fs::remove_file(&path);
+                        let _ = std::fs::remove_file(
+                            crate::storage::segment::meta::sidecar_meta_path(&path),
+                        );
+                    }
+                }
                 if let Err(error) = verify_manifest_effects(engine, &db, &table, &effects) {
                     record_divergence();
                     tracing::error!(
@@ -710,6 +734,64 @@ fn verify_manifest_effects(
                 change.deleted
             )));
         }
+    }
+    Ok(())
+}
+
+/// Fetch the bytes of every segment a manifest commit added that is not on
+/// disk yet. Names are never reused (the primary's `.segment-seq.hwm`
+/// makes that a write-path invariant), so an existing file is never stale
+/// and the fetch can skip it. A fetch answered with SEGMENT_GONE means the
+/// commit's segment was already retired on the primary — the retirement
+/// event later in the stream accounts for its rows.
+#[allow(clippy::too_many_arguments)]
+async fn materialize_added_segments(
+    engine: &crate::sql::execution::Engine,
+    framed: &mut Framed<tokio::net::TcpStream, MessageCodec>,
+    deferred: &mut VecDeque<(u64, ReplicationEvent, u64)>,
+    deferred_bytes: &mut u64,
+    db: &str,
+    table: &str,
+    added: &[crate::storage::manifest::SegmentEntry],
+) -> Result<()> {
+    let table_dir = engine.data_dir().join(db).join(table);
+    for entry in added {
+        let dest = table_dir.join(&entry.path);
+        if dest.exists() {
+            continue;
+        }
+        let Some(name) = entry.path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(bytes) =
+            fetch_segment(engine, framed, deferred, deferred_bytes, db, table, name).await?
+        else {
+            tracing::info!(
+                db = %db,
+                table = %table,
+                segment = %name,
+                "manifest-added segment already retired on primary; skipping"
+            );
+            continue;
+        };
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = dest.with_extension("repl_tmp");
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        crate::storage::segment::meta::atomic_replace(&tmp, &dest)?;
+        tracing::info!(
+            db = %db,
+            table = %table,
+            segment = %name,
+            bytes = bytes.len(),
+            "standby fetched manifest-added segment"
+        );
     }
     Ok(())
 }
@@ -909,8 +991,90 @@ mod tests {
         super::super::manifest_mirror::CommitEffects {
             applied: true,
             added,
+            retired: Vec::new(),
             deleted,
         }
+    }
+
+    #[test]
+    fn manifest_added_segments_are_fetched_skipped_or_tolerated_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::sql::execution::Engine::new(dir.path(), "main").unwrap();
+        let table_dir = dir.path().join("main").join("t_fetch");
+        std::fs::create_dir_all(&table_dir).unwrap();
+        let source = table_dir.join("seg_source.dat");
+        write_segment(&source);
+        let source_bytes = std::fs::read(&source).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_bytes = source_bytes.clone();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut framed = Framed::new(tcp, MessageCodec::new(MAX_MESSAGE_SIZE));
+                while let Some(Ok(message)) = framed.next().await {
+                    assert_eq!(message.msg_type, MSG_TYPE_REPL_SEGMENT_FETCH);
+                    let mut cursor = 0usize;
+                    let mut read_str = || {
+                        let len =
+                            u32::from_le_bytes(message.payload[cursor..cursor + 4].try_into().unwrap())
+                                as usize;
+                        cursor += 4;
+                        let text = String::from_utf8(
+                            message.payload[cursor..cursor + len].to_vec(),
+                        )
+                        .unwrap();
+                        cursor += len;
+                        text
+                    };
+                    let _db = read_str();
+                    let _table = read_str();
+                    let segment = read_str();
+                    let reply = if segment == "seg_gone.dat" {
+                        Message::empty(MSG_TYPE_REPL_SEGMENT_GONE)
+                    } else {
+                        assert_eq!(segment, "seg_new.dat");
+                        let mut payload = Vec::new();
+                        payload.extend_from_slice(&(server_bytes.len() as u64).to_le_bytes());
+                        payload.extend_from_slice(&0u64.to_le_bytes());
+                        payload.extend_from_slice(&server_bytes);
+                        Message::new(MSG_TYPE_REPL_SEGMENT_CHUNK, Bytes::from(payload))
+                    };
+                    framed.send(reply).await.unwrap();
+                }
+            });
+
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut framed = Framed::new(tcp, MessageCodec::new(MAX_MESSAGE_SIZE));
+            let added = vec![
+                entry(uuid::Uuid::new_v4(), "seg_source.dat"),
+                entry(uuid::Uuid::new_v4(), "seg_new.dat"),
+                entry(uuid::Uuid::new_v4(), "seg_gone.dat"),
+            ];
+            materialize_added_segments(
+                &engine,
+                &mut framed,
+                &mut VecDeque::new(),
+                &mut 0,
+                "main",
+                "t_fetch",
+                &added,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                std::fs::read(table_dir.join("seg_new.dat")).unwrap(),
+                source_bytes
+            );
+            assert!(!table_dir.join("seg_gone.dat").exists());
+            drop(framed);
+            server.await.unwrap();
+        });
     }
 
     #[test]

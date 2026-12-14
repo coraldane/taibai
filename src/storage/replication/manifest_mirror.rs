@@ -44,6 +44,9 @@ pub(crate) struct CommitEffects {
     /// 这条记录是否真的被应用（旧版本幂等重放不产生效果）。
     pub applied: bool,
     pub added: Vec<SegmentEntry>,
+    /// 退役段在镜像清单里的相对路径（镜像不认识的段跳过：bootstrap 播种或
+    /// 从未送达，本地本来也没有文件可删）。
+    pub retired: Vec<PathBuf>,
     pub deleted: Vec<DeleteEffect>,
 }
 
@@ -118,9 +121,10 @@ fn persist(state: &MirrorState) -> Result<()> {
 ///
 /// A stale version is an idempotent replay (`applied: false`, no effects).
 /// A newly applied commit reports its added segments with their mirror paths,
-/// and each delete-count change with the path the mirror already had for that
-/// segment id (absent when this mirror never saw the segment, e.g. it was
-/// seeded by bootstrap before the mirror started).
+/// the paths the mirror held for retired segment ids, and each delete-count
+/// change with the path the mirror already had for that segment id (absent
+/// when this mirror never saw the segment, e.g. it was seeded by bootstrap
+/// before the mirror started).
 pub(crate) fn apply_record(
     data_dir: &Path,
     db: &str,
@@ -157,6 +161,7 @@ pub(crate) fn apply_record(
         return Ok(CommitEffects {
             applied: false,
             added: Vec::new(),
+            retired: Vec::new(),
             deleted: Vec::new(),
         });
     }
@@ -168,10 +173,17 @@ pub(crate) fn apply_record(
     }
     let effects = match record {
         ManifestRecord::Commit {
-            added, deleted, ..
+            added,
+            retired,
+            deleted,
+            ..
         } => CommitEffects {
             applied: true,
             added: added.iter().map(|addition| addition.entry.clone()).collect(),
+            retired: retired
+                .iter()
+                .filter_map(|id| entry.manifest.get(id).map(|known| known.path.clone()))
+                .collect(),
             deleted: deleted
                 .iter()
                 .map(|change| DeleteEffect {
@@ -187,6 +199,7 @@ pub(crate) fn apply_record(
         ManifestRecord::Snapshot { .. } => CommitEffects {
             applied: true,
             added: Vec::new(),
+            retired: Vec::new(),
             deleted: Vec::new(),
         },
     };
@@ -215,8 +228,6 @@ pub fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use crate::storage::manifest::SegmentDeletion;
 
     fn commit(version: u64) -> ManifestRecord {
         ManifestRecord::Commit {
@@ -283,22 +294,36 @@ mod tests {
         let replay = apply_record(dir.path(), "main", "mirror_t", &added_commit).unwrap();
         assert!(!replay.applied);
         assert!(replay.added.is_empty());
+        assert!(replay.retired.is_empty());
         assert!(replay.deleted.is_empty());
         assert_eq!(version("main", "mirror_t"), Some(3));
 
+        // A retirement reports the path the mirror held for that id.
+        let effects = apply_record(
+            dir.path(),
+            "main",
+            "mirror_t",
+            &ManifestRecord::Commit {
+                version: 4,
+                added: Vec::new(),
+                retired: vec![id],
+                deleted: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(effects.applied);
+        assert_eq!(effects.retired, vec![PathBuf::from("seg_00002.dat")]);
+
         // Gap -> hard error (re-bootstrap required).
-        let gap = apply_record(dir.path(), "main", "mirror_t", &commit(5)).unwrap_err();
+        let gap = apply_record(dir.path(), "main", "mirror_t", &commit(6)).unwrap_err();
         assert!(gap.to_string().contains("gap"), "unexpected error: {gap}");
 
         // Same version, different contents -> divergence.
         let conflicting = ManifestRecord::Commit {
-            version: 3,
+            version: 4,
             added: Vec::new(),
-            retired: Vec::new(),
-            deleted: vec![crate::storage::manifest::SegmentDeletion {
-                id: uuid::Uuid::new_v4(),
-                deleted: 1,
-            }],
+            retired: vec![uuid::Uuid::new_v4()],
+            deleted: Vec::new(),
         };
         let conflict = apply_record(dir.path(), "main", "mirror_t", &conflicting).unwrap_err();
         assert!(
@@ -307,12 +332,12 @@ mod tests {
         );
 
         // Simulated restart: memory cleared, versions reload from disk, so a
-        // post-restart event continues at 4 instead of failing as a gap.
+        // post-restart event continues at 5 instead of failing as a gap.
         reset();
         assert_eq!(version("main", "mirror_t"), None);
-        let continue_from = apply_record(dir.path(), "main", "mirror_t", &commit(4)).unwrap();
+        let continue_from = apply_record(dir.path(), "main", "mirror_t", &commit(5)).unwrap();
         assert!(continue_from.applied);
-        assert_eq!(version("main", "mirror_t"), Some(4));
+        assert_eq!(version("main", "mirror_t"), Some(5));
 
         // Tables are independent: another table starts at zero.
         let other_gap = apply_record(dir.path(), "main", "other_t", &commit(5)).unwrap_err();

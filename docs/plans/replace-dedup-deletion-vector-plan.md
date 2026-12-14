@@ -289,10 +289,24 @@
 - **为什么现在做**：影子阶段只证明「两端提交序列一致」；这一步把提交日志变成删除计数的权威来源，备机每收到一条提交都必须用本机物理状态认账，后续结构事件切换才有可依赖的对照面。
 - **测试**：镜像单测扩展为断言 effects（新增段 ID/路径、删除数变化携带镜像路径、重放无效果）；新增 `standby::tests::manifest_cross_check_flags_id_and_delete_count_divergence`（错 ID、错删除数报错；缺失文件与未知镜像路径跳过）；`tests/replication_test.rs` 两条端到端（DELETE / UPDATE / OPTIMIZE / DDL 全流程 + 版本对齐）全绿，证明正常流不产生误报。
 
+### 已完成：步 6 之三 提交驱动的段搬运与退役
+
+- **新增段由提交搬运**：备机应用一条新提交时，`CommitEffects.added` 里的段若本地不存在，立即走 `REPL_SEGMENT_FETCH` 拉字节、tmp+rename 原子落盘；已存在则跳过（段名复用被写入端的 `.segment-seq.hwm` 禁掉，文件存在即最新）。拉取遇 `REPL_SEGMENT_GONE` 说明主库已把它退役，流里稍后的退休事件负责行数据，跳过不算失败。
+- **退役段由提交清删**：`CommitEffects.retired` 携带镜像清单里该段 ID 对应的相对路径（镜像不认识的段跳过），备机据此删除本地段文件、元数据侧车和挂起的删除位图重放；与后续 `SegmentsReplaced`/`SegmentsRemoved` 的删除幂等重叠。
+- **对账更紧**：搬运发生在 `verify_manifest_effects` 之前，正常路径下提交新增的段已经落盘，段头 ID 必须与提交一致；此前「文件尚未送达就跳过」的分支只剩 bootstrap 播种等边缘情况。
+- **R1 事件不退场**：`SegmentUpdate` 仍携带 memtable 退休清单、`DeleteFooterRewrite` 仍携带删除位图——这两类信息不在清单里，留待下一步合并。
+- **测试**：镜像单测补退役路径断言（版本 4 退役已知段 → `retired == ["seg_00002.dat"]`，冲突用例改到同版本不同内容）；`tests/replication_test.rs` 两条端到端（DELETE / UPDATE / OPTIMIZE / DDL 全流程 + 版本对齐）全绿。
+
+### 已完成：验收 7 之一 硬杀窗口（`INSERT OVERWRITE`）
+
+- 新增 `tests/kill9_acceptance_test.rs`：用真实子进程起服务，30k 行 `INSERT OVERWRITE` 在飞行中 `kill -9`（Windows TerminateProcess / unix SIGKILL，不走优雅关闭），8 轮、杀点 10–250 ms 随机分布在解析/暂存/段墓碑/提交/回执窗口。重启后断言表状态只能是旧一代或新一代（行数、`MIN/MAX/SUM` 精确匹配），从未出现半新半旧或空表。
+- 实测 8 轮两种结果都出现过（4 轮保留旧代、4 轮推进到新代），证明杀点确实落在提交点两侧。
+- 剩余：主备两库在硬杀后的版本号一致——环形缓冲在进程崩溃后为空，需要先做步 6 的在线 bootstrap/断档重建。
+
 ### 没开始
 
-- 步 4 剩余：memtable 逻辑掩码已覆盖 DELETE 与事务内 UPDATE，但 REPLACE 的 memtable 冲突仍是物理裁剪 + undo（位置会移动），需迁移到掩码；REPLACE 仍是表级宽锁，主键含分区列时分区的锁粒度还没切；批切片已按连续分区段落地（`slice_batch_fast`）。
-- 步 6 剩余：结构事件改为清单提交驱动（段字节搬运与 memtable 退休信息仍在 R1 事件里）；删除向量字节的交付（提交只带计数，位图仍走 `DeleteFooterRewrite`）；在线 bootstrap 与断档自动重建；验收 7 的 `kill -9` 窗口实测。
+- 步 4 剩余：REPLACE 的 memtable 冲突已走逻辑掩码 + 持久 tail 侧车（无 live tail 时才压缩重写一次性种子），只剩锁粒度——REPLACE 仍是表级宽锁，主键含分区列时需要切到分区级；批切片已按连续分区段落地（`slice_batch_fast`）。
+- 步 6 剩余：memtable 退休清单与删除位图仍在 R1 事件里（清单不携带这两类信息）。删除位图「改为按段拉取」看似省环内存，但直接拉主库当前位图会拿到比事件 seq 更新的状态，后续提交对账（删除数目标值）会被提前应用撞出假分歧；要么给位图加版本化文件名，要么在提交点按 seq 固定快照，需先定这一层。在线 bootstrap 与断档自动重建（环形缓冲外的落后需要一致切点的全量快照，当前只能停主库走 backup）；验收 7 的主备侧（硬杀后版本对齐，依赖在线 bootstrap）。
 
 ### 并发扫描下的逐行变更
 
