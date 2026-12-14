@@ -104,6 +104,18 @@ pub const MSG_TYPE_REPL_ACK: u8 = 0x74;
 /// failing the applier. Emitted only when the retirement is provable from
 /// the primary's event ring; unknown files still fail loudly.
 pub const MSG_TYPE_REPL_SEGMENT_GONE: u8 = 0x75;
+/// Online bootstrap snapshot (primary -> standby), replacing the HELLO
+/// success frame when the standby's applied seq is behind the event ring.
+/// Payload: `bootstrap::BootstrapCut::encode` — the consistent cut seq, the
+/// database catalog/auth bytes, and per table the manifest version plus
+/// every segment with its rows and complete delete bitmap. Segments are not
+/// inlined: the standby fetches them via REPL_SEGMENT_FETCH, then answers
+/// REPL_BOOTSTRAP_DONE and the live stream resumes after the cut seq.
+pub const MSG_TYPE_REPL_BOOTSTRAP_BEGIN: u8 = 0x76;
+/// Standby finished installing a bootstrap snapshot (standby -> primary).
+/// Payload: empty. The primary starts the live bridge at the cut seq it
+/// remembered from the matching REPL_BOOTSTRAP_BEGIN.
+pub const MSG_TYPE_REPL_BOOTSTRAP_DONE: u8 = 0x77;
 
 #[derive(Debug, Clone)]
 pub struct MessageHeader {

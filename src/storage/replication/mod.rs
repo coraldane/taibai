@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 use crate::common::error::{Result, TaibaiError};
 
+pub mod bootstrap;
 pub mod standby;
 mod manifest_mirror;
 

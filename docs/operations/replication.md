@@ -64,19 +64,43 @@ seq 高水位持久化在 `<data>/wal/replication_seq`（主）与
 
 ## 引导与续传
 
+日常无需冷引导：落后于环的备机由在线 bootstrap 自动重建（见下）。仅当希望
+从既有备份冷启动时：
+
 1. 停主库（优雅关闭会 seal 全部 active writer）；
 2. `backup` 工具备份（manifest 之后版本会记录 replication_seq）；
 3. 备库以备份目录为 `data_dir` 启动，`role: standby` 指向主库；
 4. applier 从持久化 applied seq 续传。
 
 断线重连：主库在内存环形缓冲（`ring_capacity` 个事件）内自动补齐；落后
-超出环形窗口时主库返回明确错误——需要重新执行 bootstrap。备机指数退避
-（1s→30s）重连。
+超出环形窗口（主库自身崩溃后事件环为空也算）时，主库不再报错，而是回
+REPL_BOOTSTRAP_BEGIN 提供一个一致切点快照：
+
+1. 取该数据库的宽变更闸（与 DROP DATABASE 同一组锁），冻结该库全部写入、
+   TTL 清理、压缩与后台 flush；
+2. 逐表 flush memtable/持久 tail 并 seal active writer，等待提交通道水位
+   （`TailCommitter::sync_watermark`），记下当前 `rep_seq` 为切点；
+3. 读各表清单版本与段列表；段文件已封存不可变，删除位图取读视图的完整
+   可见位图（footer ∪ 删除向量）；
+4. 释放闸后读 catalog/auth 字节（它们的快照事件先于保存发布，切点后的
+   拷贝要么已包含、要么事件在切点之后重放，均幂等）。
+
+备机按表清空本地存储（关句柄、清索引/内存表/清单/删除向量注册）后写入
+catalog/auth，逐段 `REPL_SEGMENT_FETCH` 拉取并校验行数，把切点位图按
+绝对位图发布到本机删除向量，播种清单镜像版本，最后持久化 applied =
+切点 seq 并回 REPL_BOOTSTRAP_DONE；主库随后在切点处启动实时桥。备机指数
+退避（1s→30s）重连。
+
+引导期间主库对该库的写入会短暂等待；备机在清空+重拉窗口内的查询可能短暂
+报错或读到旧状态。多数据库主库仍不在范围内（只镜像配置的库）。持续极端
+写入压力下切点可能再次滑出环外，主备会重试一次新的快照。
 
 备机进程被硬杀（`kill -9`）后从持久化 applied 水位续传，重放幂等（tail
 按 LSN 去重、侧车按代次覆盖、段 tmp+rename、清单提交按版本幂等），
-`tests/standby_hard_kill_test.rs` 用两个真实进程验收。主库自身硬杀后事件环
-为空，落后备机仍需走 bootstrap（在线 bootstrap 尚未实现）。
+`tests/standby_hard_kill_test.rs` 用两个真实进程验收。落后于环（含主库
+硬杀后环为空）的备机由在线 bootstrap 自动重建，
+`tests/standby_bootstrap_test.rs` 用两个真实进程验收：备机硬杀期间主库
+写好足以淘汰环的若干代，重启后备机自动收敛并在切点后继续实时复制。
 
 ## 网络协议
 
@@ -90,6 +114,8 @@ seq 高水位持久化在 `<data>/wal/replication_seq`（主）与
 | REPL_SEGMENT_CHUNK | 0x73 | 主→备 | `[total_len u64][offset u64][chunk]` |
 | REPL_ACK | 0x74 | 备→主 | `[applied_seq u64]` |
 | REPL_SEGMENT_GONE | 0x75 | 主→备 | 空。请求的段已被 compaction/TTL 淘汰（事件环可证明）；备机跳过触发它的 `SegmentUpdate`，行数据由流中稍后的 `SegmentsReplaced`/`SegmentsRemoved` 交付。无退休记录的缺失文件仍返回 ERROR |
+| REPL_BOOTSTRAP_BEGIN | 0x76 | 主→备 | `BootstrapCut::encode`：切点 seq、db、catalog/auth 字节、逐表清单版本 + 段（名字、行数、完整删除位图）；段体不内联，备机走 REPL_SEGMENT_FETCH |
+| REPL_BOOTSTRAP_DONE | 0x77 | 备→主 | 空。备机安装完切点；主库在切点 seq 启动实时桥 |
 
 REPL_HELLO 要求登录会话与 hello 用户一致，且用户持有 `REPLICATION` 权限。
 `REPLICATION` 是全局权限：`GRANT REPLICATION TO repl_user;`（省略 ON，或用
@@ -103,7 +129,8 @@ REPL_HELLO 要求登录会话与 hello 用户一致，且用户持有 `REPLICATI
 - **TLS**：复制通道当前为明文 TCP，跨不可信网络部署请使用隧道。
 - **DROP TABLE 的段文件清理**：catalog 快照使表在备机立即不可见，遗留的
   段文件待未来 GC 事件清理。
-- **引导仍需短暂停主库**：在线快照（不停机 bootstrap）是后续项。
+- **在线引导会短暂停顿该库写入**：切点采集在宽变更闸内 flush + seal，
+  大库采集期间该库的写请求等待；跨库主库仍未支持。
 
 ## 代码索引
 
@@ -117,4 +144,6 @@ REPL_HELLO 要求登录会话与 hello 用户一致，且用户持有 `REPLICATI
 | 备机清单版本镜像 | `src/storage/replication/manifest_mirror.rs` |
 | 备机清单对账（段 ID、删除数） | `src/storage/replication/standby.rs`（`verify_manifest_effects`） |
 | 备机提交驱动的段搬运/退役 | `src/storage/replication/standby.rs`（`materialize_added_segments`） |
-| 端到端测试 | `tests/replication_test.rs` |
+| 在线 bootstrap 切点采集 / 载荷编解码 | `src/storage/replication/bootstrap.rs`（`capture`、`BootstrapCut`） |
+| 在线 bootstrap 安装 | `src/storage/replication/standby.rs`（`apply_bootstrap`） |
+| 端到端测试 | `tests/replication_test.rs`、`tests/standby_bootstrap_test.rs` |

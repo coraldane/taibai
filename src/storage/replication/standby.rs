@@ -9,7 +9,10 @@
 //!
 //! Durability: every applied seq is persisted (`<data>/wal/replication_applied`,
 //! fsync + rename) at `ACK_EVERY` intervals; on restart the standby resumes
-//! from that seq. Events behind the primary's ring require re-bootstrap.
+//! from that seq. When that seq has fallen behind the primary's event ring,
+//! the primary answers the handshake with a consistent cut
+//! (`REPL_BOOTSTRAP_BEGIN`) that the applier installs in place — see
+//! [`apply_bootstrap`].
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -24,10 +27,12 @@ use crate::net::handler::build_error;
 use crate::protocol::codec::MessageCodec;
 use crate::protocol::message::{
     Message, MSG_TYPE_AUTH_FAIL, MSG_TYPE_AUTH_OK, MSG_TYPE_ERROR, MSG_TYPE_LOGIN, MSG_TYPE_OK,
-    MSG_TYPE_REPL_ACK, MSG_TYPE_REPL_EVENT, MSG_TYPE_REPL_HELLO, MSG_TYPE_REPL_SEGMENT_CHUNK,
+    MSG_TYPE_REPL_ACK, MSG_TYPE_REPL_BOOTSTRAP_BEGIN, MSG_TYPE_REPL_BOOTSTRAP_DONE,
+    MSG_TYPE_REPL_EVENT, MSG_TYPE_REPL_HELLO, MSG_TYPE_REPL_SEGMENT_CHUNK,
     MSG_TYPE_REPL_SEGMENT_FETCH, MSG_TYPE_REPL_SEGMENT_GONE,
 };
 use crate::storage::core::durable_tail::{append_raw_frames, count_v3_frame_rows};
+use crate::storage::replication::bootstrap::{self, BootstrapCut};
 use crate::storage::replication::{AppliedSeqState, ReplicationEvent};
 
 use super::SegmentUpdateKind;
@@ -256,6 +261,27 @@ async fn connect_and_stream(
                     send_ack(&mut framed, applied.applied()).await?;
                     since_ack = 0;
                 }
+            }
+            MSG_TYPE_REPL_BOOTSTRAP_BEGIN => {
+                let cut = BootstrapCut::decode(&message.payload)?;
+                tracing::warn!(
+                    cut_seq = cut.seq,
+                    db = %cut.db,
+                    tables = cut.tables.len(),
+                    "installing online bootstrap cut from the primary"
+                );
+                apply_bootstrap(
+                    engine,
+                    &mut framed,
+                    &applied,
+                    cut,
+                    &mut deferred,
+                    &mut deferred_bytes,
+                    &mut tail_rows_cache,
+                    &mut pending_rewrites,
+                )
+                .await?;
+                since_ack = 0;
             }
             other => {
                 tracing::debug!(msg_type = other, "ignoring frame on replication stream");
@@ -793,6 +819,134 @@ async fn materialize_added_segments(
             "standby fetched manifest-added segment"
         );
     }
+    Ok(())
+}
+
+/// Install an online bootstrap cut: wipe the configured database's local
+/// tables, write the cut's catalog/auth, fetch and verify every segment,
+/// apply its delete bitmap, seed the manifest mirror, then confirm with
+/// REPL_BOOTSTRAP_DONE so the primary starts the live bridge at the cut seq.
+///
+/// The cut replaced the event stream's history, so every in-flight deferred
+/// event, queued rewrite and row-count cache is dropped first: they all
+/// predate the cut and are skipped by the applied watermark anyway.
+#[allow(clippy::too_many_arguments)]
+async fn apply_bootstrap(
+    engine: &Arc<crate::sql::execution::Engine>,
+    framed: &mut Framed<tokio::net::TcpStream, MessageCodec>,
+    applied: &AppliedSeqState,
+    cut: BootstrapCut,
+    deferred: &mut VecDeque<(u64, ReplicationEvent, u64)>,
+    deferred_bytes: &mut u64,
+    tail_rows_cache: &mut std::collections::HashMap<String, u64>,
+    pending_rewrites: &mut std::collections::HashMap<String, Vec<(Vec<u8>, u64)>>,
+) -> Result<()> {
+    deferred.clear();
+    *deferred_bytes = 0;
+    tail_rows_cache.clear();
+    pending_rewrites.clear();
+
+    let db = cut.db.clone();
+    // Tear the database down to empty table directories; the cut is the
+    // authoritative state from here on.
+    let local_tables: Vec<String> = {
+        let catalogs = engine.catalogs().read().unwrap();
+        catalogs
+            .get(&db)
+            .map(|catalog| {
+                catalog
+                    .table_names()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for table in &local_tables {
+        bootstrap::reset_table_storage(engine, &db, table)?;
+    }
+
+    // Catalog and auth: saved before their snapshot events on the primary, so
+    // the cut copy is never ahead of the cut seq.
+    let meta_dir = engine.data_dir().join("meta");
+    bootstrap::write_file_atomic(
+        &meta_dir.join("catalogs").join(format!("{db}.json")),
+        &cut.catalog,
+    )?;
+    engine.reload_catalog(&db)?;
+    if !cut.auth.is_empty() {
+        bootstrap::write_file_atomic(&meta_dir.join("auth.json"), &cut.auth)?;
+        engine.auth_manager().reload()?;
+    }
+
+    let mut seed_entries = Vec::with_capacity(cut.tables.len());
+    for table in &cut.tables {
+        bootstrap::reset_table_storage(engine, &db, &table.table)?;
+        let table_dir = engine.segment_mgr().table_dir(&db, &table.table);
+        std::fs::create_dir_all(&table_dir)?;
+        for segment in &table.segments {
+            let Some(bytes) = fetch_segment(
+                engine,
+                framed,
+                deferred,
+                deferred_bytes,
+                &db,
+                &table.table,
+                &segment.name,
+            )
+            .await?
+            else {
+                // Retired right after the cut: the retirement event follows
+                // the cut in the stream and converges (a replacement ships
+                // the rows, a removal has no local copy to delete).
+                tracing::info!(
+                    db = %db,
+                    table = %table.table,
+                    segment = %segment.name,
+                    "bootstrap segment already retired on primary; skipping"
+                );
+                continue;
+            };
+            let dest = table_dir.join(&segment.name);
+            bootstrap::write_file_atomic(&dest, &bytes)?;
+            let reader = crate::storage::segment::SegmentReader::open(&dest)?;
+            if reader.row_count() != segment.rows {
+                return Err(TaibaiError::Storage(format!(
+                    "online bootstrap segment '{}' of {db}.{} holds {} rows, the cut says {}; \
+                     reconnecting to retry the bootstrap",
+                    segment.name,
+                    table.table,
+                    reader.row_count(),
+                    segment.rows
+                )));
+            }
+            if segment.bitmap.iter().any(|byte| *byte != 0) {
+                let target = crate::storage::segment_manager::DeleteTarget {
+                    path: dest.clone(),
+                    bitmap: segment.bitmap.clone(),
+                };
+                engine.segment_mgr().publish_deletes(
+                    std::slice::from_ref(&target),
+                    &crate::storage::deletion_vector::StatementKind::Final,
+                )?;
+            }
+        }
+        seed_entries.push((db.clone(), table.table.clone(), table.version));
+    }
+    super::manifest_mirror::seed(engine.data_dir(), &seed_entries)?;
+
+    // Durable before confirming: a crash right after DONE must not make this
+    // standby replay the whole bootstrap.
+    applied.advance(cut.seq, true)?;
+    framed
+        .send(Message::empty(MSG_TYPE_REPL_BOOTSTRAP_DONE))
+        .await?;
+    tracing::warn!(
+        cut_seq = cut.seq,
+        db = %db,
+        tables = cut.tables.len(),
+        "online bootstrap installed; live stream resumes at the cut"
+    );
     Ok(())
 }
 

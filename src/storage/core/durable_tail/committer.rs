@@ -269,6 +269,14 @@ pub(super) enum CommitCommand {
         table_dir: PathBuf,
         completion: Arc<CommitCompletion>,
     },
+    /// No state change: completes once every command queued before it has
+    /// been processed (and therefore every replication event they carried
+    /// has been seq-stamped). Online bootstrap uses it to take a cut whose
+    /// watermark covers all flush/commit events the snapshot already
+    /// reflects.
+    Watermark {
+        completion: Arc<CommitCompletion>,
+    },
     Shutdown {
         completion: Arc<CommitCompletion>,
     },
@@ -414,6 +422,38 @@ impl TailCommitter {
                 self.queued.fetch_sub(1, Ordering::Relaxed);
                 return Err(TaibaiError::Storage(format!(
                     "durable tail commit queue stalled for {send_deadline:?}; barrier abandoned"
+                )));
+            }
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+                self.queued.fetch_sub(1, Ordering::Relaxed);
+                return Err(TaibaiError::Storage(
+                    "durable tail commit thread stopped".into(),
+                ));
+            }
+        }
+        let (timeout, warn_after) = tail_commit_timeouts();
+        completion.wait_bounded(timeout, warn_after)
+    }
+
+    /// Wait until every command queued before this call has been processed.
+    /// Used by online bootstrap: after this returns, every replication event
+    /// the flushed snapshot reflects has been seq-stamped, so a watermark
+    /// read afterwards covers them.
+    pub(crate) fn sync_watermark(&self) -> Result<()> {
+        let completion = CommitCompletion::new();
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        let send_deadline = std::time::Duration::from_secs(30);
+        match self.sender.send_timeout(
+            CommitCommand::Watermark {
+                completion: Arc::clone(&completion),
+            },
+            send_deadline,
+        ) {
+            Ok(()) => {}
+            Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
+                self.queued.fetch_sub(1, Ordering::Relaxed);
+                return Err(TaibaiError::Storage(format!(
+                    "durable tail commit queue stalled for {send_deadline:?}; watermark sync abandoned"
                 )));
             }
             Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
@@ -727,7 +767,14 @@ pub(super) fn tail_commit_loop(
                             group.push(next);
                         }
                         Ok(other) => {
-                            unqueue(&queued, matches!(other, CommitCommand::Barrier { .. }));
+                            unqueue(
+                                &queued,
+                                matches!(
+                                    other,
+                                    CommitCommand::Barrier { .. }
+                                        | CommitCommand::Watermark { .. }
+                                ),
+                            );
                             deferred = Some(other);
                             break;
                         }
@@ -798,6 +845,11 @@ pub(super) fn tail_commit_loop(
                 if let Some(log) = rep_log.get() {
                     log.publish(event);
                 }
+            }
+            CommitCommand::Watermark { completion } => {
+                // Everything queued before this point has been processed
+                // (and its replication events seq-stamped); nothing to do.
+                completion.finish(Ok(()));
             }
             CommitCommand::Shutdown { completion } => {
                 sync_dirty_tails(

@@ -301,7 +301,7 @@
 
 - 新增 `tests/kill9_acceptance_test.rs`：用真实子进程起服务，30k 行 `INSERT OVERWRITE` 在飞行中 `kill -9`（Windows TerminateProcess / unix SIGKILL，不走优雅关闭），8 轮、杀点 10–250 ms 随机分布在解析/暂存/段墓碑/提交/回执窗口。重启后断言表状态只能是旧一代或新一代（行数、`MIN/MAX/SUM` 精确匹配），从未出现半新半旧或空表。
 - 实测 8 轮两种结果都出现过（4 轮保留旧代、4 轮推进到新代），证明杀点确实落在提交点两侧。
-- 剩余：主库自身被硬杀后的主备版本对齐——主库进程崩溃后事件环为空，落后于环的备机只能要重新 bootstrap；这属于步 6 的在线 bootstrap/断档重建。
+- 主库自身被硬杀后事件环为空：落后的备机由步 6 之四的在线 bootstrap 自动重建（见下文「已完成：步 6 之四」）。
 
 ### 已完成：验收 7 之二 备机硬杀恢复（`tests/standby_hard_kill_test.rs`）
 
@@ -316,10 +316,19 @@
 - 每轮语句返回后同会话核对状态恰好是新一代；停读线程前断言扫描次数超过轮数、且读线程确实观察到最终代——保证它不是全程只看到第 0 代空转。
 - 实测通过（约 3 秒），8 轮里并发读从未观察到半新半旧、丢行或空表，查询零报错。
 
+### 已完成：步 6 之四 在线 bootstrap / 断档自动重建（`tests/standby_bootstrap_test.rs`）
+
+- **切点采集**（`replication::bootstrap::capture`）：在数据库级宽变更闸内逐表 flush memtable/持久 tail、seal active writer，再等提交通道水位（新增 `CommitCommand::Watermark` / `TailCommitter::sync_watermark` / `BatchWriter::sync_commit_watermark`），记 `rep_seq` 为切点。闸内读各表清单版本（`manifest::log::read` + replay）与已封存段（读者行数 + 完整可见删除位图，footer ∪ 删除向量）；catalog/auth 在闸外读——它们的快照事件先于保存发布，切点后的拷贝幂等。
+- **载荷**：新增消息 `REPL_BOOTSTRAP_BEGIN`（0x76，`BootstrapCut::encode`：seq、db、catalog/auth 字节、逐表版本 + 段名/行数/位图）与 `REPL_BOOTSTRAP_DONE`（0x77，空载荷）。
+- **主库会话**：`handle_repl_hello` 的 `events_after` 落后分支不再报错，改为采集切点并回 BEGIN（记住切点 seq，不启桥）；`handle_repl_bootstrap_done` 校验并持久化（`note_standby_applied(seq)`）切点，在切点 seq 启动实时桥。备机安装期间环又滑过切点时重采一次快照。
+- **备机安装**（`standby::apply_bootstrap`）：清空该库本地表（热段缓存、tail drain、状态句柄、读视图、索引状态、内存表、表状态、删除向量/影子注册，再删目录），写 catalog/auth 并重载；逐表重置后按段 `REPL_SEGMENT_FETCH`、原子落盘并校验行数，切点位图按绝对位图 `publish_deletes(Final)`，播种清单镜像版本，持久化 applied = 切点 seq，回 DONE。`SEGMENT_GONE` 的段跳过（退休事件在切点之后流过，替换/删除自会收敛）。
+- **测试**：主库 `ring_capacity: 16`，备机初始收敛后硬杀，主库再写 10 代 `INSERT OVERWRITE`（各带 FLUSH）把备机水位挤出环；重启备机后自动 bootstrap 收敛到最新代（断言主库日志出现「serving an online bootstrap」），随后再写一代验证实时桥从切点续上。实测约 8 秒。
+- 这一步同时解锁验收 7 的主库侧：主库硬杀后事件环为空，重启的备机会自动走在线 bootstrap，不再需要冷备份。
+
 ### 没开始
 
 - 步 4 剩余：REPLACE 的 memtable 冲突已走逻辑掩码 + 持久 tail 侧车（无 live tail 时才压缩重写一次性种子），只剩锁粒度——REPLACE 仍是表级宽锁，主键含分区列时需要切到分区级；批切片已按连续分区段落地（`slice_batch_fast`）。
-- 步 6 剩余：memtable 退休清单与删除位图仍在 R1 事件里（清单不携带这两类信息）。删除位图「改为按段拉取」看似省环内存，但直接拉主库当前位图会拿到比事件 seq 更新的状态，后续提交对账（删除数目标值）会被提前应用撞出假分歧；要么给位图加版本化文件名，要么在提交点按 seq 固定快照，需先定这一层。在线 bootstrap 与断档自动重建（环形缓冲外的落后需要一致切点的全量快照，当前只能停主库走 backup）；验收 7 的主库侧——主库硬杀后事件环为空，落后的备机需要在线 bootstrap 才能续上。
+- 步 6 剩余：memtable 退休清单与删除位图仍在 R1 事件里（清单不携带这两类信息）。删除位图「改为按段拉取」看似省环内存，但直接拉主库当前位图会拿到比事件 seq 更新的状态，后续提交对账（删除数目标值）会被提前应用撞出假分歧；要么给位图加版本化文件名，要么在提交点按 seq 固定快照，需先定这一层。
 
 ### 并发扫描下的逐行变更
 

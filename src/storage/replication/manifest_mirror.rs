@@ -209,6 +209,37 @@ pub(crate) fn apply_record(
     Ok(effects)
 }
 
+/// Reset the mirror to a bootstrap cut: drop every entry, then seed one
+/// per-table version so the first post-cut commit (version + 1) continues
+/// instead of failing as a gap. Segment lists are not part of the seed —
+/// after a restart they are empty anyway (only versions persist), which the
+/// retire/delete effect lookups already tolerate.
+pub(crate) fn seed(data_dir: &Path, entries: &[(String, String, u64)]) -> Result<()> {
+    let mut guard = state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut fresh = MirrorState {
+        path: versions_path(data_dir),
+        loaded: true,
+        entries: HashMap::new(),
+    };
+    for (db, table, version) in entries {
+        let mut manifest = TableManifest::new();
+        manifest.apply(&ManifestRecord::Snapshot {
+            version: *version,
+            segments: Vec::new(),
+        });
+        fresh.entries.insert(
+            (db.clone(), table.clone()),
+            MirrorEntry {
+                manifest,
+                last: None,
+            },
+        );
+    }
+    persist(&fresh)?;
+    *guard = Some(fresh);
+    Ok(())
+}
+
 #[doc(hidden)]
 pub fn version(db: &str, table: &str) -> Option<u64> {
     let guard = state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());

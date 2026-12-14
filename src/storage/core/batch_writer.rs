@@ -405,6 +405,13 @@ impl BatchWriter {
         &self.segment_mgr
     }
 
+    /// Wait for every tail-commit command queued so far to be processed.
+    /// Online bootstrap takes its cut right after this so the watermark it
+    /// records covers every flush event the snapshot already reflects.
+    pub(crate) fn sync_commit_watermark(&self) -> Result<()> {
+        self.tail_committer.sync_watermark()
+    }
+
     /// Drain all earlier durable-tail appends and close cached file handles for
     /// a table. DDL calls this while holding the table mutation lock before a
     /// Windows directory rename or removal.

@@ -147,6 +147,10 @@ pub struct Handler {
     push_channel: Option<tokio::sync::mpsc::Sender<Message>>,
     /// Delivery handle grouping every subscription made on this connection.
     pubsub_conn: Option<Arc<ConnHandle>>,
+    /// Cut seq of an online bootstrap this connection is serving. Set when
+    /// REPL_HELLO found the standby behind the ring; consumed by
+    /// REPL_BOOTSTRAP_DONE, which starts the live bridge from there.
+    bootstrap_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -208,6 +212,7 @@ impl Handler {
             stream_sender: None,
             push_channel: None,
             pubsub_conn: None,
+            bootstrap_seq: None,
         }
     }
 
@@ -358,6 +363,7 @@ impl Handler {
             MSG_TYPE_REPL_HELLO => self.handle_repl_hello(&msg.payload),
             MSG_TYPE_REPL_SEGMENT_FETCH => self.handle_repl_segment_fetch(&msg.payload),
             MSG_TYPE_REPL_ACK => self.handle_repl_ack(&msg.payload),
+            MSG_TYPE_REPL_BOOTSTRAP_DONE => self.handle_repl_bootstrap_done(),
 
             MSG_TYPE_PREPARE => self.handle_prepare(&msg.payload),
             MSG_TYPE_EXECUTE => self.handle_execute(&msg.payload),
@@ -1892,7 +1898,10 @@ impl Handler {
 
         let history = match rep_log.events_after(last_seq) {
             Ok(history) => history,
-            Err(error) => return Ok(vec![build_error(&error.to_string())]),
+            // Behind the ring: serve a consistent cut instead of failing the
+            // handshake. The standby installs it, answers BOOTSTRAP_DONE, and
+            // the live bridge resumes from the cut seq.
+            Err(error) => return self.begin_online_bootstrap(last_seq, &error),
         };
 
         let Some(push_tx) = self.push_channel.clone() else {
@@ -1917,8 +1926,81 @@ impl Handler {
         Ok(vec![build_ok(0)])
     }
 
-    /// REPL_SEGMENT_FETCH (standby -> primary): stream the requested segment
-    /// file back as one or more REPL_SEGMENT_CHUNK response frames.
+    /// The standby's applied seq fell behind the ring. Capture a consistent
+    /// cut of the configured database (see `replication::bootstrap`) and
+    /// answer REPL_BOOTSTRAP_BEGIN. The live bridge is NOT started yet: the
+    /// standby first fetches every segment and then answers
+    /// REPL_BOOTSTRAP_DONE, so the stream begins exactly at the cut.
+    fn begin_online_bootstrap(
+        &mut self,
+        last_seq: u64,
+        cause: &TaibaiError,
+    ) -> Result<Vec<Message>> {
+        let Some(db) = self.session.as_ref().map(|session| session.database.clone()) else {
+            return Ok(vec![build_error("REPL_HELLO requires LOGIN first")]);
+        };
+        let cut = match crate::storage::replication::bootstrap::capture(&self.engine, &db) {
+            Ok(cut) => cut,
+            Err(error) => {
+                return Ok(vec![build_error(&format!(
+                    "standby at seq {last_seq} is behind the replication ring and the \
+                     online bootstrap failed: {error}"
+                ))]);
+            }
+        };
+        tracing::warn!(
+            standby_seq = last_seq,
+            cut_seq = cut.seq,
+            db = %db,
+            tables = cut.tables.len(),
+            cause = %cause,
+            "standby behind the replication ring; serving an online bootstrap"
+        );
+        self.bootstrap_seq = Some(cut.seq);
+        Ok(vec![Message::new(
+            MSG_TYPE_REPL_BOOTSTRAP_BEGIN,
+            Bytes::from(cut.encode()),
+        )])
+    }
+
+    /// REPL_BOOTSTRAP_DONE (standby -> primary): the cut is installed and
+    /// durable. Start the live bridge at the remembered cut seq.
+    fn handle_repl_bootstrap_done(&mut self) -> Result<Vec<Message>> {
+        if self.session.is_none() {
+            return Ok(vec![build_error("REPL_BOOTSTRAP_DONE requires LOGIN first")]);
+        }
+        let Some(rep_log) = self.engine.rep_log().map(Arc::clone) else {
+            return Ok(vec![build_error("server is not a replication primary")]);
+        };
+        let Some(cut_seq) = self.bootstrap_seq.take() else {
+            return Ok(vec![build_error(
+                "REPL_BOOTSTRAP_DONE without a bootstrap in progress",
+            )]);
+        };
+        // The cut covers every event up to `cut_seq`; durably record that the
+        // standby consumed them so a primary restart never re-stamps them.
+        rep_log.note_standby_applied(cut_seq);
+        let history = match rep_log.events_after(cut_seq) {
+            Ok(history) => history,
+            // The ring moved past the cut while the standby was installing
+            // (sustained extreme write load). Capture a fresh cut; the
+            // standby loops on the bootstrap handshake until one lands.
+            Err(error) => return self.begin_online_bootstrap(cut_seq, &error),
+        };
+        let Some(push_tx) = self.push_channel.clone() else {
+            return Ok(vec![build_error(
+                "replication pushes are not available on this connection",
+            )]);
+        };
+        let _bridge = spawn_replication_push_bridge(
+            rep_log,
+            push_tx,
+            cut_seq,
+            history,
+            REPL_PUSH_PARK_TIMEOUT,
+        );
+        Ok(vec![build_ok(0)])
+    }
     fn handle_repl_segment_fetch(&self, payload: &[u8]) -> Result<Vec<Message>> {
         let Some(_session) = &self.session else {
             return Ok(vec![build_error("REPL_SEGMENT_FETCH requires LOGIN first")]);
