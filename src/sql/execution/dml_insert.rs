@@ -126,10 +126,12 @@ pub use fast::{set_fast_insert_disabled_for_tests, try_exec_fast_insert_sql};
 pub use overwrite::exec_insert_overwrite;
 pub(crate) use write::{
     append_unique_index_entries_after_insert, build_unique_index_entries_for_batch,
-    exec_insert_select_batch, primary_location_entries_for_batch,
+    exec_insert_select_statement, primary_location_entries_for_batch,
     rebuild_single_location_index_two_phase, resolve_insert_select_plan,
     write_batch_by_partition,
 };
+#[cfg(test)]
+pub(crate) use write::INSERT_BATCH_SLICE_ROWS;
 #[cfg(test)]
 pub(crate) use write::rebuild_table_location_indexes_two_phase;
 pub use write::{exec_insert, exec_replace};

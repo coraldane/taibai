@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::codec::*;
@@ -74,6 +74,10 @@ impl IndexManager {
         index_name: &str,
         state: &Arc<UniqueIndexState>,
     ) {
+        let table_dir = self.data_dir.join(db).join(table);
+        if crate::storage::statement_commit::scope_active_for_table(&table_dir) {
+            return;
+        }
         // Final re-check under the schedule lock: a dispatch racing a fresh
         // `begin_bulk_import` (e.g. a resume draining its pending set while a
         // new import pauses compaction) must re-queue instead of rewriting the
@@ -115,8 +119,10 @@ pub(super) struct UniqueIndexCompactionSnapshot {
     pub(super) delta_bytes: Vec<u8>,
     tombstones: HashSet<UniqueRowLocation>,
     removed_keys: HashSet<Vec<u8>>,
+    removed_generations: HashMap<Vec<u8>, u64>,
     retired_paths: HashSet<String>,
     placeholder_retired: HashSet<Vec<u8>>,
+    runs: Vec<UniqueIndexRun>,
 }
 
 /// Single-flight background compaction of the delta back into the base
@@ -132,6 +138,7 @@ pub(super) struct UniqueIndexCompactionJob {
     /// 和加载方互斥的那把锁，见 `IndexManager::index_files`。
     pub(super) index_files: Arc<Mutex<()>>,
     pub(super) data_dir: PathBuf,
+    snapshot_max_run_seq: AtomicU64,
 }
 
 impl UniqueIndexCompactionJob {
@@ -150,6 +157,7 @@ impl UniqueIndexCompactionJob {
             unique_indexes: Arc::clone(&manager.unique_indexes),
             index_files: Arc::clone(&manager.index_files),
             data_dir: manager.data_dir.clone(),
+            snapshot_max_run_seq: AtomicU64::new(0),
         }
     }
 
@@ -185,21 +193,34 @@ impl UniqueIndexCompactionJob {
         } else {
             Vec::new()
         };
-        let (tombstones, removed_keys, retired_paths, placeholder_retired) = {
+        let (
+            tombstones,
+            removed_keys,
+            removed_generations,
+            retired_paths,
+            placeholder_retired,
+        ) = {
             let delta = self.state.delta.read().unwrap();
             (
                 delta.tombstones.clone(),
                 delta.removed_keys.clone(),
+                delta.removed_generations.clone(),
                 delta.retired_paths.clone(),
                 delta.placeholder_retired.clone(),
             )
         };
+        let runs = self.state.runs_snapshot();
+        let max_run_seq = runs.iter().map(|run| run.seq).max().unwrap_or(0);
+        self.snapshot_max_run_seq
+            .store(max_run_seq, Ordering::Release);
         Ok(Some(UniqueIndexCompactionSnapshot {
             delta_bytes,
             tombstones,
             removed_keys,
+            removed_generations,
             retired_paths,
             placeholder_retired,
+            runs,
         }))
     }
 
@@ -242,9 +263,10 @@ impl UniqueIndexCompactionJob {
         // time and entry runs go straight to the output file, so peak memory
         // is the delta (already capped by the compaction threshold) plus one
         // block buffer instead of two whole snapshots.
-        let replayed = replay_unique_index_delta(
+        let (replayed, removed_generations) = replay_unique_index_delta_with_generations(
             &snapshot.delta_bytes,
             snapshot.removed_keys.clone(),
+            snapshot.removed_generations.clone(),
             snapshot.tombstones.clone(),
             snapshot.retired_paths.clone(),
             snapshot.placeholder_retired.clone(),
@@ -262,7 +284,13 @@ impl UniqueIndexCompactionJob {
             &self.state.base.index_name,
             self.state.base.columns.clone(),
         )?;
-        stream_merge_unique_index_base(&self.state.base, replayed, &mut writer)?;
+        stream_merge_unique_index_layers(
+            &self.state.base,
+            &snapshot.runs,
+            replayed,
+            &removed_generations,
+            &mut writer,
+        )?;
         let file = writer.finish(flush_epoch, &segment_watermarks)?;
         file.into_inner()
             .map_err(|error| crate::common::error::TaibaiError::Storage(error.to_string()))?
@@ -275,6 +303,19 @@ impl UniqueIndexCompactionJob {
     /// content. The base rename happens before the delta rewrite: a crash
     /// in between leaves duplicate-but-benign entries, never lost ones.
     pub(super) fn publish(&self, snapshot_len: usize, tmp_path: &Path) -> Result<bool> {
+        let Some(table_dir) = self
+            .index_dir()
+            .parent()
+            .and_then(|indexes| indexes.parent())
+            .map(|table| table.to_path_buf())
+        else {
+            return Ok(false);
+        };
+        let Some(_rewrite_guard) =
+            crate::storage::statement_commit::ComponentRewriteGuard::try_acquire(&table_dir)
+        else {
+            return Ok(false);
+        };
         let _guard = self.state.mutation_lock.lock().unwrap();
         // 和加载互斥（见 `IndexManager::index_files`）。锁序固定：先状态的写入锁，后它；
         // 加载方只拿这一把。
@@ -285,6 +326,7 @@ impl UniqueIndexCompactionJob {
         if !self.state_is_current() {
             return Ok(false);
         }
+        crate::storage::statement_commit::barrier_table(&table_dir)?;
         let delta_path = self.delta_path();
         let current = if delta_path.exists() {
             std::fs::read(&delta_path)?
@@ -294,6 +336,25 @@ impl UniqueIndexCompactionJob {
         let suffix = current[snapshot_len.min(current.len())..].to_vec();
         let suffix_state = decode_unique_index_delta_records(&suffix, 0)?.into_state()?;
         std::fs::rename(tmp_path, self.base_path())?;
+        let snapshot_max_run_seq = self.snapshot_max_run_seq.load(Ordering::Acquire);
+        let dir = self.index_dir();
+        let base_name = sanitize_file_component(&self.index_name);
+        if let Ok(run_files) = super::unique_index_run_files(&dir, &base_name) {
+            for (seq, path) in run_files {
+                if seq <= snapshot_max_run_seq {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        let kept_runs: Vec<UniqueIndexRun> = self
+            .state
+            .runs
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|run| run.seq > snapshot_max_run_seq)
+            .cloned()
+            .collect();
         if suffix.is_empty() {
             let _ = std::fs::remove_file(&delta_path);
         } else {
@@ -313,11 +374,10 @@ impl UniqueIndexCompactionJob {
         let progress = self.state.progress.read().unwrap().clone();
         self.unique_indexes.write().unwrap().insert(
             unique_index_key(&self.db, &self.table, &self.index_name),
-            Arc::new(UniqueIndexState::with_progress(
-                base,
-                suffix_state,
-                progress,
-            )),
+            Arc::new(
+                UniqueIndexState::with_progress(base, suffix_state, progress)
+                    .with_runs(kept_runs),
+            ),
         );
         Ok(true)
     }

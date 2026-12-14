@@ -987,9 +987,17 @@ impl Engine {
         values: &[Vec<crate::sql::parser::ast::Expr>],
     ) -> Result<ExecResult> {
         let txn_id = session.active_txn_id();
+        let db = table.effective_database(&session.database).to_string();
+        let scope = if txn_id == 0 && !session.bulk_import_mode {
+            Some(crate::storage::statement_commit::begin(
+                &self.data_dir().join(&db).join(&table.name),
+            ))
+        } else {
+            None
+        };
         let result = crate::sql::execution::dml_insert::exec_insert(
             self,
-            table.effective_database(&session.database),
+            &db,
             &table.name,
             columns,
             values,
@@ -997,6 +1005,20 @@ impl Engine {
             txn_id,
             session.bulk_import_mode,
         );
+        let result = match result {
+            Ok(value) => {
+                if let Some(scope) = scope {
+                    scope.commit()?;
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                if let Some(scope) = scope {
+                    scope.abort();
+                }
+                Err(error)
+            }
+        };
         if result.is_ok() && txn_id > 0 {
             session.mark_txn_write();
         }
@@ -1012,9 +1034,17 @@ impl Engine {
         values: &[Vec<crate::sql::parser::ast::Expr>],
     ) -> Result<ExecResult> {
         let txn_id = session.active_txn_id();
+        let db = table.effective_database(&session.database).to_string();
+        let scope = if txn_id == 0 && !session.bulk_import_mode {
+            Some(crate::storage::statement_commit::begin(
+                &self.data_dir().join(&db).join(&table.name),
+            ))
+        } else {
+            None
+        };
         let result = crate::sql::execution::dml_insert::exec_replace(
             self,
-            table.effective_database(&session.database),
+            &db,
             &table.name,
             columns,
             values,
@@ -1022,6 +1052,20 @@ impl Engine {
             txn_id,
             session.bulk_import_mode,
         );
+        let result = match result {
+            Ok(value) => {
+                if let Some(scope) = scope {
+                    scope.commit()?;
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                if let Some(scope) = scope {
+                    scope.abort();
+                }
+                Err(error)
+            }
+        };
         if result.is_ok() && txn_id > 0 {
             session.mark_txn_write();
         }
@@ -1068,16 +1112,38 @@ impl Engine {
                 values.push(row);
             }
         }
-        crate::sql::execution::dml_insert::exec_replace(
+        let db = table.effective_database(&session.database).to_string();
+        let scope = if txn_id == 0 && !session.bulk_import_mode {
+            Some(crate::storage::statement_commit::begin(
+                &self.data_dir().join(&db).join(&table.name),
+            ))
+        } else {
+            None
+        };
+        let result = crate::sql::execution::dml_insert::exec_replace(
             self,
-            table.effective_database(&session.database),
+            &db,
             &table.name,
             columns,
             &values,
             session.timezone_offset_hours,
             txn_id,
             session.bulk_import_mode,
-        )
+        );
+        match result {
+            Ok(value) => {
+                if let Some(scope) = scope {
+                    scope.commit()?;
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                if let Some(scope) = scope {
+                    scope.abort();
+                }
+                Err(error)
+            }
+        }
     }
 
     /// `INSERT INTO t [(cols)] SELECT ...`: rows are read from the current
@@ -1115,28 +1181,44 @@ impl Engine {
             columns,
             source_num_cols,
         )?;
-        let mut rows_affected_total = 0u64;
-        for batch in batches {
-            if batch.num_rows() == 0 {
-                continue;
+        let scope = if txn_id == 0 && !session.bulk_import_mode {
+            Some(crate::storage::statement_commit::begin(
+                &self.data_dir().join(db).join(&table.name),
+            ))
+        } else {
+            None
+        };
+        let result = crate::sql::execution::dml_insert::exec_insert_select_statement(
+            self,
+            db,
+            &table.name,
+            &plan.table_meta,
+            &plan.schema,
+            &plan.provided_by_col,
+            &plan.missing_auto_inc,
+            batches,
+            txn_id,
+            session.bulk_import_mode,
+            session.timezone_offset_hours,
+        );
+        let result = match result {
+            Ok(value) => {
+                if let Some(scope) = scope {
+                    scope.commit()?;
+                }
+                Ok(value)
             }
-            let result = crate::sql::execution::dml_insert::exec_insert_select_batch(
-                self,
-                db,
-                &table.name,
-                &plan.table_meta,
-                &plan.schema,
-                &plan.provided_by_col,
-                &plan.missing_auto_inc,
-                batch,
-                txn_id,
-                session.bulk_import_mode,
-                session.timezone_offset_hours,
-            )?;
-            if let ExecResult::Ok { rows_affected } = result {
-                rows_affected_total += rows_affected;
+            Err(error) => {
+                if let Some(scope) = scope {
+                    scope.abort();
+                }
+                Err(error)
             }
-        }
+        }?;
+        let rows_affected_total = match result {
+            ExecResult::Ok { rows_affected } => rows_affected,
+            other => return Ok(other),
+        };
         if txn_id > 0 {
             session.mark_txn_write();
         }
@@ -1154,15 +1236,38 @@ impl Engine {
         columns: &[String],
         values: &[Vec<crate::sql::parser::ast::Expr>],
     ) -> Result<ExecResult> {
-        crate::sql::execution::dml_insert::exec_insert_overwrite(
+        let txn_id = session.active_txn_id();
+        let db = table.effective_database(&session.database).to_string();
+        let scope = if txn_id == 0 {
+            Some(crate::storage::statement_commit::begin(
+                &self.data_dir().join(&db).join(&table.name),
+            ))
+        } else {
+            None
+        };
+        let result = crate::sql::execution::dml_insert::exec_insert_overwrite(
             self,
-            table.effective_database(&session.database),
+            &db,
             &table.name,
             columns,
             values,
             session.timezone_offset_hours,
-            session.active_txn_id(),
-        )
+            txn_id,
+        );
+        match result {
+            Ok(value) => {
+                if let Some(scope) = scope {
+                    scope.commit()?;
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                if let Some(scope) = scope {
+                    scope.abort();
+                }
+                Err(error)
+            }
+        }
     }
 
     /// `INSERT OVERWRITE ... SELECT`: materializes the source rows as literals
@@ -1209,15 +1314,37 @@ impl Engine {
         if values.is_empty() {
             return Ok(ExecResult::Ok { rows_affected: 0 });
         }
-        crate::sql::execution::dml_insert::exec_insert_overwrite(
+        let db = table.effective_database(&session.database).to_string();
+        let scope = if txn_id == 0 {
+            Some(crate::storage::statement_commit::begin(
+                &self.data_dir().join(&db).join(&table.name),
+            ))
+        } else {
+            None
+        };
+        let result = crate::sql::execution::dml_insert::exec_insert_overwrite(
             self,
-            table.effective_database(&session.database),
+            &db,
             &table.name,
             columns,
             &values,
             session.timezone_offset_hours,
             txn_id,
-        )
+        );
+        match result {
+            Ok(value) => {
+                if let Some(scope) = scope {
+                    scope.commit()?;
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                if let Some(scope) = scope {
+                    scope.abort();
+                }
+                Err(error)
+            }
+        }
     }
 
     /// UPDATE. The table alias only qualifies SET targets and WHERE columns;
@@ -1231,15 +1358,37 @@ impl Engine {
         where_clause: &Option<crate::sql::parser::ast::Expr>,
     ) -> Result<ExecResult> {
         let db = table.effective_database(&session.database).to_string();
+        let txn_id = session.active_txn_id();
+        let scope = if txn_id == 0 {
+            Some(crate::storage::statement_commit::begin(
+                &self.data_dir().join(&db).join(&table.name),
+            ))
+        } else {
+            None
+        };
         let result = crate::sql::execution::dml_update::exec_update_with_timezone(
             self,
             &db,
             &table.name,
             assignments,
             where_clause,
-            session.active_txn_id(),
+            txn_id,
             session.timezone_offset_hours,
         );
+        let result = match result {
+            Ok(value) => {
+                if let Some(scope) = scope {
+                    scope.commit()?;
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                if let Some(scope) = scope {
+                    scope.abort();
+                }
+                Err(error)
+            }
+        };
         if result.is_ok() && session.in_txn() {
             session.mark_txn_write();
         }
@@ -1255,13 +1404,35 @@ impl Engine {
         where_clause: &Option<crate::sql::parser::ast::Expr>,
     ) -> Result<ExecResult> {
         let db = table.effective_database(&session.database).to_string();
+        let txn_id = session.active_txn_id();
+        let scope = if txn_id == 0 {
+            Some(crate::storage::statement_commit::begin(
+                &self.data_dir().join(&db).join(&table.name),
+            ))
+        } else {
+            None
+        };
         let result = crate::sql::execution::dml_delete::exec_delete(
             self,
             &db,
             &table.name,
             where_clause,
-            session.active_txn_id(),
+            txn_id,
         );
+        let result = match result {
+            Ok(value) => {
+                if let Some(scope) = scope {
+                    scope.commit()?;
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                if let Some(scope) = scope {
+                    scope.abort();
+                }
+                Err(error)
+            }
+        };
         if result.is_ok() && session.in_txn() {
             session.mark_txn_write();
         }

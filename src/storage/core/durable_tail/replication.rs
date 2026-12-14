@@ -28,6 +28,10 @@ pub fn set_rep_log(log: Arc<crate::storage::replication::RepLog>) {
     let _ = REPLICATION_LOG.set(log);
 }
 
+pub(super) fn replication_primary() -> bool {
+    REPLICATION_LOG.get().is_some()
+}
+
 /// Ship one just-written sidecar to standbys. Best-effort enqueue: the
 /// event ring persists events in dequeue order, and callers drain the tail
 /// committer before writing a sidecar, so the standby applies prior append

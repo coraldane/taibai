@@ -1302,3 +1302,206 @@ fn loading_concurrently_with_publications_never_fails() -> Result<()> {
     );
     Ok(())
 }
+
+fn real_locations(
+    segment_path: &str,
+    values: impl Iterator<Item = i64>,
+) -> Vec<UniqueIndexEntry> {
+    values
+        .enumerate()
+        .map(|(idx, value)| UniqueIndexEntry {
+            key: vec![ScalarValue::Int64(Some(value))],
+            location: UniqueRowLocation {
+                segment_path: segment_path.to_string(),
+                row_id: (idx % 16_384) as u64,
+            },
+        })
+        .collect()
+}
+
+fn flush_run_for_test(
+    manager: &IndexManager,
+    db: &str,
+    table: &str,
+    index_name: &str,
+) -> Result<bool> {
+    let state = manager
+        .load_unique_index_state(db, table, index_name)?
+        .expect("state present");
+    let _guard = state.mutation_lock.lock().unwrap();
+    manager.flush_unique_index_delta_run_locked(db, table, index_name, &state)
+}
+
+fn setup_run_test(dir: &tempfile::TempDir) -> Result<(Arc<SegmentManager>, IndexManager, String)> {
+    let table_dir = dir.path().join("db").join("ticks");
+    std::fs::create_dir_all(&table_dir)?;
+    let seg_path = table_dir.join("seg_00000.dat");
+    write_value_segment(&seg_path, &(0..16_384).collect::<Vec<_>>())?;
+    let seg = seg_path.to_string_lossy().to_string();
+    let segment_mgr = Arc::new(SegmentManager::new(dir.path())?);
+    let manager = IndexManager::new_with_data_dir(
+        Arc::clone(&segment_mgr),
+        dir.path().to_path_buf(),
+    );
+    seed_unique_index(&manager, 0..10)?;
+    manager.pause_unique_index_compaction();
+    Ok((segment_mgr, manager, seg))
+}
+
+#[test]
+fn run_layer_spills_large_delta_and_reloads_without_merging_base() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let (_segment_mgr, manager, seg) = setup_run_test(&dir)?;
+    let flush_count = UNIQUE_INDEX_RUN_FLUSH_MIN_ENTRIES as i64;
+    let run_entries = real_locations(&seg, 1_000..1_000 + flush_count);
+    assert!(manager.append_unique_index_entries("db", "t", "uk", run_entries)?);
+    assert!(flush_run_for_test(&manager, "db", "t", "uk")?);
+
+    let state = manager.load_unique_index_state("db", "t", "uk")?.unwrap();
+    assert_eq!(state.runs.read().unwrap().len(), 1);
+    assert_eq!(state.runs.read().unwrap()[0].seq, 1);
+    assert_eq!(state.base.entry_count, 10, "base snapshot must stay untouched");
+    assert_eq!(state.delta.read().unwrap().entry_count, 0);
+    for value in [0, 5, 9, 1_000, 5_000, 1_000 + flush_count - 1] {
+        assert_eq!(
+            manager.unique_key_exists("db", "t", "uk", &[ScalarValue::Int64(Some(value))])?,
+            Some(true),
+            "key {value} must be visible across base and run layers"
+        );
+    }
+    assert_eq!(
+        manager.unique_key_exists("db", "t", "uk", &[ScalarValue::Int64(Some(999))])?,
+        Some(false)
+    );
+
+    // Restart: runs are read from the run file; the base is not rebuilt.
+    drop(manager);
+    let restarted_mgr = Arc::new(SegmentManager::new(dir.path())?);
+    let restarted = IndexManager::new_with_data_dir(
+        Arc::clone(&restarted_mgr),
+        dir.path().to_path_buf(),
+    );
+    let reloaded = restarted.load_unique_index_state("db", "t", "uk")?.unwrap();
+    assert_eq!(reloaded.base.entry_count, 10);
+    assert_eq!(reloaded.runs.read().unwrap().len(), 1);
+    assert_eq!(reloaded.runs.read().unwrap()[0].seq, 1);
+    assert_eq!(
+        restarted.unique_key_exists("db", "t", "uk", &[ScalarValue::Int64(Some(1_000))])?,
+        Some(true)
+    );
+    assert_eq!(
+        restarted.unique_key_exists("db", "t", "uk", &[ScalarValue::Int64(Some(9))])?,
+        Some(true)
+    );
+    Ok(())
+}
+
+#[test]
+fn generation_aware_removal_hides_run_layers_and_keeps_reinsert_visible() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let (_segment_mgr, manager, seg) = setup_run_test(&dir)?;
+    let flush_count = UNIQUE_INDEX_RUN_FLUSH_MIN_ENTRIES as i64;
+    let run_entries = real_locations(&seg, 1_000..1_000 + flush_count);
+    assert!(manager.append_unique_index_entries("db", "t", "uk", run_entries)?);
+    assert!(flush_run_for_test(&manager, "db", "t", "uk")?);
+
+    let removed_key = vec![ScalarValue::Int64(Some(1_000))];
+    assert!(manager.remove_unique_index_keys("db", "t", "uk", &[removed_key.clone()])?);
+    assert_eq!(
+        manager.unique_key_exists("db", "t", "uk", &removed_key)?,
+        Some(false),
+        "removing a run key must hide it"
+    );
+    assert_eq!(
+        manager.unique_key_exists("db", "t", "uk", &[ScalarValue::Int64(Some(1_001))])?,
+        Some(true),
+        "sibling run keys must stay visible"
+    );
+
+    // A later placeholder reinsert is newer than the layer removal.
+    assert!(manager.append_unique_index_entries(
+        "db",
+        "t",
+        "uk",
+        vec![UniqueIndexEntry {
+            key: removed_key.clone(),
+            location: UniqueRowLocation {
+                segment_path: String::new(),
+                row_id: 0,
+            },
+        }]
+    )?);
+    assert_eq!(
+        manager.unique_key_exists("db", "t", "uk", &removed_key)?,
+        Some(true)
+    );
+
+    drop(manager);
+    let restarted_mgr = Arc::new(SegmentManager::new(dir.path())?);
+    let restarted = IndexManager::new_with_data_dir(
+        Arc::clone(&restarted_mgr),
+        dir.path().to_path_buf(),
+    );
+    assert_eq!(
+        restarted.unique_key_exists("db", "t", "uk", &removed_key)?,
+        Some(true),
+        "replayed removal generation must not hide the later reinsert"
+    );
+    let reloaded = restarted.load_unique_index_state("db", "t", "uk")?.unwrap();
+    assert_eq!(
+        reloaded
+            .delta
+            .read()
+            .unwrap()
+            .removed_generations
+            .get(&encode_unique_key(&removed_key)?)
+            .copied(),
+        Some(1)
+    );
+    Ok(())
+}
+
+#[test]
+fn compaction_merges_run_layers_and_keeps_concurrent_suffix_run() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let (_segment_mgr, manager, seg) = setup_run_test(&dir)?;
+    let flush_count = UNIQUE_INDEX_RUN_FLUSH_MIN_ENTRIES as i64;
+
+    let run1 = real_locations(&seg, 1_000..1_000 + flush_count);
+    assert!(manager.append_unique_index_entries("db", "t", "uk", run1)?);
+    assert!(flush_run_for_test(&manager, "db", "t", "uk")?);
+    let run2 = real_locations(&seg, 100_000..100_000 + flush_count);
+    assert!(manager.append_unique_index_entries("db", "t", "uk", run2)?);
+    assert!(flush_run_for_test(&manager, "db", "t", "uk")?);
+
+    let state = manager.load_unique_index_state("db", "t", "uk")?.unwrap();
+    assert_eq!(state.runs_snapshot().len(), 2);
+    let job = UniqueIndexCompactionJob::new(&manager, "db", "t", "uk", &state);
+    let snapshot = job.snapshot()?.unwrap();
+
+    // A third run lands while the merge is building: publish must preserve it.
+    let run3 = real_locations(&seg, 200_000..200_000 + flush_count);
+    assert!(manager.append_unique_index_entries("db", "t", "uk", run3)?);
+    assert!(flush_run_for_test(&manager, "db", "t", "uk")?);
+
+    let tmp = job.build_compacted_base(&snapshot)?;
+    assert!(job.publish(snapshot.delta_bytes.len(), &tmp)?);
+
+    let published = manager.load_unique_index_state("db", "t", "uk")?.unwrap();
+    assert_eq!(published.base.entry_count, 10 + 2 * flush_count as usize);
+    let kept = published.runs_snapshot();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].seq, 3);
+    for value in [5, 1_000, 100_000, 200_000] {
+        assert_eq!(
+            manager.unique_key_exists("db", "t", "uk", &[ScalarValue::Int64(Some(value))])?,
+            Some(true),
+            "key {value} must survive compaction with a suffix run"
+        );
+    }
+    let dir_path = manager.unique_index_dir("db", "t");
+    let run_files = unique_index_run_files(&dir_path, "uk")?;
+    assert_eq!(run_files.len(), 1);
+    assert_eq!(run_files[0].0, 3);
+    Ok(())
+}

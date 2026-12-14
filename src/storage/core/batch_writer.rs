@@ -1447,6 +1447,11 @@ impl BatchWriter {
         // (ROLLBACK cannot retract them), and a deferred-DML pin must keep
         // its positions stable until that transaction COMMITs. A full
         // transactional memtable simply stays Pending until its COMMIT.
+        if crate::storage::statement_commit::other_thread_scope_active_for_table(
+            &segment_mgr.table_dir(db, table),
+        ) {
+            return true;
+        }
         let full = memtable_mgr
             .get_flushable_by_table(db, table)
             .into_iter()
@@ -1478,6 +1483,10 @@ impl BatchWriter {
     ) -> Result<()> {
         let flushable = memtable_mgr.get_flushable();
         for group in Self::group_memtables_for_flush(flushable) {
+            let table_dir = segment_mgr.table_dir(group[0].db(), group[0].table());
+            if crate::storage::statement_commit::other_thread_scope_active_for_table(&table_dir) {
+                continue;
+            }
             Self::flush_memtable_group(segment_mgr, &group, false, tail_committer, flush_gate)?;
         }
         memtable_mgr.remove_flushed();
@@ -1500,6 +1509,9 @@ impl BatchWriter {
         let mut flushed_tables = 0usize;
         for (db, table) in tables {
             let table_dir = segment_mgr.table_dir(&db, &table);
+            if crate::storage::statement_commit::other_thread_scope_active_for_table(&table_dir) {
+                continue;
+            }
             let file_count =
                 crate::storage::core::durable_tail::flushable_generation_file_count(&table_dir)?;
             if file_count < max_files_per_table {
@@ -1680,6 +1692,10 @@ impl BatchWriter {
         // memtables — the shared flush eligibility contract.
         let mts = memtable_mgr.get_all_pending();
         for group in Self::group_memtables_for_flush(mts) {
+            let table_dir = segment_mgr.table_dir(group[0].db(), group[0].table());
+            if crate::storage::statement_commit::other_thread_scope_active_for_table(&table_dir) {
+                continue;
+            }
             Self::flush_memtable_group(segment_mgr, &group, false, tail_committer, flush_gate)?;
         }
         memtable_mgr.remove_flushed();

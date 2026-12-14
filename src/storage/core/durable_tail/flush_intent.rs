@@ -62,6 +62,7 @@ pub fn finish_flush_batch(table_dir: &Path, intents: Vec<FlushIntent>) -> Result
     if intents.is_empty() {
         return Ok(());
     }
+    crate::storage::statement_commit::barrier_table(table_dir)?;
     let tail_dir = table_dir.join(TAIL_DIR);
     if !tail_dir.exists() {
         return Ok(());

@@ -8,6 +8,166 @@ use super::*;
 pub(super) static LOCATION_REBUILDS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Rows per physical row batch for a large INSERT/REPLACE statement. Each
+/// slice goes through the normal constraint/index/memtable pipeline, while
+/// the whole statement still commits atomically through one transaction.
+pub(crate) const INSERT_BATCH_SLICE_ROWS: usize = 65_536;
+
+/// Drives a multi-slice INSERT as one statement: auto-commit statements stage
+/// every slice in a private transaction and flip it visible once at the end;
+/// explicit transactions reuse the session transaction. The table's
+/// constraint stripe is held across all slices so cross-slice duplicate keys
+/// and concurrent writers observe a single statement boundary.
+pub(crate) struct InsertStatementRunner<'a> {
+    engine: &'a Engine,
+    db: String,
+    table: String,
+    table_meta: std::sync::Arc<crate::storage::catalog::schema::TableMeta>,
+    schema: Schema,
+    missing_auto_inc: Vec<usize>,
+    effective_txn_id: u64,
+    internal_txn_id: Option<u64>,
+    bulk_import_mode: bool,
+    catalog_per_slice: bool,
+    rows_affected: u64,
+    constraint_guard: Option<std::sync::MutexGuard<'static, ()>>,
+    finished: bool,
+}
+
+impl<'a> InsertStatementRunner<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        engine: &'a Engine,
+        db: &str,
+        table: &str,
+        table_meta: std::sync::Arc<crate::storage::catalog::schema::TableMeta>,
+        schema: Schema,
+        txn_id: u64,
+        bulk_import_mode: bool,
+        missing_auto_inc: Vec<usize>,
+    ) -> Result<Self> {
+        let internal_txn_id =
+            (txn_id == 0 && !bulk_import_mode).then(|| engine.alloc_txn_id());
+        let effective_txn_id = internal_txn_id.unwrap_or(txn_id);
+        let needs_constraint_lock = {
+            let primary_indices = primary_key_indices(&schema);
+            !primary_indices.is_empty()
+                || !unique_constraints(&table_meta, &schema)?.is_empty()
+        };
+        let constraint_guard = if needs_constraint_lock {
+            Some(acquire_constraint_insert_lock(db, table)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            engine,
+            db: db.to_string(),
+            table: table.to_string(),
+            table_meta,
+            schema,
+            missing_auto_inc,
+            effective_txn_id,
+            internal_txn_id,
+            bulk_import_mode,
+            catalog_per_slice: txn_id > 0,
+            rows_affected: 0,
+            constraint_guard,
+            finished: false,
+        })
+    }
+
+    pub(crate) fn execute_slice(&mut self, batch: RecordBatch) -> Result<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let result = exec_materialized_insert_batch(
+            self.engine,
+            &self.db,
+            &self.table,
+            &self.table_meta,
+            self.schema.clone(),
+            batch,
+            self.effective_txn_id,
+            self.bulk_import_mode,
+            false,
+            true,
+            false,
+            self.missing_auto_inc.clone(),
+            true,
+            self.catalog_per_slice,
+        )?;
+        if let ExecResult::Ok { rows_affected } = result {
+            self.rows_affected += rows_affected;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<u64> {
+        if let Some(txn_id) = self.internal_txn_id {
+            if let Err(first_error) = self.engine.batch_writer().commit_txn(txn_id) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                if let Err(retry_error) = self.engine.batch_writer().redrive_commit_durability() {
+                    tracing::error!(
+                        txn_id,
+                        first_error = %first_error,
+                        retry_error = %retry_error,
+                        "INSERT commit durable-tail wait failed and durability redrive failed; statement fate ambiguous"
+                    );
+                    self.engine
+                        .index_manager()
+                        .forget_txn_published_entries(txn_id);
+                    let _ = self.engine.txn_mutations().remove(txn_id);
+                    self.finished = true;
+                    return Err(TaibaiError::Storage(format!(
+                        "INSERT applied but the durable-tail wait failed twice ({retry_error}); \
+                         the statement's rows are visible and ROLLBACK cannot undo them — \
+                         verify the data with SELECT"
+                    )));
+                }
+            }
+            self.engine
+                .index_manager()
+                .forget_txn_published_entries(txn_id);
+            let _ = self.engine.txn_mutations().remove(txn_id);
+        }
+        self.finished = true;
+        if !self.catalog_per_slice && self.rows_affected > 0 {
+            self.engine.record_inserted_rows(
+                &self.db,
+                &self.table,
+                self.rows_affected as i64,
+                false,
+                !self.bulk_import_mode,
+            )?;
+        }
+        let _ = &self.constraint_guard;
+        Ok(self.rows_affected)
+    }
+}
+
+impl Drop for InsertStatementRunner<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Some(txn_id) = self.internal_txn_id {
+            if let Err(error) = self.engine.batch_writer().rollback_txn(txn_id) {
+                tracing::warn!(
+                    db = %self.db,
+                    table = %self.table,
+                    txn_id,
+                    error = %error,
+                    "multi-slice INSERT rollback failed; staged rows may linger invisibly"
+                );
+            }
+            self.engine
+                .index_manager()
+                .discard_txn_published_entries_at_rollback(txn_id);
+            let _ = self.engine.txn_mutations().remove(txn_id);
+        }
+    }
+}
+
 /// The single condition under which an INSERT's rows are mirrored into the
 /// hot store at statement time: auto-commit regular-path writes only.
 /// Transactional rows are mirrored at COMMIT (or accounted as unfed), and
@@ -35,16 +195,6 @@ pub fn exec_replace(
         return Err(TaibaiError::Sql(
             "REPLACE is not supported inside an explicit transaction".to_string(),
         ));
-    }
-
-    // Same pin-exclusion as auto-commit DELETE/UPDATE: REPLACE physically
-    // removes conflicting memtable rows (shifting positions), which would
-    // make an open transaction's COMMIT delete the wrong rows.
-    if engine.txn_mutations().table_has_pins(db, table) {
-        return Err(TaibaiError::ResourceBusy(format!(
-            "table '{}.{}' is pinned by an open transaction; retry after it commits or rolls back",
-            db, table
-        )));
     }
 
     profile.phase("constraint_wait");
@@ -170,11 +320,8 @@ pub fn exec_replace(
     profile.phase("table_wait");
     let replace_body = || {
         profile.table_acquired();
-        // In-lock re-check (the check at the fn top races a
-        // transaction registering its pin under this same lock):
-        // REPLACE shifts memtable positions, which would make that
-        // transaction's COMMIT delete the wrong rows.
-        crate::sql::execution::txn_dml::refuse_auto_commit_dml_while_pinned(engine, db, table)?;
+        // Conflict rows are logically masked, never physically compacted:
+        // pinned memtable positions stay valid across REPLACE.
         let conflict_locations = ensure_replace_location_indexes(
             engine,
             db,
@@ -501,25 +648,47 @@ fn exec_insert_inner(
     bulk_import_mode: bool,
     lock_unique_constraints: bool,
 ) -> Result<ExecResult> {
-    let materialized =
-        materialize_insert_values(engine, db, table, columns, values, timezone_offset_hours)?;
+    if values.len() <= INSERT_BATCH_SLICE_ROWS {
+        let materialized =
+            materialize_insert_values(engine, db, table, columns, values, timezone_offset_hours)?;
+        return exec_materialized_insert_batch(
+            engine,
+            db,
+            table,
+            &materialized.table_meta,
+            materialized.schema,
+            materialized.batch,
+            txn_id,
+            bulk_import_mode,
+            lock_unique_constraints,
+            true,
+            false,
+            materialized.missing_auto_inc,
+            true,
+            true,
+        );
+    }
 
-    exec_materialized_insert_batch(
+    let plan = plan_insert_values(engine, db, table, columns, values)?;
+    let mut runner = InsertStatementRunner::new(
         engine,
         db,
         table,
-        &materialized.table_meta,
-        materialized.schema,
-        materialized.batch,
+        plan.table_meta.clone(),
+        plan.schema.clone(),
         txn_id,
         bulk_import_mode,
-        lock_unique_constraints,
-        true,
-        false,
-        materialized.missing_auto_inc,
-        true,
-        true,
-    )
+        plan.missing_auto_inc.clone(),
+    )?;
+    for chunk in values.chunks(INSERT_BATCH_SLICE_ROWS) {
+        let batch =
+            materialize_insert_slice(engine, db, table, &plan, chunk, timezone_offset_hours)?;
+        runner.execute_slice(batch)?;
+    }
+    let rows = runner.finish()?;
+    Ok(ExecResult::Ok {
+        rows_affected: rows,
+    })
 }
 
 pub(crate) struct InsertSelectPlan {
@@ -620,9 +789,48 @@ pub(crate) fn exec_insert_select_batch(
     bulk_import_mode: bool,
     timezone_offset_hours: i32,
 ) -> Result<ExecResult> {
+    let batch = materialize_insert_select_batch(
+        engine,
+        db,
+        table,
+        target_schema,
+        provided_by_col,
+        missing_auto_inc,
+        source_batch,
+        timezone_offset_hours,
+    )?;
+    exec_materialized_insert_batch(
+        engine,
+        db,
+        table,
+        table_meta,
+        target_schema.clone(),
+        batch,
+        txn_id,
+        bulk_import_mode,
+        true,
+        true,
+        false,
+        missing_auto_inc.to_vec(),
+        true,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_insert_select_batch(
+    engine: &Engine,
+    db: &str,
+    table: &str,
+    target_schema: &Schema,
+    provided_by_col: &[Option<usize>],
+    missing_auto_inc: &[usize],
+    source_batch: RecordBatch,
+    timezone_offset_hours: i32,
+) -> Result<RecordBatch> {
     let num_rows = source_batch.num_rows();
     if num_rows == 0 {
-        return Ok(ExecResult::Ok { rows_affected: 0 });
+        return Ok(RecordBatch::with_capacity(target_schema.clone(), 0));
     }
     let auto_inc_counter = if !missing_auto_inc.is_empty() {
         engine.auto_increment_manager().get(db, table)
@@ -668,33 +876,125 @@ pub(crate) fn exec_insert_select_batch(
             columns.push(col);
         }
     }
-    let batch = RecordBatch::try_new(target_schema.clone(), columns)?;
-    exec_materialized_insert_batch(
+    RecordBatch::try_new(target_schema.clone(), columns)
+}
+
+fn slice_record_batch(batch: &RecordBatch, start: usize, end: usize) -> Result<RecordBatch> {
+    let columns = batch
+        .columns
+        .iter()
+        .map(|column| column.slice_fast(start, end))
+        .collect();
+    RecordBatch::try_new(batch.schema.clone(), columns)
+}
+
+/// Execute every source batch of one INSERT ... SELECT statement. Large source
+/// batches are split into fixed-size row slices; all slices still commit as
+/// one statement through a private transaction for auto-commit statements.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exec_insert_select_statement(
+    engine: &Engine,
+    db: &str,
+    table: &str,
+    table_meta: &std::sync::Arc<crate::storage::catalog::schema::TableMeta>,
+    target_schema: &Schema,
+    provided_by_col: &[Option<usize>],
+    missing_auto_inc: &[usize],
+    batches: Vec<RecordBatch>,
+    txn_id: u64,
+    bulk_import_mode: bool,
+    timezone_offset_hours: i32,
+) -> Result<ExecResult> {
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if total_rows == 0 {
+        return Ok(ExecResult::Ok { rows_affected: 0 });
+    }
+    if total_rows <= INSERT_BATCH_SLICE_ROWS && batches.len() == 1 {
+        let batch = batches.into_iter().next().unwrap();
+        return exec_insert_select_batch(
+            engine,
+            db,
+            table,
+            table_meta,
+            target_schema,
+            provided_by_col,
+            missing_auto_inc,
+            batch,
+            txn_id,
+            bulk_import_mode,
+            timezone_offset_hours,
+        );
+    }
+
+    let mut runner = InsertStatementRunner::new(
         engine,
         db,
         table,
-        table_meta,
+        table_meta.clone(),
         target_schema.clone(),
-        batch,
         txn_id,
         bulk_import_mode,
-        true,
-        true,
-        false,
         missing_auto_inc.to_vec(),
-        true,
-        true,
-    )
+    )?;
+    for source_batch in batches {
+        let row_count = source_batch.num_rows();
+        if row_count == 0 {
+            continue;
+        }
+        if row_count <= INSERT_BATCH_SLICE_ROWS {
+            let target_batch = materialize_insert_select_batch(
+                engine,
+                db,
+                table,
+                target_schema,
+                provided_by_col,
+                missing_auto_inc,
+                source_batch,
+                timezone_offset_hours,
+            )?;
+            runner.execute_slice(target_batch)?;
+            continue;
+        }
+        let mut start = 0usize;
+        while start < row_count {
+            let end = (start + INSERT_BATCH_SLICE_ROWS).min(row_count);
+            let chunk = slice_record_batch(&source_batch, start, end)?;
+            let target_batch = materialize_insert_select_batch(
+                engine,
+                db,
+                table,
+                target_schema,
+                provided_by_col,
+                missing_auto_inc,
+                chunk,
+                timezone_offset_hours,
+            )?;
+            runner.execute_slice(target_batch)?;
+            start = end;
+        }
+    }
+    let rows = runner.finish()?;
+    Ok(ExecResult::Ok {
+        rows_affected: rows,
+    })
 }
 
-pub(super) fn materialize_insert_values(
+pub(super) struct InsertValuesPlan {
+    table_meta: std::sync::Arc<crate::storage::catalog::schema::TableMeta>,
+    schema: Schema,
+    provided_by_col: Vec<Option<usize>>,
+    missing_auto_inc: Vec<usize>,
+    is_missing_auto_inc: Vec<bool>,
+    auto_inc_counter: Option<Arc<AutoIncrementCounter>>,
+}
+
+pub(super) fn plan_insert_values(
     engine: &Engine,
     db: &str,
     table: &str,
     columns: &[String],
     values: &[Vec<Expr>],
-    timezone_offset_hours: i32,
-) -> Result<MaterializedInsert> {
+) -> Result<InsertValuesPlan> {
     let catalogs = engine.catalogs().read().unwrap();
     let catalog = catalogs
         .get(db)
@@ -754,11 +1054,35 @@ pub(super) fn materialize_insert_values(
     // huge) row loop — the fast path already released before this point.
     drop(catalogs);
 
+    Ok(InsertValuesPlan {
+        table_meta,
+        schema,
+        provided_by_col,
+        missing_auto_inc,
+        is_missing_auto_inc,
+        auto_inc_counter,
+    })
+}
+
+pub(super) fn materialize_insert_slice(
+    engine: &Engine,
+    db: &str,
+    table: &str,
+    plan: &InsertValuesPlan,
+    values: &[Vec<Expr>],
+    timezone_offset_hours: i32,
+) -> Result<RecordBatch> {
+    let schema = &plan.schema;
     let mut batch = RecordBatch::with_capacity(schema.clone(), values.len());
 
-    if can_direct_materialize(&schema, &provided_by_col, &is_missing_auto_inc, values) {
+    if can_direct_materialize(
+        schema,
+        &plan.provided_by_col,
+        &plan.is_missing_auto_inc,
+        values,
+    ) {
         for row in values {
-            for (col_idx, provided) in provided_by_col.iter().enumerate() {
+            for (col_idx, provided) in plan.provided_by_col.iter().enumerate() {
                 let val_idx = provided.unwrap();
                 let column = &schema.columns[col_idx];
                 push_literal_fast(
@@ -778,10 +1102,10 @@ pub(super) fn materialize_insert_values(
                 engine,
                 db,
                 table,
-                &auto_inc_counter,
+                &plan.auto_inc_counter,
                 &mut batch,
-                &schema,
-                &provided_by_col,
+                schema,
+                &plan.provided_by_col,
                 timezone_offset_hours,
                 |col_idx, value_idx| {
                     if is_default_value_expr(&row[value_idx]) {
@@ -789,8 +1113,8 @@ pub(super) fn materialize_insert_values(
                             engine,
                             db,
                             table,
-                            &auto_inc_counter,
-                            &schema,
+                            &plan.auto_inc_counter,
+                            schema,
                             col_idx,
                             timezone_offset_hours,
                         )
@@ -807,11 +1131,25 @@ pub(super) fn materialize_insert_values(
         }
     }
 
+    Ok(batch)
+}
+
+pub(super) fn materialize_insert_values(
+    engine: &Engine,
+    db: &str,
+    table: &str,
+    columns: &[String],
+    values: &[Vec<Expr>],
+    timezone_offset_hours: i32,
+) -> Result<MaterializedInsert> {
+    let plan = plan_insert_values(engine, db, table, columns, values)?;
+    let batch =
+        materialize_insert_slice(engine, db, table, &plan, values, timezone_offset_hours)?;
     Ok(MaterializedInsert {
-        table_meta,
-        schema,
+        table_meta: plan.table_meta,
+        schema: plan.schema,
         batch,
-        missing_auto_inc,
+        missing_auto_inc: plan.missing_auto_inc,
     })
 }
 

@@ -20,6 +20,7 @@ use super::generations::*;
 pub(super) const TAIL_DIR: &str = "memtable_tail";
 
 pub fn persist(table_dir: &Path, id: Uuid, partition_key: &str, batch: &RecordBatch) -> Result<()> {
+    crate::storage::statement_commit::flush_active()?;
     let tail_dir = table_dir.join(TAIL_DIR);
     fs::create_dir_all(&tail_dir)?;
     let sequence = next_sequence();
@@ -36,6 +37,7 @@ pub fn persist(table_dir: &Path, id: Uuid, partition_key: &str, batch: &RecordBa
     // row of this memtable would vanish on recovery. Failure to fsync a
     // directory (not supported everywhere) degrades to the previous
     // behavior rather than failing the write.
+    crate::storage::statement_commit::barrier_table(table_dir)?;
     sync_dir_best_effort(&tail_dir);
     remove_other_generations(&tail_dir, id, &final_path)?;
     Ok(())
@@ -93,6 +95,35 @@ pub fn append(table_dir: &Path, id: Uuid, partition_key: &str, delta: &RecordBat
     Ok(())
 }
 
+/// Plan the target tail path and initial bytes for a statement-scoped tail
+/// append finished at statement-commit time. Existing live tail generations
+/// are appended to; otherwise a fresh generation (header + frames) is planned
+/// and materialized after the statement commit log fsync.
+pub(crate) fn plan_statement_tail_append(
+    table_dir: &Path,
+    id: Uuid,
+    partition_key: &str,
+    frames: &[u8],
+) -> Result<(PathBuf, u64, Vec<u8>)> {
+    let tail_dir = table_dir.join(TAIL_DIR);
+    if let Some(path) = newest_live_tail_path(&tail_dir, id)? {
+        if read_tail_log_version(&path)?.is_some()
+            && read_tail_log_partition_key(&path)?.as_deref() == Some(partition_key)
+        {
+            let offset = fs::metadata(&path)?.len();
+            return Ok((path, offset, frames.to_vec()));
+        }
+        return Err(TaibaiError::Storage(
+            "unsupported durable tail version".into(),
+        ));
+    }
+    let sequence = next_sequence();
+    let final_path = tail_dir.join(format!("{}.{}.tail", id.simple(), sequence));
+    let mut bytes = encode_tail_log_header(partition_key);
+    bytes.extend_from_slice(frames);
+    Ok((final_path, 0, bytes))
+}
+
 /// True when no sidecars pend above the memtable's live tail. A spill (which
 /// hands the memtable a lazily-materialized view of the RAW tail file) must
 /// not run while sidecars pend: `ensure_resident` decodes only the tail, so
@@ -130,6 +161,7 @@ pub fn tail_is_plain(table_dir: &Path, id: Uuid) -> Result<bool> {
 /// Persist a tombstone before removing a tail. Keeping the tombstone makes a
 /// failed cleanup fail closed: an older tail cannot be resurrected on restart.
 pub fn clear(table_dir: &Path, id: Uuid) -> Result<()> {
+    crate::storage::statement_commit::flush_active()?;
     let tail_dir = table_dir.join(TAIL_DIR);
     if !tail_dir.exists() {
         return Ok(());
@@ -137,6 +169,7 @@ pub fn clear(table_dir: &Path, id: Uuid) -> Result<()> {
     let sequence = next_sequence();
     let marker = tail_dir.join(format!("{}.{}.clear", id.simple(), sequence));
     write_new_synced(&marker, &TAIL_MAGIC.to_le_bytes())?;
+    crate::storage::statement_commit::barrier_table(table_dir)?;
     // Make the marker's directory entry durable before the tails it
     // tombstones are removed (same ordering rule as `persist`).
     sync_dir_best_effort(&tail_dir);

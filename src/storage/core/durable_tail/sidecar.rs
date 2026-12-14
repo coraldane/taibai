@@ -191,6 +191,11 @@ pub(super) fn delete_rows_impl(
     let tmp_path = tail_dir.join(format!(".{}.{}.del.tmp", id.simple(), sequence));
     let final_path = tail_dir.join(format!("{}.{}.del", id.simple(), sequence));
     let payload = encode_delete_positions(&positions);
+    if !replication_primary()
+        && crate::storage::statement_commit::stage_new_file_if_active(&final_path, &payload)?
+    {
+        return Ok(true);
+    }
     write_new_synced(&tmp_path, &payload)?;
     fs::rename(&tmp_path, &final_path)?;
     // The sidecar must be durable before the statement acks the delete;
@@ -302,8 +307,15 @@ pub(super) fn write_guard(
         return Ok(());
     }
     let final_path = guard_path(tail_dir, id, sequence);
+    crate::storage::statement_commit::cancel_deferred_remove(&final_path);
+    let payload = encode_guard(watermark);
+    if !replication_primary()
+        && crate::storage::statement_commit::stage_new_file_if_active(&final_path, &payload)?
+    {
+        return Ok(());
+    }
     let tmp_path = tail_dir.join(format!(".{}.{}.guard.tmp", id.simple(), sequence));
-    write_new_synced(&tmp_path, &encode_guard(watermark))?;
+    write_new_synced(&tmp_path, &payload)?;
     fs::rename(&tmp_path, &final_path)?;
     sync_dir_best_effort(tail_dir);
     Ok(())
@@ -344,16 +356,51 @@ pub(super) fn sweep_orphan_guards(tail_dir: &Path) {
 }
 
 /// Remove every statement guard of `id`: the caller's images are durable, so
-/// the guarded sidecars are unconditionally correct now. Best-effort — a
-/// leftover guard is judged (and removed) by the next recovery.
+/// the guarded sidecars are unconditionally correct now. Inside a statement
+/// scope the removal is deferred until the statement commit log has fsynced
+/// — the tail frames may still be staged in memory, and deleting the guard
+/// before they are durable would let a crash keep an unguarded delete whose
+/// replacement rows were lost. Best-effort — a leftover guard is judged (and
+/// removed) by the next recovery.
 pub fn clear_statement_guards(table_dir: &Path, id: Uuid) {
+    cancel_staged_guards(table_dir, id);
+    let Ok(entries) = fs::read_dir(table_dir.join(TAIL_DIR)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if parse_guard_path(&path).is_some_and(|(guard_id, _)| guard_id == id)
+            && !crate::storage::statement_commit::defer_remove_file(&path)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Immediate variant for rollback/failure paths whose restored tail snapshot
+/// has already been persisted and synced: the guard must not linger in the
+/// registry or gate the memtable's flush.
+pub fn clear_statement_guards_immediate(table_dir: &Path, id: Uuid) {
+    cancel_staged_guards(table_dir, id);
     let Ok(entries) = fs::read_dir(table_dir.join(TAIL_DIR)) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if parse_guard_path(&path).is_some_and(|(guard_id, _)| guard_id == id) {
+            crate::storage::statement_commit::cancel_deferred_remove(&path);
             let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// A guard staged in the current statement scope is not on disk yet, so the
+/// directory scan above cannot find it; cancel its staged write so it is
+/// never materialized by the commit.
+fn cancel_staged_guards(table_dir: &Path, id: Uuid) {
+    for path in crate::storage::statement_commit::staged_file_paths(table_dir) {
+        if parse_guard_path(&path).is_some_and(|(guard_id, _)| guard_id == id) {
+            crate::storage::statement_commit::cancel_staged_file(&path);
         }
     }
 }
@@ -420,6 +467,11 @@ pub fn update_rows(
     let tmp_path = tail_dir.join(format!(".{}.{}.upd.tmp", id.simple(), sequence));
     let final_path = tail_dir.join(format!("{}.{}.upd", id.simple(), sequence));
     let payload = encode_update_set(&set)?;
+    if !replication_primary()
+        && crate::storage::statement_commit::stage_new_file_if_active(&final_path, &payload)?
+    {
+        return Ok(true);
+    }
     write_new_synced(&tmp_path, &payload)?;
     fs::rename(&tmp_path, &final_path)?;
     // The sidecar must be durable before the statement acks the UPDATE;

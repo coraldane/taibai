@@ -921,6 +921,59 @@ fn update_sidecar_round_trips_through_recovery() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn scoped_update_sidecar_lands_only_on_commit() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
+    let id = Uuid::new_v4();
+    persist(temp.path(), id, "", &test_batch(&schema, &[1, 2, 3])?)?;
+    let tail_dir = temp.path().join("memtable_tail");
+    let upd_count = || -> usize {
+        fs::read_dir(&tail_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| name.ends_with(".upd"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+
+    let scope = crate::storage::statement_commit::begin(temp.path());
+    assert!(update_rows(
+        temp.path(),
+        id,
+        &[1],
+        &[(0, ScalarValue::Int64(Some(99)))]
+    )?);
+    assert_eq!(upd_count(), 0, "staged until commit");
+    scope.commit()?;
+    assert_eq!(upd_count(), 1);
+
+    let recovered = recover(temp.path(), &schema)?;
+    let target = recovered.iter().find(|entry| entry.id == id).unwrap();
+    assert_eq!(
+        target.batch.scalar(1, 0),
+        Some(ScalarValue::Int64(Some(99)))
+    );
+
+    let scope = crate::storage::statement_commit::begin(temp.path());
+    assert!(update_rows(
+        temp.path(),
+        id,
+        &[0],
+        &[(0, ScalarValue::Int64(Some(7)))]
+    )?);
+    scope.abort();
+    assert_eq!(upd_count(), 1, "aborted update sidecar never lands");
+    Ok(())
+}
+
 /// UPDATE never changes row count or order, and a later INSERT appends below
 /// the sidecar's coordinate space: appended rows must keep their own values.
 #[test]
@@ -1466,6 +1519,105 @@ fn cleared_guard_makes_sidecar_unconditional() -> Result<()> {
 
     let recovered = recover(temp.path(), &schema)?;
     assert_eq!(recovered[0].batch.num_rows(), 2, "the acked delete applies");
+    Ok(())
+}
+
+/// Inside an auto-commit statement scope the sidecar and guard ride the
+/// statement commit log: nothing hits the directory until commit, clearing
+/// the guard is deferred until after the log fsync, and abort leaves no
+/// trace. A guard staged and then cancelled is never materialized either.
+#[test]
+fn scoped_sidecar_and_guard_commit_through_statement_log() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
+    let id = Uuid::new_v4();
+    persist(temp.path(), id, "", &test_batch(&schema, &[1, 2, 3])?)?;
+    let images = Uuid::new_v4();
+    persist(temp.path(), images, "", &test_batch(&schema, &[10, 11])?)?;
+    let tail_dir = temp.path().join("memtable_tail");
+    let sidecar_files = |suffix: &str| -> usize {
+        fs::read_dir(&tail_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| name.ends_with(suffix))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+
+    let scope = crate::storage::statement_commit::begin(temp.path());
+    assert!(delete_rows_guarded(
+        temp.path(),
+        id,
+        &[0, 1],
+        &watermark_of(images, 2),
+    )?);
+    assert_eq!(sidecar_files(".del"), 0, "staged until commit");
+    assert_eq!(sidecar_files(".guard"), 0, "staged until commit");
+    scope.commit()?;
+    assert_eq!(sidecar_files(".del"), 1);
+    assert_eq!(sidecar_files(".guard"), 1, "guard persists until cleared");
+
+    let scope = crate::storage::statement_commit::begin(temp.path());
+    assert!(delete_rows_guarded(
+        temp.path(),
+        id,
+        &[0, 1],
+        &watermark_of(images, 2),
+    )?);
+    clear_statement_guards(temp.path(), id);
+    scope.commit()?;
+    assert_eq!(sidecar_files(".del"), 2);
+    assert_eq!(sidecar_files(".guard"), 0, "all guards of the id are cleared");
+
+    let scope = crate::storage::statement_commit::begin(temp.path());
+    assert!(delete_rows_guarded(
+        temp.path(),
+        id,
+        &[2],
+        &watermark_of(images, 2),
+    )?);
+    scope.abort();
+    assert_eq!(sidecar_files(".del"), 2, "aborted sidecar never lands");
+    assert_eq!(sidecar_files(".guard"), 0);
+    Ok(())
+}
+
+#[test]
+fn flushed_staged_guard_removal_is_deferred_to_commit() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
+    let id = Uuid::new_v4();
+    persist(temp.path(), id, "", &test_batch(&schema, &[1, 2, 3])?)?;
+    let images = Uuid::new_v4();
+    persist(temp.path(), images, "", &test_batch(&schema, &[10, 11])?)?;
+
+    let scope = crate::storage::statement_commit::begin(temp.path());
+    assert!(delete_rows_guarded(
+        temp.path(),
+        id,
+        &[0],
+        &watermark_of(images, 2),
+    )?);
+    crate::storage::statement_commit::flush_active()?;
+    assert!(memtable_has_statement_guard(temp.path(), id));
+    clear_statement_guards(temp.path(), id);
+    assert!(
+        memtable_has_statement_guard(temp.path(), id),
+        "guard removal waits for the statement commit log fsync"
+    );
+    scope.commit()?;
+    assert!(!memtable_has_statement_guard(temp.path(), id));
+
+    let recovered = recover(temp.path(), &schema)?;
+    let target = recovered.iter().find(|entry| entry.id == id).unwrap();
+    assert_eq!(target.batch.num_rows(), 2);
     Ok(())
 }
 

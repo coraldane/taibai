@@ -1,13 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 use super::codec::{
     decode_unique_index_delta, encode_unique_key, UniqueIndexBaseWriter, UniqueIndexDeltaRecord,
     UNIQUE_INDEX_BLOCK_SIZE,
 };
 use super::types::{
-    UniqueIndexBase, UniqueIndexBlock, UniqueIndexData, UniqueIndexState, UniqueRowLocation,
+    UniqueIndexBase, UniqueIndexBlock, UniqueIndexBlockEntries, UniqueIndexData, UniqueIndexRun,
+    UniqueIndexState, UniqueRowLocation,
 };
 use crate::common::error::Result;
 use crate::storage::segment_manager::SegmentManager;
@@ -34,6 +36,7 @@ pub(super) struct ReplayedDelta {
     pub(super) placeholder_retired: HashSet<Vec<u8>>,
 }
 
+#[cfg(test)]
 pub(super) fn replay_unique_index_delta(
     delta_bytes: &[u8],
     removed_keys: HashSet<Vec<u8>>,
@@ -41,6 +44,25 @@ pub(super) fn replay_unique_index_delta(
     retired_paths: HashSet<String>,
     placeholder_retired: HashSet<Vec<u8>>,
 ) -> Result<ReplayedDelta> {
+    replay_unique_index_delta_with_generations(
+        delta_bytes,
+        removed_keys,
+        HashMap::new(),
+        tombstones,
+        retired_paths,
+        placeholder_retired,
+    )
+    .map(|(replayed, _)| replayed)
+}
+
+pub(super) fn replay_unique_index_delta_with_generations(
+    delta_bytes: &[u8],
+    removed_keys: HashSet<Vec<u8>>,
+    mut removed_generations: HashMap<Vec<u8>, u64>,
+    tombstones: HashSet<UniqueRowLocation>,
+    retired_paths: HashSet<String>,
+    placeholder_retired: HashSet<Vec<u8>>,
+) -> Result<(ReplayedDelta, HashMap<Vec<u8>, u64>)> {
     let mut additions: HashMap<Vec<u8>, Vec<UniqueRowLocation>> = HashMap::new();
     let mut removed_keys = removed_keys;
     let mut tombstones = tombstones;
@@ -67,6 +89,12 @@ pub(super) fn replay_unique_index_delta(
                     additions.remove(&encoded);
                     removed_keys.insert(encoded);
                 }
+                UniqueIndexDeltaRecord::RemovedKeyAt(encoded, generation) => {
+                    additions.remove(&encoded);
+                    removed_keys.insert(encoded.clone());
+                    let entry = removed_generations.entry(encoded).or_insert(0);
+                    *entry = (*entry).max(generation);
+                }
                 UniqueIndexDeltaRecord::RetiredPath(path) => {
                     retired_paths.insert(normalize_unique_segment_path(&path));
                 }
@@ -84,13 +112,16 @@ pub(super) fn replay_unique_index_delta(
             }
         }
     }
-    Ok(ReplayedDelta {
-        additions,
-        removed_keys,
-        tombstones,
-        retired_paths,
-        placeholder_retired,
-    })
+    Ok((
+        ReplayedDelta {
+            additions,
+            removed_keys,
+            tombstones,
+            retired_paths,
+            placeholder_retired,
+        },
+        removed_generations,
+    ))
 }
 
 /// Merge the (sorted, file-backed) base with the replayed delta into `writer`
@@ -100,9 +131,125 @@ pub(super) fn replay_unique_index_delta(
 /// materialization: ascending encoded key, base locations before delta
 /// additions within a key, one memtable placeholder per key, tombstoned
 /// locations dropped.
+#[cfg(test)]
 pub(super) fn stream_merge_unique_index_base<W: Write>(
     base: &UniqueIndexBase,
     replayed: ReplayedDelta,
+    writer: &mut UniqueIndexBaseWriter<W>,
+) -> Result<()> {
+    let removed_generations = HashMap::new();
+    stream_merge_unique_index_layers(base, &[], replayed, &removed_generations, writer)
+}
+
+struct LayerCursor<'a> {
+    generation: u64,
+    base: &'a UniqueIndexBase,
+    block_idx: usize,
+    block: Option<Arc<UniqueIndexBlockEntries>>,
+    entry_idx: usize,
+    pending: Option<(Vec<u8>, UniqueRowLocation)>,
+}
+
+impl<'a> LayerCursor<'a> {
+    fn new(generation: u64, base: &'a UniqueIndexBase) -> Self {
+        Self {
+            generation,
+            base,
+            block_idx: 0,
+            block: None,
+            entry_idx: 0,
+            pending: None,
+        }
+    }
+
+    fn pull(&mut self) -> Result<()> {
+        if self.pending.is_some() {
+            return Ok(());
+        }
+        loop {
+            if self.block_idx >= self.base.blocks.len() {
+                return Ok(());
+            }
+            if self.block.is_none() {
+                self.block = Some(self.base.block(self.block_idx)?);
+                self.entry_idx = 0;
+            }
+            let has_entry = {
+                let block = self.block.as_ref().unwrap();
+                if self.entry_idx < block.keys.len() {
+                    let key = block.keys[self.entry_idx].clone();
+                    let location = block.locations[self.entry_idx].clone();
+                    self.entry_idx += 1;
+                    self.pending = Some((key, location));
+                    true
+                } else {
+                    false
+                }
+            };
+            if has_entry {
+                return Ok(());
+            }
+            self.block_idx += 1;
+            self.block = None;
+        }
+    }
+
+    fn peek_key(&mut self) -> Result<Option<&[u8]>> {
+        self.pull()?;
+        Ok(self.pending.as_ref().map(|(key, _)| key.as_slice()))
+    }
+
+    fn take(&mut self) -> Option<(Vec<u8>, UniqueRowLocation)> {
+        self.pending.take()
+    }
+}
+
+fn layer_entry_hidden(
+    removed_keys: &HashSet<Vec<u8>>,
+    removed_generations: &HashMap<Vec<u8>, u64>,
+    key: &[u8],
+    generation: u64,
+) -> bool {
+    if let Some(removed_generation) = removed_generations.get(key) {
+        return generation <= *removed_generation;
+    }
+    generation == 0 && removed_keys.contains(key)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_unique_location<W: Write>(
+    writer: &mut UniqueIndexBaseWriter<W>,
+    key: &[u8],
+    location: &UniqueRowLocation,
+    tombstones: &UniqueTombstoneIndex,
+    retired_paths: &HashSet<String>,
+    placeholder_retired: &HashSet<Vec<u8>>,
+    placeholder_seen: &mut bool,
+) -> Result<()> {
+    if tombstones.contains(location) {
+        return Ok(());
+    }
+    if is_retired_path(retired_paths, &location.segment_path) {
+        return Ok(());
+    }
+    if location.segment_path.is_empty() {
+        if placeholder_retired.contains(key) || *placeholder_seen {
+            return Ok(());
+        }
+        *placeholder_seen = true;
+    }
+    writer.push_entry(key, location)
+}
+
+/// Merge the base (generation 0), immutable run layers, and the replayed
+/// delta into `writer` in ascending key order. Each layer is decoded one
+/// block at a time so merge memory stays bounded by the delta plus one block
+/// per layer.
+pub(super) fn stream_merge_unique_index_layers<W: Write>(
+    base: &UniqueIndexBase,
+    runs: &[UniqueIndexRun],
+    replayed: ReplayedDelta,
+    removed_generations: &HashMap<Vec<u8>, u64>,
     writer: &mut UniqueIndexBaseWriter<W>,
 ) -> Result<()> {
     let ReplayedDelta {
@@ -112,126 +259,79 @@ pub(super) fn stream_merge_unique_index_base<W: Write>(
         retired_paths,
         placeholder_retired,
     } = replayed;
-    // One index build for the whole merge: emit() probes tombstones once per
-    // candidate entry, which used to be a linear scan per entry.
     let tombstone_index = UniqueTombstoneIndex::build(&tombstones);
+    let mut cursors: Vec<LayerCursor> = Vec::with_capacity(1 + runs.len());
+    cursors.push(LayerCursor::new(0, base));
+    for run in runs {
+        cursors.push(LayerCursor::new(run.seq, run.base.as_ref()));
+    }
     let mut delta_keys: Vec<(Vec<u8>, Vec<UniqueRowLocation>)> = additions.into_iter().collect();
     delta_keys.sort_by(|left, right| left.0.cmp(&right.0));
     let mut delta_pos = 0usize;
-    let mut placeholder_seen: HashSet<Vec<u8>> = HashSet::new();
 
-    // Emit one location unless a tombstone kills it, its segment was retired,
-    // or a placeholder for the key was already written (placeholders collapse
-    // to one per key). Base placeholders of keys whose placeholder was
-    // retired by a refresh are dropped: their rows now live in segments.
-    #[allow(clippy::too_many_arguments)]
-    fn emit<W: Write>(
-        writer: &mut UniqueIndexBaseWriter<W>,
-        key: &[u8],
-        location: &UniqueRowLocation,
-        tombstones: &UniqueTombstoneIndex,
-        retired_paths: &HashSet<String>,
-        placeholder_retired: &HashSet<Vec<u8>>,
-        placeholder_seen: &mut HashSet<Vec<u8>>,
-    ) -> Result<()> {
-        if tombstones.contains(location) {
-            return Ok(());
-        }
-        if is_retired_path(retired_paths, &location.segment_path) {
-            return Ok(());
-        }
-        if location.segment_path.is_empty() {
-            if placeholder_retired.contains(key) || !placeholder_seen.insert(key.to_vec()) {
-                return Ok(());
+    loop {
+        let mut next_key: Option<Vec<u8>> = None;
+        for cursor in &mut cursors {
+            if let Some(key) = cursor.peek_key()? {
+                if next_key
+                    .as_deref()
+                    .is_none_or(|current| key < current)
+                {
+                    next_key = Some(key.to_vec());
+                }
             }
         }
-        writer.push_entry(key, location)
-    }
-
-    for block_idx in 0..base.blocks.len() {
-        let block = base.block(block_idx)?;
-        for entry_idx in 0..block.keys.len() {
-            let key = &block.keys[entry_idx];
-            // Delta-only keys that sort before this base key are emitted
-            // first so the output stays globally sorted.
-            while delta_pos < delta_keys.len()
-                && delta_keys[delta_pos].0.as_slice() < key.as_slice()
+        if delta_pos < delta_keys.len() {
+            let key = delta_keys[delta_pos].0.as_slice();
+            if next_key
+                .as_deref()
+                .is_none_or(|current| key < current)
             {
-                let (delta_key, delta_locations) = &delta_keys[delta_pos];
-                for location in delta_locations {
-                    emit(
-                        writer,
-                        delta_key,
-                        location,
-                        &tombstone_index,
-                        &retired_paths,
-                        &placeholder_retired,
-                        &mut placeholder_seen,
-                    )?;
-                }
-                delta_pos += 1;
-            }
-            let delta_key_is_current = delta_pos < delta_keys.len()
-                && delta_keys[delta_pos].0.as_slice() == key.as_slice();
-            if removed_keys.contains(key.as_slice()) {
-                // Base rows of a removed key die; surviving delta additions
-                // for the same key still merge in.
-                if delta_key_is_current {
-                    for location in &delta_keys[delta_pos].1 {
-                        emit(
-                            writer,
-                            key,
-                            location,
-                            &tombstone_index,
-                            &retired_paths,
-                            &placeholder_retired,
-                            &mut placeholder_seen,
-                        )?;
-                    }
-                    delta_pos += 1;
-                }
-                continue;
-            }
-            emit(
-                writer,
-                key,
-                &block.locations[entry_idx],
-                &tombstone_index,
-                &retired_paths,
-                &placeholder_retired,
-                &mut placeholder_seen,
-            )?;
-            if delta_key_is_current {
-                for location in &delta_keys[delta_pos].1 {
-                    emit(
-                        writer,
-                        key,
-                        location,
-                        &tombstone_index,
-                        &retired_paths,
-                        &placeholder_retired,
-                        &mut placeholder_seen,
-                    )?;
-                }
-                delta_pos += 1;
+                next_key = Some(key.to_vec());
             }
         }
-    }
-    // Remaining delta-only keys sort after every base key.
-    while delta_pos < delta_keys.len() {
-        let (delta_key, delta_locations) = &delta_keys[delta_pos];
-        for location in delta_locations {
-            emit(
-                writer,
-                delta_key,
-                location,
-                &tombstone_index,
-                &retired_paths,
-                &placeholder_retired,
-                &mut placeholder_seen,
-            )?;
+        let Some(key) = next_key else {
+            break;
+        };
+        let mut placeholder_seen = false;
+        for cursor in &mut cursors {
+            let generation = cursor.generation;
+            loop {
+                let matches = cursor
+                    .peek_key()?
+                    .is_some_and(|entry_key| entry_key == key.as_slice());
+                if !matches {
+                    break;
+                }
+                let (_, location) = cursor.take().unwrap();
+                if layer_entry_hidden(&removed_keys, removed_generations, &key, generation) {
+                    continue;
+                }
+                emit_unique_location(
+                    writer,
+                    &key,
+                    &location,
+                    &tombstone_index,
+                    &retired_paths,
+                    &placeholder_retired,
+                    &mut placeholder_seen,
+                )?;
+            }
         }
-        delta_pos += 1;
+        if delta_pos < delta_keys.len() && delta_keys[delta_pos].0.as_slice() == key.as_slice() {
+            for location in &delta_keys[delta_pos].1 {
+                emit_unique_location(
+                    writer,
+                    &key,
+                    location,
+                    &tombstone_index,
+                    &retired_paths,
+                    &placeholder_retired,
+                    &mut placeholder_seen,
+                )?;
+            }
+            delta_pos += 1;
+        }
     }
     Ok(())
 }
@@ -265,6 +365,7 @@ pub(super) fn unique_index_state_contains_any_key(
     if sorted_encoded_keys.is_empty() {
         return Ok(false);
     }
+    let runs = state.runs_snapshot();
     let delta = state.delta.read().unwrap();
     // One O(tombstones) index build answers every probe below in O(1); the
     // previous per-location linear scan made large tombstone sets quadratic
@@ -283,15 +384,27 @@ pub(super) fn unique_index_state_contains_any_key(
         }
     }
     for encoded in sorted_encoded_keys {
-        if delta.removed_keys.contains(encoded.as_slice()) {
-            continue;
+        if !unique_index_layer_hidden(&delta, encoded, 0) {
+            for location in state.base.find_locations(encoded)? {
+                if !tombstone_index.contains(&location)
+                    && !is_retired_path(&delta.retired_paths, &location.segment_path)
+                    && unique_index_entry_location_is_live(segment_mgr, &location)?
+                {
+                    return Ok(true);
+                }
+            }
         }
-        for location in state.base.find_locations(encoded)? {
-            if !tombstone_index.contains(&location)
-                && !is_retired_path(&delta.retired_paths, &location.segment_path)
-                && unique_index_entry_location_is_live(segment_mgr, &location)?
-            {
-                return Ok(true);
+        for run in &runs {
+            if unique_index_layer_hidden(&delta, encoded, run.seq) {
+                continue;
+            }
+            for location in run.base.find_locations(encoded)? {
+                if !tombstone_index.contains(&location)
+                    && !is_retired_path(&delta.retired_paths, &location.segment_path)
+                    && unique_index_entry_location_is_live(segment_mgr, &location)?
+                {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -303,6 +416,7 @@ pub(super) fn unique_index_state_contains_key(
     state: &UniqueIndexState,
     encoded_key: &[u8],
 ) -> Result<bool> {
+    let runs = state.runs_snapshot();
     let delta = state.delta.read().unwrap();
     let tombstone_index = UniqueTombstoneIndex::build(&delta.tombstones);
     if let Some(locations) = delta.key_locations.get(encoded_key) {
@@ -315,15 +429,27 @@ pub(super) fn unique_index_state_contains_key(
             }
         }
     }
-    if delta.removed_keys.contains(encoded_key) {
-        return Ok(false);
+    if !unique_index_layer_hidden(&delta, encoded_key, 0) {
+        for location in state.base.find_locations(encoded_key)? {
+            if !tombstone_index.contains(&location)
+                && !is_retired_path(&delta.retired_paths, &location.segment_path)
+                && unique_index_entry_location_is_live(segment_mgr, &location)?
+            {
+                return Ok(true);
+            }
+        }
     }
-    for location in state.base.find_locations(encoded_key)? {
-        if !tombstone_index.contains(&location)
-            && !is_retired_path(&delta.retired_paths, &location.segment_path)
-            && unique_index_entry_location_is_live(segment_mgr, &location)?
-        {
-            return Ok(true);
+    for run in &runs {
+        if unique_index_layer_hidden(&delta, encoded_key, run.seq) {
+            continue;
+        }
+        for location in run.base.find_locations(encoded_key)? {
+            if !tombstone_index.contains(&location)
+                && !is_retired_path(&delta.retired_paths, &location.segment_path)
+                && unique_index_entry_location_is_live(segment_mgr, &location)?
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -400,6 +526,19 @@ impl UniqueTombstoneIndex {
             location.row_id,
         ))
     }
+}
+
+/// Whether a layer at `generation` is hidden for `encoded` by a key removal.
+/// Base is generation 0, immutable delta runs carry their ascending sequence.
+pub(super) fn unique_index_layer_hidden(
+    delta: &super::types::UniqueIndexDeltaState,
+    encoded: &[u8],
+    generation: u64,
+) -> bool {
+    if let Some(removed_generation) = delta.removed_generations.get(encoded) {
+        return generation <= *removed_generation;
+    }
+    generation == 0 && delta.removed_keys.contains(encoded)
 }
 
 pub(super) fn normalize_unique_segment_path(path: &str) -> String {

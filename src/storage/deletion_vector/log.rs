@@ -277,8 +277,8 @@ fn read_up_to(file: &mut File, buf: &mut [u8]) -> Result<usize> {
     Ok(filled)
 }
 
-/// 追加一条记录。`durable` 为真时 fsync 后才返回。
-pub(crate) fn append(file: &mut File, record: &Record, durable: bool) -> Result<u64> {
+/// 编码一帧（长度 + CRC + 载荷），供直接写与语句提交日志暂存共用。
+pub(crate) fn encode_frame(record: &Record) -> Vec<u8> {
     let payload = encode(record);
     let mut frame = Vec::with_capacity(FRAME_HEADER + payload.len());
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -289,26 +289,18 @@ pub(crate) fn append(file: &mut File, record: &Record, durable: bool) -> Result<
     };
     frame.extend_from_slice(&crc.to_le_bytes());
     frame.extend_from_slice(&payload);
+    frame
+}
+
+/// 追加一条记录。`durable` 为真时 fsync 后才返回。
+pub(crate) fn append(file: &mut File, record: &Record, durable: bool) -> Result<u64> {
+    let frame = encode_frame(record);
     file.seek(SeekFrom::End(0))?;
     file.write_all(&frame)?;
     if durable {
         file.sync_data()?;
     }
     Ok(frame.len() as u64)
-}
-
-/// 一次打开、连续追加多条记录，返回写入的总字节数。不 fsync：只用于重放时按
-/// 水位也能确认的定稿记录。
-pub(crate) fn append_batch(path: &Path, records: &[Record]) -> Result<u64> {
-    if records.is_empty() {
-        return Ok(0);
-    }
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-    let mut written = 0u64;
-    for record in records {
-        written += append(&mut file, record, false)?;
-    }
-    Ok(written)
 }
 
 /// 顺序读出全部记录；文件末尾被撕坏的那一帧会被截掉。

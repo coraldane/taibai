@@ -452,20 +452,17 @@ pub(crate) fn visible_deletion(
 // 每表日志
 // ---------------------------------------------------------------------------
 
-/// 往表日志追加一条记录，返回写入的字节数。句柄用完即关。
+/// 往表日志追加一条记录，返回写入的字节数。句柄用完即关；在自动提交语句的
+/// 提交作用域内改为把整帧暂存进语句提交日志，由语句结束的一次 fsync 负责落盘。
 fn append_record(table: &TableDeletions, record: &Record, durable: bool) -> Result<u64> {
-    std::fs::create_dir_all(&table.dir)?;
-    let fresh = !table.log_path.exists();
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&table.log_path)?;
-    use std::io::Write;
-    if fresh || file.metadata()?.len() == 0 {
-        file.write_all(log::LOG_MAGIC)?;
-        file.sync_data()?;
-    }
-    log::append(&mut file, record, durable)
+    let frame = log::encode_frame(record);
+    crate::storage::statement_commit::append_file_bytes(
+        &table.log_path,
+        Some(log::LOG_MAGIC),
+        &frame,
+        durable,
+    )?;
+    Ok(frame.len() as u64)
 }
 
 /// 空水位证明不了任何事：没有可查的腿，就不算满足。
@@ -480,6 +477,8 @@ fn checks_satisfied(table_dir: &Path, checks: &[ImageDurabilityCheck]) -> bool {
 }
 
 fn write_checkpoint_locked(state: &mut TableState, table: &TableDeletions) -> Result<()> {
+    // 语句提交日志里引用的 dv.log 字节必须先落到目标文件并同步，再整体重写。
+    crate::storage::statement_commit::barrier_table(&table.table_dir)?;
     // 段文件已经不在了（分区删除、TTL 清理）的向量顺手丢掉。
     state.segments.retain(|_, entry| entry.path.exists());
     let records: Vec<Record> = state
@@ -496,6 +495,9 @@ fn write_checkpoint_locked(state: &mut TableState, table: &TableDeletions) -> Re
 }
 
 fn maybe_checkpoint(table: &TableDeletions) {
+    if crate::storage::statement_commit::scope_active_for_path(&table.dir) {
+        return;
+    }
     let mut state = lock_state(table);
     let state_bytes: u64 = state
         .segments
@@ -767,14 +769,15 @@ fn commit_records(state: &mut TableState, table: &TableDeletions, stmts: &[u64])
     if stmts.is_empty() {
         return;
     }
-    let commits: Vec<Record> = stmts.iter().map(|&stmt| Record::Commit { stmt }).collect();
-    match log::append_batch(&table.log_path, &commits) {
-        Ok(bytes) => state.appended_since_checkpoint += bytes,
-        Err(error) => tracing::warn!(
-            table = %table.dir.display(),
-            error = %error,
-            "deletion vector commit records not persisted; replay confirms them on its own"
-        ),
+    for stmt in stmts {
+        match append_record(table, &Record::Commit { stmt: *stmt }, false) {
+            Ok(bytes) => state.appended_since_checkpoint += bytes,
+            Err(error) => tracing::warn!(
+                table = %table.dir.display(),
+                error = %error,
+                "deletion vector commit records not persisted; replay confirms them on its own"
+            ),
+        }
     }
 }
 
@@ -802,7 +805,7 @@ pub(crate) fn settle(table_dir: &Path, stmt: u64) {
     if state.statements.remove(&stmt).is_none() {
         return;
     }
-    match append_record(&table, &Record::Commit { stmt }, true) {
+    match append_record(&table, &Record::Commit { stmt }, false) {
         Ok(bytes) => state.appended_since_checkpoint += bytes,
         Err(error) => tracing::warn!(
             table = %table.dir.display(),

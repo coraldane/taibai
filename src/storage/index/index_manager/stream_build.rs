@@ -318,6 +318,7 @@ impl IndexManager {
             for suffix in ["delta.tbi", "progress.tbi", "invalid"] {
                 let _ = std::fs::remove_file(dir.join(format!("{}.{}", base, suffix)));
             }
+            super::remove_unique_index_run_files(&dir, &base);
             self.unique_indexes.write().unwrap().insert(
                 unique_index_key(db, table, index_name),
                 Arc::new(UniqueIndexState::new(

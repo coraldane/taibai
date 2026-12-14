@@ -169,6 +169,7 @@ fn try_exec_fast_insert_sql_inner(
     // cannot fully parse bails out to the standard parser BEFORE the first
     // row is materialized, so a mid-batch fallback can no longer strand
     // auto-increment values the fast path already consumed.
+    let mut total_rows = 0usize;
     {
         let mut check_pos = pos;
         loop {
@@ -198,6 +199,7 @@ fn try_exec_fast_insert_sql_inner(
                 return FastInsertOutcome::Unsupported;
             }
             check_pos += 1;
+            total_rows += 1;
             skip_spaces(bytes, &mut check_pos);
             if check_pos >= bytes.len() {
                 break;
@@ -213,9 +215,32 @@ fn try_exec_fast_insert_sql_inner(
     // Second pass — materialization. The first pass proved the whole VALUES
     // list parses, so this loop can no longer hit an Unsupported condition
     // partway through; coercion errors surface here exactly as before.
-    let capacity = estimate_values_rows(bytes, pos).clamp(1, 100_000);
+    let mut slice_runner = if total_rows > INSERT_BATCH_SLICE_ROWS {
+        match InsertStatementRunner::new(
+            engine,
+            db,
+            table,
+            table_meta.clone(),
+            schema.clone(),
+            txn_id,
+            bulk_import_mode,
+            missing_auto_inc.clone(),
+        ) {
+            Ok(runner) => Some(runner),
+            Err(error) => return FastInsertOutcome::Executed(Err(error)),
+        }
+    } else {
+        None
+    };
+    let sliced = slice_runner.is_some();
+    let capacity = if sliced {
+        INSERT_BATCH_SLICE_ROWS
+    } else {
+        estimate_values_rows(bytes, pos).clamp(1, 100_000)
+    };
     let mut batch = RecordBatch::with_capacity(schema.clone(), capacity);
     let mut rows = 0usize;
+    let mut rows_in_batch = 0usize;
     let direct_full_row = missing_auto_inc.is_empty() && col_indices.len() == schema.columns.len();
     let mut row_values = if direct_full_row {
         Vec::new()
@@ -294,6 +319,17 @@ fn try_exec_fast_insert_sql_inner(
         }
         pos += 1;
         rows += 1;
+        rows_in_batch += 1;
+        if let Some(runner) = slice_runner.as_mut() {
+            if rows_in_batch >= INSERT_BATCH_SLICE_ROWS {
+                let next = RecordBatch::with_capacity(schema.clone(), INSERT_BATCH_SLICE_ROWS);
+                let full = std::mem::replace(&mut batch, next);
+                if let Err(error) = runner.execute_slice(full) {
+                    return FastInsertOutcome::Executed(Err(error));
+                }
+                rows_in_batch = 0;
+            }
+        }
         skip_spaces(bytes, &mut pos);
         if pos >= bytes.len() {
             break;
@@ -310,6 +346,17 @@ fn try_exec_fast_insert_sql_inner(
     }
 
     log_insert_profile("fast_materialize", rows, profile_start.elapsed());
+
+    if let Some(mut runner) = slice_runner {
+        if rows_in_batch > 0 {
+            if let Err(error) = runner.execute_slice(batch) {
+                return FastInsertOutcome::Executed(Err(error));
+            }
+        }
+        return FastInsertOutcome::Executed(runner.finish().map(|rows| ExecResult::Ok {
+            rows_affected: rows,
+        }));
+    }
 
     FastInsertOutcome::Executed(exec_materialized_insert_batch(
         engine,

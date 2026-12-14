@@ -10,6 +10,7 @@ pub mod partition;
 pub mod replication;
 pub mod segment;
 pub mod segment_manager;
+pub mod statement_commit;
 pub mod txn;
 
 #[cfg(test)]

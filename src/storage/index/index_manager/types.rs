@@ -40,10 +40,20 @@ pub struct PreparedUniqueIndexEntry {
 
 pub(super) struct UniqueIndexState {
     pub(super) base: Arc<UniqueIndexBase>,
+    /// Immutable sorted delta runs layered above `base`, in ascending
+    /// sequence order. Each run is an ordinary V6 file, so opening one only
+    /// parses its header and block directory instead of decoding entries.
+    pub(super) runs: RwLock<Vec<UniqueIndexRun>>,
     pub(super) delta: RwLock<UniqueIndexDeltaState>,
     pub(super) progress: RwLock<UniqueIndexProgress>,
     pub(super) mutation_lock: Mutex<()>,
     pub(super) compaction_in_flight: AtomicBool,
+}
+
+#[derive(Clone)]
+pub(super) struct UniqueIndexRun {
+    pub(super) seq: u64,
+    pub(super) base: Arc<UniqueIndexBase>,
 }
 
 #[derive(Default, Clone)]
@@ -61,6 +71,11 @@ pub(super) struct UniqueIndexDeltaState {
     /// order during materialization so a later re-insert of the same key
     /// survives; also blocks placeholder resurrection on reload.
     pub(super) removed_keys: HashSet<Vec<u8>>,
+    /// Per-key removal generation: entries in layers with `generation <=
+    /// removed_generation` are dead. Base is generation 0; run layers carry
+    /// their ascending sequence. Pending delta additions are always newer
+    /// than every materialized layer.
+    pub(super) removed_generations: HashMap<Vec<u8>, u64>,
     /// Normalized segment paths dead at commit time (compaction/TTL inputs).
     /// Their locations are filtered out of every probe immediately, even
     /// while the files themselves still exist during a removal lease.
@@ -88,11 +103,41 @@ impl UniqueIndexState {
     ) -> Self {
         Self {
             base: Arc::new(base),
+            runs: RwLock::new(Vec::new()),
             delta: RwLock::new(delta),
             progress: RwLock::new(progress),
             mutation_lock: Mutex::new(()),
             compaction_in_flight: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn with_runs(mut self, runs: Vec<UniqueIndexRun>) -> Self {
+        self.runs = RwLock::new(runs);
+        self
+    }
+
+    pub(super) fn max_generation(&self) -> u64 {
+        let runs_max = self
+            .runs
+            .read()
+            .unwrap()
+            .last()
+            .map(|run| run.seq)
+            .unwrap_or(0);
+        let removed_max = self
+            .delta
+            .read()
+            .unwrap()
+            .removed_generations
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        runs_max.max(removed_max)
+    }
+
+    pub(super) fn runs_snapshot(&self) -> Vec<UniqueIndexRun> {
+        self.runs.read().unwrap().clone()
     }
 
     pub(super) fn progress_epoch(&self) -> Option<u64> {

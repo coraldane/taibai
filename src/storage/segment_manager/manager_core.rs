@@ -116,6 +116,9 @@ impl SegmentManager {
                             crate::storage::segment::reader::recover_legacy_delete_journals(
                                 &tbl_dir,
                             );
+                            // 先重放语句提交日志：删除向量日志、索引增量与 tail
+                            // 帧都可能在语句提交记录里，组件加载器必须看到它们。
+                            crate::storage::statement_commit::recover_table(&tbl_dir)?;
                             // 重放删除向量。未定稿的多腿语句按水位裁决，要读磁盘上的
                             // 事务日志，所以必须在 durable tail 恢复之前；段文件被 DDL
                             // 恢复搬回原位之后才轮到这里，所以也必须排在它之后。

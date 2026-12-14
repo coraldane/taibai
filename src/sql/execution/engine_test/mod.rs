@@ -14,6 +14,7 @@ mod crud_root_regressions;
 mod dml;
 mod durability;
 mod lifecycle;
+mod large_insert;
 mod p0_regressions;
 mod replace_semantics;
 mod unique_index;

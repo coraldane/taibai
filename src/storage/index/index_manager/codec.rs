@@ -30,6 +30,15 @@ pub(super) const UNIQUE_INDEX_DELTA_COMPACT_MAX_ENTRIES: u64 = 4_096;
 /// base snapshot is far larger than the ratio threshold alone would imply.
 pub(super) const UNIQUE_INDEX_DELTA_COMPACT_MAX_ENTRIES: u64 = 4_194_304;
 pub(super) const UNIQUE_INDEX_DELTA_COMPACT_BASE_RATIO: u64 = 2;
+/// Threshold at which pending entries are spilled into an immutable V6 run
+/// layer instead of growing the append-only delta file without bound.
+#[cfg(test)]
+pub(super) const UNIQUE_INDEX_RUN_FLUSH_MIN_ENTRIES: u64 = 16_384;
+#[cfg(not(test))]
+pub(super) const UNIQUE_INDEX_RUN_FLUSH_MIN_ENTRIES: u64 = 131_072;
+/// Cap on immutable run layers before background compaction folds them into
+/// the base snapshot; keeps per-key probes to a small fixed number of reads.
+pub(super) const UNIQUE_INDEX_MAX_RUN_LAYERS: usize = 8;
 
 pub(super) fn unique_index_delta_needs_compaction(delta_count: u64, base_count: usize) -> bool {
     let threshold = UNIQUE_INDEX_DELTA_COMPACT_MIN_ENTRIES
@@ -298,9 +307,9 @@ pub(super) fn append_prepared_unique_index_delta(
     path: &Path,
     entries: &[PreparedUniqueIndexEntry],
 ) -> Result<()> {
-    // Same bytes, then one fsync: the single-index append keeps its original
-    // lock/write/sync semantics on top of the deferred-sync primitive.
-    append_prepared_unique_index_delta_deferred_sync(path, entries)?.sync_all()?;
+    if let Some(file) = append_prepared_unique_index_delta_deferred_sync(path, entries)? {
+        file.sync_all()?;
+    }
     Ok(())
 }
 
@@ -315,22 +324,14 @@ pub(super) fn append_unique_index_replacement_delta(
     path: &Path,
     entries: &[PreparedUniqueIndexEntry],
 ) -> Result<()> {
-    let is_new = !path.exists() || std::fs::metadata(path)?.len() == 0;
-    let raw = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    let mut file = std::io::BufWriter::with_capacity(1 << 20, raw);
-    if is_new {
-        file.write_all(UNIQUE_INDEX_DELTA_MAGIC_V2)?;
-    }
+    let mut body = Vec::new();
     for addition in entries {
         let entry = &addition.entry;
         let mut retired = Vec::new();
         retired.push(5);
         put_bytes(&mut retired, &addition.encoded_key);
-        write_u32(&mut file, retired.len() as u32)?;
-        file.write_all(&retired)?;
+        write_u32(&mut body, retired.len() as u32)?;
+        body.extend_from_slice(&retired);
         let mut record = Vec::new();
         record.push(1);
         put_bytes(&mut record, &addition.encoded_key);
@@ -340,14 +341,15 @@ pub(super) fn append_unique_index_replacement_delta(
         }
         put_string(&mut record, &entry.location.segment_path);
         put_u64(&mut record, entry.location.row_id);
-        write_u32(&mut file, record.len() as u32)?;
-        file.write_all(&record)?;
+        write_u32(&mut body, record.len() as u32)?;
+        body.extend_from_slice(&record);
     }
-    let file = file
-        .into_inner()
-        .map_err(|e| TaibaiError::Storage(format!("unique index delta flush failed: {}", e)))?;
-    file.sync_all()?;
-    Ok(())
+    crate::storage::statement_commit::append_file_bytes(
+        path,
+        Some(UNIQUE_INDEX_DELTA_MAGIC_V2),
+        &body,
+        true,
+    )
 }
 
 /// Append prepared entries and flush the buffered writes WITHOUT fsyncing;
@@ -358,19 +360,86 @@ pub(super) fn append_unique_index_replacement_delta(
 pub(super) fn append_prepared_unique_index_delta_deferred_sync(
     path: &Path,
     entries: &[PreparedUniqueIndexEntry],
-) -> Result<std::fs::File> {
-    let is_new = !path.exists() || std::fs::metadata(path)?.len() == 0;
-    let raw = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    // Batch the per-record writes through a BufWriter: a large bulk payload
-    // appends hundreds of thousands of records, and issuing each record's
-    // length prefix and body as unbuffered syscalls dominated direct-bulk
-    // insert latency on tables with a primary key.
+) -> Result<Option<std::fs::File>> {
+    let mut body = Vec::new();
+    for addition in entries {
+        let entry = &addition.entry;
+        let mut record = Vec::new();
+        record.push(1);
+        put_bytes(&mut record, &addition.encoded_key);
+        put_u32(&mut record, entry.key.len() as u32);
+        for value in &entry.key {
+            encode_scalar_value(&mut record, value)?;
+        }
+        put_string(&mut record, &entry.location.segment_path);
+        put_u64(&mut record, entry.location.row_id);
+        write_u32(&mut body, record.len() as u32)?;
+        body.extend_from_slice(&record);
+    }
+    crate::storage::statement_commit::append_file_bytes_deferred(
+        path,
+        Some(UNIQUE_INDEX_DELTA_MAGIC_V2),
+        &body,
+    )
+}
+
+pub(super) fn append_unique_index_tombstone_delta(
+    path: &Path,
+    tombstones: &[UniqueRowLocation],
+) -> Result<()> {
+    append_unique_index_delta_records(path, &[], tombstones, &[], &[])
+}
+
+pub(super) fn append_unique_index_removed_key_delta_at(
+    path: &Path,
+    removed_keys: &[Vec<u8>],
+    generation: u64,
+) -> Result<()> {
+    let mut body = Vec::new();
+    for encoded in removed_keys {
+        let mut record = Vec::new();
+        record.push(6);
+        put_bytes(&mut record, encoded);
+        put_u64(&mut record, generation);
+        write_u32(&mut body, record.len() as u32)?;
+        body.extend_from_slice(&record);
+    }
+    crate::storage::statement_commit::append_file_bytes(
+        path,
+        Some(UNIQUE_INDEX_DELTA_MAGIC_V2),
+        &body,
+        true,
+    )
+}
+
+/// Rewrite a delta file to contain only the given entries, replacing any
+/// previous records atomically. Used when materialized entries are moved
+/// into an immutable run layer while memtable placeholders stay pending.
+pub(super) fn rewrite_unique_index_delta_entries(
+    path: &Path,
+    entries: &[PreparedUniqueIndexEntry],
+    placeholder_retired: &std::collections::HashSet<Vec<u8>>,
+) -> Result<()> {
+    crate::storage::statement_commit::barrier_for_component_path(path)?;
+    if entries.is_empty() && placeholder_retired.is_empty() {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let tmp = path.with_extension("delta.tbi.tmp");
+    let raw = std::fs::File::create(&tmp)?;
     let mut file = std::io::BufWriter::with_capacity(1 << 20, raw);
-    if is_new {
-        file.write_all(UNIQUE_INDEX_DELTA_MAGIC_V2)?;
+    file.write_all(UNIQUE_INDEX_DELTA_MAGIC_V2)?;
+    let mut retired_keys: Vec<&Vec<u8>> = placeholder_retired.iter().collect();
+    retired_keys.sort();
+    for encoded_key in retired_keys {
+        let mut retired = Vec::new();
+        retired.push(5);
+        put_bytes(&mut retired, encoded_key);
+        write_u32(&mut file, retired.len() as u32)?;
+        file.write_all(&retired)?;
     }
     for addition in entries {
         let entry = &addition.entry;
@@ -388,24 +457,10 @@ pub(super) fn append_prepared_unique_index_delta_deferred_sync(
     }
     let file = file
         .into_inner()
-        .map_err(|e| TaibaiError::Storage(format!("unique index delta flush failed: {}", e)))?;
-    // No sync_all here: the caller batches one fsync per file after the
-    // whole statement's delta appends are on their way to disk.
-    Ok(file)
-}
-
-pub(super) fn append_unique_index_tombstone_delta(
-    path: &Path,
-    tombstones: &[UniqueRowLocation],
-) -> Result<()> {
-    append_unique_index_delta_records(path, &[], tombstones, &[], &[])
-}
-
-pub(super) fn append_unique_index_removed_key_delta(
-    path: &Path,
-    removed_keys: &[Vec<u8>],
-) -> Result<()> {
-    append_unique_index_delta_records(path, &[], &[], removed_keys, &[])
+        .map_err(|error| TaibaiError::Storage(format!("unique index delta rewrite failed: {}", error)))?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 pub(super) fn append_unique_index_retired_path_delta(
@@ -422,14 +477,7 @@ pub(super) fn append_unique_index_delta_records(
     removed_keys: &[Vec<u8>],
     retired_paths: &[String],
 ) -> Result<()> {
-    let is_new = !path.exists() || std::fs::metadata(path)?.len() == 0;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    if is_new {
-        file.write_all(UNIQUE_INDEX_DELTA_MAGIC_V2)?;
-    }
+    let mut body = Vec::new();
     for entry in entries {
         let mut record = Vec::new();
         record.push(1);
@@ -440,39 +488,44 @@ pub(super) fn append_unique_index_delta_records(
         }
         put_string(&mut record, &entry.location.segment_path);
         put_u64(&mut record, entry.location.row_id);
-        write_u32(&mut file, record.len() as u32)?;
-        file.write_all(&record)?;
+        write_u32(&mut body, record.len() as u32)?;
+        body.extend_from_slice(&record);
     }
     for location in tombstones {
         let mut record = Vec::new();
         record.push(2);
         put_string(&mut record, &location.segment_path);
         put_u64(&mut record, location.row_id);
-        write_u32(&mut file, record.len() as u32)?;
-        file.write_all(&record)?;
+        write_u32(&mut body, record.len() as u32)?;
+        body.extend_from_slice(&record);
     }
     for encoded in removed_keys {
         let mut record = Vec::new();
         record.push(3);
         put_bytes(&mut record, encoded);
-        write_u32(&mut file, record.len() as u32)?;
-        file.write_all(&record)?;
+        write_u32(&mut body, record.len() as u32)?;
+        body.extend_from_slice(&record);
     }
     for retired_path in retired_paths {
         let mut record = Vec::new();
         record.push(4);
         put_string(&mut record, retired_path);
-        write_u32(&mut file, record.len() as u32)?;
-        file.write_all(&record)?;
+        write_u32(&mut body, record.len() as u32)?;
+        body.extend_from_slice(&record);
     }
-    file.sync_all()?;
-    Ok(())
+    crate::storage::statement_commit::append_file_bytes(
+        path,
+        Some(UNIQUE_INDEX_DELTA_MAGIC_V2),
+        &body,
+        true,
+    )
 }
 
 pub(super) enum UniqueIndexDeltaRecord {
     Entry(PreparedUniqueIndexEntry),
     Tombstone(UniqueRowLocation),
     RemovedKey(Vec<u8>),
+    RemovedKeyAt(Vec<u8>, u64),
     /// Segment path retired by compaction/TTL: every location naming it is
     /// dead from commit time on, even while the file itself still exists.
     RetiredPath(String),
@@ -515,7 +568,20 @@ impl UniqueIndexDelta {
                         state.entry_count =
                             state.entry_count.saturating_sub(locations.len() as u64);
                     }
-                    state.removed_keys.insert(encoded);
+                    state.removed_keys.insert(encoded.clone());
+                    state.removed_generations.insert(encoded, 0);
+                }
+                UniqueIndexDeltaRecord::RemovedKeyAt(encoded, generation) => {
+                    if let Some(locations) = state.key_locations.remove(&encoded) {
+                        state.entry_count =
+                            state.entry_count.saturating_sub(locations.len() as u64);
+                    }
+                    state.removed_keys.insert(encoded.clone());
+                    state
+                        .removed_generations
+                        .entry(encoded)
+                        .and_modify(|current| *current = (*current).max(generation))
+                        .or_insert(generation);
                 }
                 UniqueIndexDeltaRecord::RetiredPath(path) => {
                     state
@@ -666,6 +732,13 @@ pub(super) fn decode_unique_index_delta_records(
                 delta
                     .records
                     .push(UniqueIndexDeltaRecord::PlaceholderRetire(encoded_key));
+            }
+            6 => {
+                let encoded_key = read_bytes(&mut record_cursor)?;
+                let generation = read_u64(&mut record_cursor)?;
+                delta
+                    .records
+                    .push(UniqueIndexDeltaRecord::RemovedKeyAt(encoded_key, generation));
             }
             other => {
                 return Err(TaibaiError::Storage(format!(
@@ -925,6 +998,16 @@ pub(super) fn read_bytes(cursor: &mut Cursor<&[u8]>) -> Result<Vec<u8>> {
     let mut bytes = vec![0u8; len];
     cursor.read_exact(&mut bytes)?;
     Ok(bytes)
+}
+
+pub(super) fn decode_unique_key(bytes: &[u8]) -> Result<Vec<ScalarValue>> {
+    let mut cursor = Cursor::new(bytes);
+    let count = read_u32(&mut cursor)? as usize;
+    let mut key = Vec::with_capacity(count);
+    for _ in 0..count {
+        key.push(decode_scalar_value(&mut cursor)?);
+    }
+    Ok(key)
 }
 
 pub(super) fn encode_scalar_value(out: &mut Vec<u8>, value: &ScalarValue) -> Result<()> {

@@ -482,3 +482,58 @@ fn concurrent_txn_dml_on_same_table_is_refused() {
     engine.execute(&mut a, "COMMIT").unwrap();
     assert_eq!(query_i64(&engine, &mut a, "SELECT id FROM t"), vec![4]);
 }
+
+/// REPLACE no longer refuses a table pinned by an open transaction: its
+/// conflict deletes are logical masks, so the pinned memtable positions stay
+/// stable and the transaction's COMMIT/ROLLBACK stays correct.
+#[test]
+fn replace_succeeds_while_table_is_pinned_by_open_txn() {
+    let (_dir, engine) = create_test_engine();
+    let mut a = session();
+    let mut b = session();
+    engine
+        .execute(&mut a, "CREATE TABLE p (id INT32, v INT64)")
+        .unwrap();
+    engine
+        .execute(&mut a, "INSERT INTO p VALUES (1, 10), (2, 20), (3, 30)")
+        .unwrap();
+
+    engine.execute(&mut a, "BEGIN").unwrap();
+    ok_rows_affected(
+        engine
+            .execute(&mut a, "DELETE FROM p WHERE id = 1")
+            .unwrap(),
+    );
+
+    let replaced = ok_rows_affected(
+        engine
+            .execute(&mut b, "REPLACE INTO p VALUES (4, 40)")
+            .unwrap(),
+    );
+    assert_eq!(replaced, 1);
+
+    engine.execute(&mut a, "COMMIT").unwrap();
+    assert_eq!(
+        query_i64(&engine, &mut a, "SELECT id FROM p ORDER BY id"),
+        vec![2, 3, 4]
+    );
+
+    // Same with ROLLBACK: the pinned transaction abandoning its delete must
+    // not disturb the REPLACE row committed by the other session.
+    engine.execute(&mut a, "BEGIN").unwrap();
+    ok_rows_affected(
+        engine
+            .execute(&mut a, "DELETE FROM p WHERE id = 2")
+            .unwrap(),
+    );
+    ok_rows_affected(
+        engine
+            .execute(&mut b, "REPLACE INTO p VALUES (5, 50)")
+            .unwrap(),
+    );
+    engine.execute(&mut a, "ROLLBACK").unwrap();
+    assert_eq!(
+        query_i64(&engine, &mut a, "SELECT id FROM p ORDER BY id"),
+        vec![2, 3, 4, 5]
+    );
+}

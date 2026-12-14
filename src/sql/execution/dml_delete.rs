@@ -36,18 +36,12 @@ pub(crate) enum MemtableDeleteBackup {
         memtable: Arc<MemTable>,
         positions: Vec<u32>,
     },
-    /// The memtable had no live durable tail, so the statement had to
-    /// persist its post-delete view; rollback swaps the prior view back.
-    Replaced {
-        memtable: Arc<MemTable>,
-        batch: Arc<RecordBatch>,
-    },
 }
 
 impl MemtableDeleteBackup {
     fn memtable(&self) -> &Arc<MemTable> {
         match self {
-            Self::Masked { memtable, .. } | Self::Replaced { memtable, .. } => memtable,
+            Self::Masked { memtable, .. } => memtable,
         }
     }
 }
@@ -94,22 +88,6 @@ pub(crate) fn restore_replace_memtable_undo(
         match backup {
             MemtableDeleteBackup::Masked { positions, .. } => {
                 memtable.unmark_rows_deleted(positions);
-            }
-            MemtableDeleteBackup::Replaced { batch, .. } => {
-                if !memtable.replace_pending_batch(batch.clone()) {
-                    let error = TaibaiError::Internal(
-                        "REPLACE rollback could not restore a flushed memtable".to_string(),
-                    );
-                    tracing::error!(
-                        db = memtable.db(),
-                        table = memtable.table(),
-                        "REPLACE rollback: memtable left pending state before restore"
-                    );
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
             }
         }
         let table_dir = engine.data_dir().join(memtable.db()).join(memtable.table());
@@ -160,7 +138,10 @@ pub(crate) fn restore_replace_memtable_undo(
             // The restored snapshot supersedes the guarded sidecar: the
             // rollback has decided the delete undone, so its guard must not
             // gate this memtable's flush any longer.
-            crate::storage::core::durable_tail::clear_statement_guards(&table_dir, memtable.id());
+            crate::storage::core::durable_tail::clear_statement_guards_immediate(
+                &table_dir,
+                memtable.id(),
+            );
         }
     }
     match first_error {
@@ -176,15 +157,6 @@ pub(crate) struct ReplaceMemtableConflictPlan {
     /// the apply step marks these positions in the memtable's logical mask.
     pub(crate) original: Arc<RecordBatch>,
     pub(crate) removed_positions: Vec<u32>,
-}
-
-fn filter_batch_keep(batch: &RecordBatch, keep: &[bool], keep_count: usize) -> Result<RecordBatch> {
-    let columns = batch
-        .columns
-        .iter()
-        .map(|column| column.filter_by_mask_fast(keep, keep_count))
-        .collect();
-    RecordBatch::try_new(batch.schema.clone(), columns)
 }
 
 /// Find rows in the table's committed, non-transactional pending memtables
@@ -613,7 +585,7 @@ pub(crate) fn apply_replace_memtable_conflicts(
                         plan.memtable.partition_key(),
                         &view,
                     );
-                    crate::storage::core::durable_tail::clear_statement_guards(
+                    crate::storage::core::durable_tail::clear_statement_guards_immediate(
                         &table_dir,
                         plan.memtable.id(),
                     );
@@ -629,51 +601,58 @@ pub(crate) fn apply_replace_memtable_conflicts(
                 undo.deleted_rows += removed;
             }
             Ok(false) => {
-                // No live tail: recovery cannot resurrect masked rows of
-                // earlier statements either, so compact the memtable to its
-                // post-delete view and persist that as the first generation.
-                // Masked rows stay excluded, keeping earlier deletes
-                // effective.
-                let mut keep = vec![true; view.num_rows()];
-                for &index in &visible {
-                    keep[index as usize] = false;
+                // No live tail: persist the pre-delete view as the baseline
+                // generation, then attach the same guarded delete sidecar
+                // the live-tail path uses. The memtable batch itself is not
+                // replaced: logical masking keeps every physical position
+                // stable, so a concurrent transaction's pinned row positions
+                // remain valid across REPLACE.
+                if let Err(error) = crate::storage::core::durable_tail::persist(
+                    &table_dir,
+                    plan.memtable.id(),
+                    plan.memtable.partition_key(),
+                    &view,
+                ) {
+                    let _ = restore_replace_memtable_undo(engine, &undo);
+                    return Err(error);
                 }
-                let filtered = match filter_batch_keep(&view, &keep, keep.len() - visible.len()) {
-                    Ok(filtered) => Arc::new(filtered),
+                match crate::storage::core::durable_tail::delete_rows_guarded(
+                    &table_dir,
+                    plan.memtable.id(),
+                    &visible,
+                    watermark,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = restore_replace_memtable_undo(engine, &undo);
+                        return Err(TaibaiError::Internal(
+                            "REPLACE conflict delete could not attach its baseline tail".to_string(),
+                        ));
+                    }
                     Err(error) => {
                         let _ = restore_replace_memtable_undo(engine, &undo);
                         return Err(error);
                     }
-                };
-                let persisted = if filtered.num_rows() == 0 {
-                    crate::storage::core::durable_tail::clear(&table_dir, plan.memtable.id())
-                } else {
-                    crate::storage::core::durable_tail::persist(
-                        &table_dir,
-                        plan.memtable.id(),
-                        plan.memtable.partition_key(),
-                        &filtered,
-                    )
-                };
-                if let Err(error) = persisted {
-                    let _ = restore_replace_memtable_undo(engine, &undo);
-                    return Err(error);
                 }
-                if !plan.memtable.replace_pending_batch(filtered) {
+                if !plan.memtable.mark_rows_deleted(&plan.removed_positions) {
                     let _ = crate::storage::core::durable_tail::persist(
                         &table_dir,
                         plan.memtable.id(),
                         plan.memtable.partition_key(),
                         &view,
                     );
+                    crate::storage::core::durable_tail::clear_statement_guards_immediate(
+                        &table_dir,
+                        plan.memtable.id(),
+                    );
                     let _ = restore_replace_memtable_undo(engine, &undo);
                     return Err(TaibaiError::Internal(
                         "REPLACE conflict delete raced with a memtable flush".to_string(),
                     ));
                 }
-                undo.memtable_backups.push(MemtableDeleteBackup::Replaced {
+                undo.memtable_backups.push(MemtableDeleteBackup::Masked {
                     memtable: plan.memtable,
-                    batch: view,
+                    positions: plan.removed_positions,
                 });
                 undo.deleted_rows += removed;
             }

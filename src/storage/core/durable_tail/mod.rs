@@ -16,7 +16,8 @@ mod sidecar;
 pub use api::*;
 // committer has no `pub` items; its pub(crate) types still need the
 // `durable_tail::` path for the batch writer, so re-export explicitly.
-pub(crate) use committer::{PreparedTailAppend, TailCommitTicket, TailCommitter};
+pub(crate) use api::plan_statement_tail_append;
+pub(crate) use committer::{alloc_tail_lsn, PreparedTailAppend, TailCommitTicket, TailCommitter};
 pub use flush_intent::*;
 pub use format::*;
 pub use recovery::*;

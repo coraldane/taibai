@@ -11,8 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use uuid::Uuid;
 
-use crate::common::error::{Result, TaibaiError};
-use crate::sql::execution::wal_helper::{
+use crate::common::error::{Result, TaibaiError};use crate::sql::execution::wal_helper::{
     compress_prepared_batch_for_wal_with, prepare_batch_for_wal,
 };
 use crate::types::batch::RecordBatch;
@@ -127,7 +126,7 @@ impl PreparedTailAppend {
             .unwrap_or(0)
     }
 
-    pub(super) fn finish(
+    pub(crate) fn finish(
         &mut self,
         compressor: &mut zstd::bulk::Compressor<'_>,
         lsn: u64,
@@ -161,7 +160,7 @@ impl PreparedTailAppend {
         Ok(())
     }
 
-    pub(super) fn frame(&self) -> &[u8] {
+    pub(crate) fn frame(&self) -> &[u8] {
         self.frame
             .as_deref()
             .expect("tail append must be compressed by commit thread")
@@ -260,6 +259,7 @@ pub(super) struct AppendCommand {
     partition_key: String,
     prepared: PreparedTailAppend,
     completion: Arc<CommitCompletion>,
+    scope: Option<Arc<crate::storage::statement_commit::StatementScope>>,
 }
 
 pub(super) enum CommitCommand {
@@ -367,6 +367,8 @@ impl TailCommitter {
         prepared: PreparedTailAppend,
     ) -> TailCommitTicket {
         let completion = CommitCompletion::new();
+        let scope =
+            crate::storage::statement_commit::active_scope_for_table(&table_dir);
         self.queued.fetch_add(1, Ordering::Relaxed);
         let command = CommitCommand::Append(AppendCommand {
             table_dir,
@@ -374,6 +376,7 @@ impl TailCommitter {
             partition_key,
             prepared,
             completion: Arc::clone(&completion),
+            scope,
         });
         let (timeout, _warn) = tail_commit_timeouts();
         match self.sender.send_timeout(command, timeout) {
@@ -944,6 +947,21 @@ pub(super) fn write_append_group(
         .unwrap_or(0);
     let mut by_tail = HashMap::<TailKey, TailGroupAccumulator>::new();
     for mut command in group {
+        if !has_replication {
+            if let Some(scope) = command.scope.take() {
+                let result = crate::storage::statement_commit::stage_tail_frame(
+                    &scope,
+                    &command.table_dir,
+                    command.id,
+                    &command.partition_key,
+                    command.prepared,
+                );
+                command
+                    .completion
+                    .finish(result.map_err(|error| error.to_string()));
+                continue;
+            }
+        }
         // Frame-encoding failure (payload beyond the WAL u32 length field)
         // fails this request like a write error instead of poisoning the
         // committer thread.
@@ -1091,6 +1109,10 @@ pub(super) fn sync_dirty_tails_for_table(
             );
         }
     }
+}
+
+pub(crate) fn alloc_tail_lsn() -> u64 {
+    TAIL_LSN_HIGH_WATER.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 pub(super) fn next_sequence() -> u64 {
