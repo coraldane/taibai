@@ -169,7 +169,7 @@ impl Engine {
         // events). Standby/none engines run without one.
         let replication_settings = crate::common::config::replication_settings();
         let rep_log = if replication_settings.role_is_primary() {
-            let log = Arc::new(crate::storage::replication::RepLog::new(
+            let log = Arc::new(crate::storage::replication::RepLog::new_primary(
                 replication_settings.ring_capacity,
                 replication_settings.ring_max_bytes,
                 data_dir,

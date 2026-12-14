@@ -200,6 +200,79 @@ fn wait_log_contains(path: &Path, needle: &str, what: &str) {
     }
 }
 
+fn log_occurrences(path: &Path, needle: &str) -> usize {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .matches(needle)
+        .count()
+}
+
+async fn wait_log_occurrences(path: &Path, needle: &str, count: usize, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if log_occurrences(path, needle) >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: log {} has {} occurrences of '{needle}', expected {count}",
+            path.display(),
+            log_occurrences(path, needle)
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn manifest_version(primary_dir: &Path) -> u64 {
+    let table_dir = primary_dir.join("main").join("t");
+    let records =
+        taibai::storage::manifest::log::read_all(&table_dir).unwrap_or_default();
+    taibai::storage::manifest::TableManifest::replay(&records).version()
+}
+
+fn standby_mirror_version(standby_dir: &Path, table: &str) -> Option<u64> {
+    let raw =
+        std::fs::read_to_string(standby_dir.join("wal").join("replication_manifest_versions"))
+            .ok()?;
+    for line in raw.lines() {
+        let mut fields = line.split('\t');
+        let (Some(version), Some(db), Some(name)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if db == "main" && name == table {
+            return version.parse().ok();
+        }
+    }
+    None
+}
+
+async fn wait_manifest_versions_align(primary_dir: &Path, standby_dir: &Path, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let primary_version = manifest_version(primary_dir);
+        let standby_version = standby_mirror_version(standby_dir, "t");
+        if primary_version > 0 && standby_version == Some(primary_version) {
+            println!("manifest versions aligned at {primary_version} ({what})");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: manifest versions did not align: primary {primary_version}, standby {standby_version:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn kill_delay_ms() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos() as u64)
+        .unwrap_or(0);
+    10 + nanos % 240
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn standby_behind_the_ring_is_rebuilt_by_online_bootstrap() {
     let root = TempDir::new().expect("root dir");
@@ -289,4 +362,117 @@ async fn standby_behind_the_ring_is_rebuilt_by_online_bootstrap() {
     );
     drop(restarted_standby);
     drop(primary);
+}
+
+/// Acceptance 7 final piece: hard-kill the PRIMARY while an overwrite is in
+/// flight, restart it (its event ring is empty and the durable seq can lag
+/// the on-disk state), and require the standby to detect the broken resume
+/// line, rebuild from an online bootstrap cut, converge to whatever state
+/// the primary recovered to, and agree on every table's manifest version.
+#[tokio::test(flavor = "multi_thread")]
+async fn primary_hard_kill_bootstraps_standby_and_aligns_manifest_versions() {
+    let root = TempDir::new().expect("root dir");
+    let primary_dir = root.path().join("primary");
+    let standby_dir = root.path().join("standby");
+    std::fs::create_dir_all(&primary_dir).expect("primary dir");
+    std::fs::create_dir_all(&standby_dir).expect("standby dir");
+    let primary_port = free_port();
+    let standby_port = free_port();
+    let primary_config = root.path().join("primary.yaml");
+    let standby_config = root.path().join("standby.yaml");
+    let primary_log = root.path().join("primary.log");
+    let standby_log = root.path().join("standby.log");
+    write_primary_config(&primary_config, &primary_dir, primary_port);
+    write_standby_config(&standby_config, &standby_dir, standby_port, primary_port);
+
+    let mut primary = spawn_server(&primary_config, &primary_log);
+    wait_ready(primary_port, "primary").await;
+    {
+        let mut client = try_connect(primary_port).await.expect("primary login");
+        client
+            .execute("CREATE TABLE t (id INT64 PRIMARY KEY, v INT64)")
+            .await
+            .expect("create table");
+        client
+            .execute(&insert_sql(0))
+            .await
+            .expect("baseline insert");
+        client.execute("FLUSH").await.expect("baseline flush");
+    }
+
+    let _standby = spawn_server(&standby_config, &standby_log);
+    wait_ready(standby_port, "standby").await;
+    wait_state(standby_port, expected(0), "initial convergence").await;
+    println!("baseline generation 0 converged on the standby");
+
+    // Drive an overwrite on the primary and hard-kill it mid-statement (the
+    // kill point lands anywhere between parse and acknowledgement).
+    let sql = insert_sql(1);
+    let statement = tokio::spawn(async move {
+        if let Some(mut client) = try_connect(primary_port).await {
+            let _ = client.execute(&sql).await;
+        }
+    });
+    let delay_ms = kill_delay_ms();
+    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    let _ = primary.child.kill();
+    let _ = primary.child.wait();
+    statement.abort();
+    println!("primary hard-killed {delay_ms} ms into generation 1");
+    let bootstraps_before = log_occurrences(&primary_log, "serving an online bootstrap");
+
+    // Restart the primary: its ring is empty and the seq file may lag the
+    // recovered disk state. The standby reconnects on its own and must be
+    // rebuilt from a fresh cut.
+    let restarted_primary = spawn_server(&primary_config, &primary_log);
+    wait_ready(primary_port, "primary restart").await;
+    let primary_state = read_state(primary_port).await.expect("primary state after restart");
+    assert!(
+        primary_state == expected(0) || primary_state == expected(1),
+        "primary hard kill left a partial state {primary_state:?}"
+    );
+    wait_log_occurrences(
+        &primary_log,
+        "serving an online bootstrap",
+        bootstraps_before + 1,
+        "bootstrap after primary hard kill",
+    )
+    .await;
+    wait_state(
+        standby_port,
+        primary_state,
+        "standby convergence after primary hard kill",
+    )
+    .await;
+    assert_eq!(
+        read_state(standby_port).await,
+        Some(primary_state),
+        "standby must match the recovered primary exactly"
+    );
+    wait_manifest_versions_align(&primary_dir, &standby_dir, "after primary hard kill").await;
+
+    // The live bridge resumes at the cut: a new overwrite lands without
+    // another bootstrap and manifest versions advance together.
+    let next_gen = if primary_state == expected(1) { 2 } else { 1 };
+    {
+        let mut client = try_connect(primary_port).await.expect("primary login");
+        client
+            .execute(&insert_sql(next_gen))
+            .await
+            .expect("post-bootstrap insert");
+    }
+    wait_state(
+        standby_port,
+        expected(next_gen),
+        "live stream after primary-hard-kill bootstrap",
+    )
+    .await;
+    wait_manifest_versions_align(&primary_dir, &standby_dir, "after live write").await;
+    assert_eq!(
+        read_state(primary_port).await,
+        read_state(standby_port).await,
+        "standby must match the primary exactly"
+    );
+    drop(restarted_primary);
+    drop(_standby);
 }

@@ -315,6 +315,13 @@
 - 每轮断言：主库自己的语句已完成；备机重启后从持久化 `replication_applied` 水位续传，在不做任何 bootstrap 的情况下收敛到新一代（行数、`MIN/MAX/SUM` 精确匹配），且与主库当前状态逐项相等。5/5 轮通过。
 - 这条覆盖的是 applier 的崩溃安全：重放 TailAppend 的 LSN 去重、侧车按代次覆盖、段拉取的 tmp+rename、清单提交镜像的版本幂等，全部在硬杀下成立。
 
+### 已完成：验收 7 之三 主库硬杀后主备版本对齐（`tests/standby_bootstrap_test.rs`）
+
+- **漏洞**：`RepLog` 每 256 个事件才持久化一次 `replication_seq`，同时主库硬杀后事件环为空。旧备机的 applied 水位若不超过磁盘上滞后的 `replication_seq`，重启后的主库会在修复前的实现里误判为「无缺口」直接续传，丢掉硬杀窗口内已落盘的事件，后续清单版本跳号时主备分叉，且不触发在线 bootstrap。
+- **修复**：主库启动改用 `RepLog::new_primary`，在 `persisted + 256` 预留一个持久化窗口的 seq 间隙并立即落盘，`next_seq` 从间隙之上开始。任何前代主库下备机可能应用的 seq 都必然小于重启后的环下界，经 `events_after` 触发在线 bootstrap，强制从一致切点重建。
+- **测试**：主库配置 `ring_capacity: 16`，先建表 `t`（主键列）并写入第 0 代后起备机收敛。主库发起第 1 代 `INSERT OVERWRITE` 的异步语句，随机延迟 10–249 ms 后 `kill -9` 主库并中止客户端任务；重启主库断言恢复状态只可能是第 0 代或第 1 代。等待主库日志的在线 bootstrap 计数 +1，断言备机收敛到与主库重启后状态精确相等，且主库清单版本（`main/t/manifest/commit.log` 重放）与备机 `wal/replication_manifest_versions` 镜像版本相等。随后再写下一代，再次断言备机状态与主库精确相等、主备清单版本对齐。
+- **并行隔离**：备机清单镜像状态改为按数据目录登记（与主库出口一致），同进程并行运行多条复制端到端用例时互不串台。
+
 ### 已完成：验收 6 并发读原子性（`tests/insert_overwrite_visibility_race_test.rs`）
 
 - 进程内单引擎 + 独立读线程：2 万行主键表 `FLUSH` 成单段作为第 0 代，读线程用自己的 `Session` 连续跑 `SELECT COUNT(*), MIN(v), MAX(v), SUM(v)`，只接受「恰好一整代」的快照——行数等于固定值、`MIN(v)` 是代数基址的倍数、`MAX(v) = MIN(v) + ROWS - 1`、`SUM` 与连续 id 的和一致。行数不对、两代值混在一起、空表，任何一样都立即失败并打印观察到的四个值。

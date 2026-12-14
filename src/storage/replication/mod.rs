@@ -572,6 +572,27 @@ impl RepLog {
         }
     }
 
+    /// Primary engine startup: the process's ring starts empty, and events
+    /// whose disk mutations committed but whose seq file update was lost in
+    /// a hard kill are gone for good. Any seq a previous-incarnation standby
+    /// could have applied is within one `persist_every` window above the
+    /// loaded high-water (publish flushes the file every `persist_every`
+    /// events), so reserve that window: every pre-restart applied seq then
+    /// fails `events_after` and goes through online bootstrap instead of
+    /// silently resuming past lost events.
+    pub fn new_primary(capacity: usize, ring_max_bytes: u64, data_dir: &Path) -> Self {
+        let log = Self::new(capacity, ring_max_bytes, data_dir);
+        let persisted = log.persisted_seq.load(Ordering::Acquire);
+        let reserved = persisted.saturating_add(log.persist_every);
+        // Persist the reservation before any event can reuse it: a second
+        // crash before the next flush must not land back below the gap.
+        log.persist_seq(reserved);
+        let mut state = log.state.lock().unwrap();
+        state.next_seq = reserved.saturating_add(1);
+        drop(state);
+        log
+    }
+
     /// Wire the commit-thread handle (engine startup, after the batch writer
     /// exists).
     pub(crate) fn set_tail_committer(

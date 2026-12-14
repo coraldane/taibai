@@ -72,6 +72,12 @@ replication:
 
 seq 高水位持久化在 `<data>/wal/replication_seq`（主）与
 `<data>/wal/replication_applied`（备），崩溃/重启后从持久化位点续传。
+主库 `publish` 每 256 个事件才刷一次 `replication_seq`，硬杀时磁盘上可能
+丢最后一个窗口；因此主库启动时（`RepLog::new_primary`）会预留并立即持久化
+一个持久化窗口的 seq 间隙（`persisted + 256`），让重启后的 `next_seq` 从
+间隙之上开始。这样任何前代主库下备机可能到达的 applied 水位都必然落在
+`events_after` 的环下界之外，触发在线 bootstrap，而不是误以为无缺口直接
+续传导致状态分叉。
 
 > **线格式是整体升级**：步 6 收官删除了 `DeleteFooterRewrite`、
 > `SegmentsReplaced`、`SegmentsRemoved` 三个事件，把 `SegmentUpdate` 的
@@ -118,6 +124,9 @@ catalog/auth，逐段 `REPL_SEGMENT_FETCH` 拉取并校验行数，把切点位�
 硬杀后环为空）的备机由在线 bootstrap 自动重建，
 `tests/standby_bootstrap_test.rs` 用两个真实进程验收：备机硬杀期间主库
 写好足以淘汰环的若干代，重启后备机自动收敛并在切点后继续实时复制。
+同一套件还验收主库硬杀：硬杀飞行中的 `INSERT OVERWRITE` 主库并重启（环
+为空），备机必须自动走在线 bootstrap 收敛到主库恢复出的那一代，且主库与
+备机的表清单版本经镜像持久化文件对齐，后续实时写入继续保持对齐。
 
 ## 网络协议
 
@@ -158,7 +167,7 @@ REPL_HELLO 要求登录会话与 hello 用户一致，且用户持有 `REPLICATI
 | flush/seal 发射点 | `src/storage/core/batch_writer.rs`、`src/storage/segment_manager/lifecycle.rs`、`buffered_write.rs` |
 | 主库会话（鉴权、历史续传、段拉取） | `src/net/handler.rs`（`handle_repl_*`） |
 | 备机 applier | `src/storage/replication/standby.rs` |
-| 备机清单版本镜像 | `src/storage/replication/manifest_mirror.rs` |
+| 备机清单版本镜像 | `src/storage/replication/manifest_mirror.rs`（按数据目录登记，同进程多备机互不串台） |
 | 备机清单对账（段 ID、删除数） | `src/storage/replication/standby.rs`（`verify_manifest_effects`） |
 | 备机提交驱动的段搬运/退役 | `src/storage/replication/standby.rs`（`materialize_added_segments`） |
 | 在线 bootstrap 切点采集 / 载荷编解码 | `src/storage/replication/bootstrap.rs`（`capture`、`BootstrapCut`） |

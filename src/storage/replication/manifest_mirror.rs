@@ -56,9 +56,21 @@ struct MirrorState {
     entries: HashMap<(String, String), MirrorEntry>,
 }
 
-fn state() -> &'static Mutex<Option<MirrorState>> {
-    static STATE: OnceLock<Mutex<Option<MirrorState>>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(None))
+/// 每个数据目录一份镜像状态：同进程托管多个备机（测试场景/嵌入式）时互不
+/// 串台，与主库清单出口按数据目录登记的做法一致。
+type MirrorStates = HashMap<PathBuf, MirrorState>;
+
+fn state() -> &'static Mutex<MirrorStates> {
+    static STATE: OnceLock<Mutex<MirrorStates>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mirror_for<'a>(states: &'a mut MirrorStates, data_dir: &Path) -> &'a mut MirrorState {
+    states.entry(data_dir.to_path_buf()).or_insert_with(|| MirrorState {
+        path: versions_path(data_dir),
+        loaded: false,
+        entries: HashMap::new(),
+    })
 }
 
 fn versions_path(data_dir: &Path) -> PathBuf {
@@ -133,11 +145,7 @@ pub(crate) fn apply_record(
 ) -> Result<CommitEffects> {
     let version = record.version();
     let mut guard = state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let state = guard.get_or_insert_with(|| MirrorState {
-        path: versions_path(data_dir),
-        loaded: false,
-        entries: HashMap::new(),
-    });
+    let state = mirror_for(&mut guard, data_dir);
     ensure_loaded(state);
     let key = (db.to_string(), table.to_string());
     let entry = state.entries.entry(key).or_insert_with(|| MirrorEntry {
@@ -215,7 +223,6 @@ pub(crate) fn apply_record(
 /// after a restart they are empty anyway (only versions persist), which the
 /// retire/delete effect lookups already tolerate.
 pub(crate) fn seed(data_dir: &Path, entries: &[(String, String, u64)]) -> Result<()> {
-    let mut guard = state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut fresh = MirrorState {
         path: versions_path(data_dir),
         loaded: true,
@@ -236,24 +243,29 @@ pub(crate) fn seed(data_dir: &Path, entries: &[(String, String, u64)]) -> Result
         );
     }
     persist(&fresh)?;
-    *guard = Some(fresh);
+    let mut guard = state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(data_dir.to_path_buf(), fresh);
     Ok(())
 }
 
 #[doc(hidden)]
 pub fn version(db: &str, table: &str) -> Option<u64> {
     let guard = state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let state = guard.as_ref()?;
-    state
-        .entries
-        .get(&(db.to_string(), table.to_string()))
-        .map(|entry| entry.manifest.version())
+    for state in guard.values() {
+        if let Some(entry) = state
+            .entries
+            .get(&(db.to_string(), table.to_string()))
+        {
+            return Some(entry.manifest.version());
+        }
+    }
+    None
 }
 
 #[doc(hidden)]
 pub fn reset() {
     let mut guard = state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = None;
+    guard.clear();
 }
 
 #[cfg(test)]
