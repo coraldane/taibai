@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,104 @@ pub struct UniqueRowLocation {
     pub row_id: u64,
 }
 
+const UNIQUE_INDEX_BLOOM_BITS_PER_ENTRY: usize = 10;
+const UNIQUE_INDEX_BLOOM_HASHES: u32 = 7;
+
+/// Per-layer Bloom filter answering "is this encoded key possibly present?"
+/// without touching a single index block. Encoded numeric keys are stored
+/// little-endian, so their byte order is unrelated to insertion order; without
+/// a filter a 5000-key INSERT probes blocks scattered across the entire base
+/// and every run layer. False positives only cost an exact block lookup;
+/// false negatives are impossible because every pushed entry is inserted.
+pub(super) struct UniqueIndexBloom {
+    bits: Vec<u8>,
+    bit_count: usize,
+}
+
+fn bloom_mix(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e3779b97f4a7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+    value ^ (value >> 31)
+}
+
+fn bloom_hashes(key: &[u8]) -> (u64, u64) {
+    let mut raw = 0xcbf29ce484222325u64;
+    for &byte in key {
+        raw ^= byte as u64;
+        raw = raw.wrapping_mul(0x100000001b3);
+    }
+    let h1 = bloom_mix(raw) | 1;
+    let h2 = bloom_mix(raw ^ 0xa0761d6478bd642f) | 1;
+    (h1, h2)
+}
+
+impl UniqueIndexBloom {
+    pub(super) fn with_expected_entries(expected_entries: usize) -> Option<Self> {
+        if expected_entries == 0 {
+            return None;
+        }
+        let bit_count = expected_entries
+            .saturating_mul(UNIQUE_INDEX_BLOOM_BITS_PER_ENTRY)
+            .max(64);
+        let bytes = bit_count.div_ceil(8);
+        Some(Self {
+            bits: vec![0u8; bytes],
+            bit_count,
+        })
+    }
+
+    pub(super) fn from_parts(bit_count: usize, bits: Vec<u8>) -> Result<Option<Self>> {
+        if bit_count == 0 {
+            if !bits.is_empty() {
+                return Err(TaibaiError::Storage(
+                    "corrupt unique index bloom filter".to_string(),
+                ));
+            }
+            return Ok(None);
+        }
+        if bits.len() != bit_count.div_ceil(8) {
+            return Err(TaibaiError::Storage(
+                "corrupt unique index bloom filter".to_string(),
+            ));
+        }
+        Ok(Some(Self { bits, bit_count }))
+    }
+
+    pub(super) fn bit_count(&self) -> usize {
+        self.bit_count
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bits
+    }
+
+    fn bit_index(hash: u64, bit_count: usize) -> usize {
+        ((hash as u128 * bit_count as u128) >> 64) as usize
+    }
+
+    pub(super) fn insert(&mut self, key: &[u8]) {
+        let (h1, h2) = bloom_hashes(key);
+        for i in 0..UNIQUE_INDEX_BLOOM_HASHES {
+            let combined = h1.wrapping_add((i as u64).wrapping_mul(h2));
+            let bit = Self::bit_index(combined, self.bit_count);
+            self.bits[bit >> 3] |= 1 << (bit & 7);
+        }
+    }
+
+    pub(super) fn may_contain(&self, key: &[u8]) -> bool {
+        let (h1, h2) = bloom_hashes(key);
+        for i in 0..UNIQUE_INDEX_BLOOM_HASHES {
+            let combined = h1.wrapping_add((i as u64).wrapping_mul(h2));
+            let bit = Self::bit_index(combined, self.bit_count);
+            if self.bits[bit >> 3] & (1 << (bit & 7)) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UniqueIndexEntry {
     pub key: Vec<ScalarValue>,
@@ -48,12 +146,24 @@ pub(super) struct UniqueIndexState {
     pub(super) progress: RwLock<UniqueIndexProgress>,
     pub(super) mutation_lock: Mutex<()>,
     pub(super) compaction_in_flight: AtomicBool,
+    /// True between a compaction snapshot and publish: the delta file must
+    /// stay append-only so publish can slice the post-snapshot suffix by
+    /// byte offset; concurrent run flushes spill entries to run layers
+    /// without rewriting the delta file.
+    pub(super) compaction_snapshot_active: AtomicBool,
+    /// Locations spilled into concurrent run layers while a compaction
+    /// snapshot is active; publish uses this to drop the matching duplicate
+    /// entries from the post-snapshot delta suffix.
+    pub(super) compaction_flushed: Mutex<HashSet<UniqueRowLocation>>,
+    pub(super) next_run_id: AtomicU64,
 }
 
 #[derive(Clone)]
 pub(super) struct UniqueIndexRun {
     pub(super) seq: u64,
+    pub(super) generation: u64,
     pub(super) base: Arc<UniqueIndexBase>,
+    pub(super) path: PathBuf,
 }
 
 #[derive(Default, Clone)]
@@ -108,12 +218,37 @@ impl UniqueIndexState {
             progress: RwLock::new(progress),
             mutation_lock: Mutex::new(()),
             compaction_in_flight: AtomicBool::new(false),
+            compaction_snapshot_active: AtomicBool::new(false),
+            compaction_flushed: Mutex::new(HashSet::new()),
+            next_run_id: AtomicU64::new(1),
         }
     }
 
     pub(super) fn with_runs(mut self, runs: Vec<UniqueIndexRun>) -> Self {
+        let max_seq = runs.iter().map(|run| run.seq).max().unwrap_or(0);
+        self.ensure_next_run_id_at_least(max_seq.saturating_add(1));
         self.runs = RwLock::new(runs);
         self
+    }
+
+    pub(super) fn ensure_next_run_id_at_least(&self, id: u64) {
+        let mut current = self.next_run_id.load(std::sync::atomic::Ordering::Acquire);
+        while current < id {
+            match self.next_run_id.compare_exchange(
+                current,
+                id,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    pub(super) fn allocate_run_id(&self) -> u64 {
+        self.next_run_id
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
     }
 
     pub(super) fn max_generation(&self) -> u64 {
@@ -121,8 +256,9 @@ impl UniqueIndexState {
             .runs
             .read()
             .unwrap()
-            .last()
-            .map(|run| run.seq)
+            .iter()
+            .map(|run| run.generation)
+            .max()
             .unwrap_or(0);
         let removed_max = self
             .delta
@@ -287,6 +423,7 @@ pub(super) struct UniqueIndexBase {
     pub(super) segment_watermarks: HashMap<String, u64>,
     /// Segment-path table shared by every block's location entries.
     paths: Vec<String>,
+    bloom: Option<UniqueIndexBloom>,
     backing: BlockBacking,
     cache: Mutex<BlockCache>,
 }
@@ -398,6 +535,32 @@ impl UniqueIndexBase {
                 "corrupt unique index entry count".to_string(),
             ));
         }
+        let footer_end = file_len - 8;
+        let mut bloom = None;
+        if file.stream_position()? < footer_end {
+            let remaining = footer_end - file.stream_position()?;
+            if remaining < 12 {
+                return Err(TaibaiError::Storage(
+                    "corrupt unique index bloom footer".to_string(),
+                ));
+            }
+            let bit_count = read_file_u64(&mut file)? as usize;
+            let byte_len = read_file_u32(&mut file)? as usize;
+            let bytes_start = file.stream_position()?;
+            if byte_len as u64 > footer_end - bytes_start {
+                return Err(TaibaiError::Storage(
+                    "corrupt unique index bloom filter".to_string(),
+                ));
+            }
+            let mut bits = vec![0u8; byte_len];
+            file.read_exact(&mut bits)?;
+            if file.stream_position()? != footer_end {
+                return Err(TaibaiError::Storage(
+                    "corrupt unique index bloom footer".to_string(),
+                ));
+            }
+            bloom = UniqueIndexBloom::from_parts(bit_count, bits)?;
+        }
         Ok(Self {
             db,
             table,
@@ -408,11 +571,17 @@ impl UniqueIndexBase {
             flush_epoch,
             segment_watermarks,
             paths,
+            bloom,
             backing: BlockBacking::File {
                 file: Mutex::new(file),
             },
             cache: Mutex::new(BlockCache::new(UNIQUE_INDEX_BLOCK_CACHE_BLOCKS)),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_bloom(&self) -> bool {
+        self.bloom.is_some()
     }
 
     /// Wrap an already-decoded legacy snapshot: blocks are pre-built in the
@@ -452,6 +621,7 @@ impl UniqueIndexBase {
             flush_epoch: data.flush_epoch,
             segment_watermarks: data.segment_watermarks,
             paths: Vec::new(),
+            bloom: None,
             backing: BlockBacking::Memory,
             cache: Mutex::new(cache),
         }
@@ -508,6 +678,11 @@ impl UniqueIndexBase {
         if self.blocks.is_empty() {
             return Ok(out);
         }
+        if let Some(bloom) = &self.bloom {
+            if !bloom.may_contain(encoded) {
+                return Ok(out);
+            }
+        }
         // First block whose first key is >= encoded; the previous one may
         // still hold the run's head, so start there.
         let mut block_idx = self
@@ -533,6 +708,89 @@ impl UniqueIndexBase {
                 return Ok(out);
             }
         }
+    }
+
+    /// Call `visit` for every location matching any key in `sorted_encoded_keys`
+    /// (ascending, deduplicated). Keys beyond the layer's last key short-circuit
+    /// the whole tail, and keys inside one block share a single block load, so
+    /// multi-key probes do not pay a directory binary search and cache touch per
+    /// key across every immutable layer. Stops and returns `Ok(true)` as soon as
+    /// `visit` returns `Ok(true)`.
+    pub(super) fn visit_matches_sorted<F>(
+        &self,
+        sorted_encoded_keys: &[Vec<u8>],
+        mut visit: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(&[u8], &UniqueRowLocation) -> Result<bool>,
+    {
+        if self.blocks.is_empty() || sorted_encoded_keys.is_empty() {
+            return Ok(false);
+        }
+        let candidates: Vec<&[u8]> = sorted_encoded_keys
+            .iter()
+            .map(Vec::as_slice)
+            .filter(|key| {
+                self.bloom
+                    .as_ref()
+                    .map_or(true, |bloom| bloom.may_contain(key))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let last_block = self.block(self.blocks.len() - 1)?;
+        let Some(last_key) = last_block.keys.last() else {
+            return Ok(false);
+        };
+        let end = candidates.partition_point(|key| *key <= last_key.as_slice());
+        if end == 0 {
+            return Ok(false);
+        }
+        let first_key = self.blocks[0].first_key.as_slice();
+        let start = candidates[..end].partition_point(|key| *key < first_key);
+        if start >= end {
+            return Ok(false);
+        }
+        let mut search_index = 0usize;
+        let mut loaded_index = usize::MAX;
+        let mut loaded_block: Option<Arc<UniqueIndexBlockEntries>> = None;
+        for encoded in &candidates[start..end] {
+            let encoded = *encoded;
+            while search_index < self.blocks.len()
+                && self.blocks[search_index].first_key.as_slice() < encoded
+            {
+                search_index += 1;
+            }
+            let mut block_idx = if search_index > 0 {
+                search_index - 1
+            } else if self.blocks[0].first_key.as_slice() > encoded {
+                continue;
+            } else {
+                0
+            };
+            loop {
+                if block_idx != loaded_index {
+                    loaded_block = Some(self.block(block_idx)?);
+                    loaded_index = block_idx;
+                }
+                let block = loaded_block.as_ref().unwrap();
+                let mut pos = block.keys.partition_point(|key| key.as_slice() < encoded);
+                while pos < block.keys.len() && block.keys[pos].as_slice() == encoded {
+                    if visit(encoded, &block.locations[pos])? {
+                        return Ok(true);
+                    }
+                    pos += 1;
+                }
+                let next = block_idx + 1;
+                if next < self.blocks.len() && self.blocks[next].first_key.as_slice() == encoded {
+                    block_idx = next;
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(false)
     }
 
     #[cfg(test)]

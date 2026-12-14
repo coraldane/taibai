@@ -4,8 +4,8 @@ use std::path::Path;
 
 use super::types::{
     PreparedUniqueIndexEntry, UniqueIndexBlock, UniqueIndexBlockEntries, UniqueIndexBlockRef,
-    UniqueIndexData, UniqueIndexDeltaState, UniqueIndexEntry, UniqueIndexProgress,
-    UniqueRowLocation,
+    UniqueIndexBloom, UniqueIndexData, UniqueIndexDeltaState, UniqueIndexEntry,
+    UniqueIndexProgress, UniqueRowLocation,
 };
 use crate::common::error::{Result, TaibaiError};
 use crate::types::scalar::ScalarValue;
@@ -36,9 +36,19 @@ pub(super) const UNIQUE_INDEX_DELTA_COMPACT_BASE_RATIO: u64 = 2;
 pub(super) const UNIQUE_INDEX_RUN_FLUSH_MIN_ENTRIES: u64 = 16_384;
 #[cfg(not(test))]
 pub(super) const UNIQUE_INDEX_RUN_FLUSH_MIN_ENTRIES: u64 = 131_072;
-/// Cap on immutable run layers before background compaction folds them into
-/// the base snapshot; keeps per-key probes to a small fixed number of reads.
-pub(super) const UNIQUE_INDEX_MAX_RUN_LAYERS: usize = 8;
+/// Number of similarly sized immutable run layers merged into one larger run.
+#[cfg(test)]
+pub(super) const UNIQUE_INDEX_RUN_MERGE_FANOUT: usize = 4;
+#[cfg(not(test))]
+pub(super) const UNIQUE_INDEX_RUN_MERGE_FANOUT: usize = 8;
+/// Upper bound on the total input entries of one run-only merge. Run layers
+/// larger than this are left alone so a single background merge always
+/// stays bounded; query probes still skip absent keys through each layer's
+/// Bloom filter and sorted block directory.
+#[cfg(test)]
+pub(super) const UNIQUE_INDEX_RUN_MERGE_MAX_ENTRIES: usize = 128 * 1024;
+#[cfg(not(test))]
+pub(super) const UNIQUE_INDEX_RUN_MERGE_MAX_ENTRIES: usize = 2 * 1024 * 1024;
 
 pub(super) fn unique_index_delta_needs_compaction(delta_count: u64, base_count: usize) -> bool {
     let threshold = UNIQUE_INDEX_DELTA_COMPACT_MIN_ENTRIES
@@ -77,6 +87,7 @@ pub(super) struct UniqueIndexBaseWriter<W: Write> {
     paths: Vec<String>,
     path_ids: HashMap<String, u32>,
     metadata_bytes: usize,
+    bloom: Option<UniqueIndexBloom>,
 }
 
 impl<W: Write> UniqueIndexBaseWriter<W> {
@@ -86,6 +97,7 @@ impl<W: Write> UniqueIndexBaseWriter<W> {
         table: &str,
         index_name: &str,
         columns: Vec<String>,
+        expected_entries: usize,
     ) -> Result<Self> {
         let mut out = Self {
             writer,
@@ -102,6 +114,7 @@ impl<W: Write> UniqueIndexBaseWriter<W> {
             paths: Vec::new(),
             path_ids: HashMap::new(),
             metadata_bytes: 0,
+            bloom: UniqueIndexBloom::with_expected_entries(expected_entries),
         };
         let mut header = Vec::with_capacity(64);
         header.extend_from_slice(UNIQUE_INDEX_MAGIC_V6);
@@ -125,6 +138,7 @@ impl<W: Write> UniqueIndexBaseWriter<W> {
             )
             .saturating_add(self.run.capacity())
             .saturating_add(self.run_first_key.capacity())
+            .saturating_add(self.bloom.as_ref().map_or(0, |bloom| bloom.bytes().len()))
     }
 
     fn write_all_bytes(&mut self, bytes: &[u8]) -> Result<()> {
@@ -155,6 +169,9 @@ impl<W: Write> UniqueIndexBaseWriter<W> {
     ) -> Result<()> {
         if self.run_entries == 0 {
             self.run_first_key = encoded_key.to_vec();
+        }
+        if let Some(bloom) = &mut self.bloom {
+            bloom.insert(encoded_key);
         }
         let prefix_len = common_prefix_len(&self.run_first_key, encoded_key);
         put_varint(&mut self.run, prefix_len as u64);
@@ -219,6 +236,10 @@ impl<W: Write> UniqueIndexBaseWriter<W> {
         for (segment_path, row_count) in segment_watermarks {
             put_string(&mut footer, segment_path);
             put_u64(&mut footer, *row_count);
+        }
+        if let Some(bloom) = &self.bloom {
+            put_u64(&mut footer, bloom.bit_count() as u64);
+            put_bytes(&mut footer, bloom.bytes());
         }
         let footer_offset = self.bytes_written;
         self.write_all_bytes(&footer)?;
@@ -320,15 +341,30 @@ pub(super) fn append_prepared_unique_index_delta(
 /// segment), so they must be retired here; real locations of the same key
 /// (e.g. pre-existing duplicate rows) stay untouched and remain individually
 /// checkable through tombstone/retirement liveness.
+#[cfg(test)]
 pub(super) fn append_unique_index_replacement_delta(
     path: &Path,
     entries: &[PreparedUniqueIndexEntry],
 ) -> Result<()> {
+    let retire = vec![true; entries.len()];
+    append_unique_index_replacement_delta_with_retire(path, entries, &retire)
+}
+
+/// Like [`append_unique_index_replacement_delta`], but records without
+/// `retire_placeholder[i]` only drop the key's empty-path placeholder from the
+/// delta (`PlaceholderDrop`) instead of adding a persistent cross-layer
+/// retirement mark (`PlaceholderRetire`).
+pub(super) fn append_unique_index_replacement_delta_with_retire(
+    path: &Path,
+    entries: &[PreparedUniqueIndexEntry],
+    retire_placeholder: &[bool],
+) -> Result<()> {
+    debug_assert_eq!(entries.len(), retire_placeholder.len());
     let mut body = Vec::new();
-    for addition in entries {
+    for (idx, addition) in entries.iter().enumerate() {
         let entry = &addition.entry;
         let mut retired = Vec::new();
-        retired.push(5);
+        retired.push(if retire_placeholder[idx] { 5 } else { 7 });
         put_bytes(&mut retired, &addition.encoded_key);
         write_u32(&mut body, retired.len() as u32)?;
         body.extend_from_slice(&retired);
@@ -455,9 +491,9 @@ pub(super) fn rewrite_unique_index_delta_entries(
         write_u32(&mut file, record.len() as u32)?;
         file.write_all(&record)?;
     }
-    let file = file
-        .into_inner()
-        .map_err(|error| TaibaiError::Storage(format!("unique index delta rewrite failed: {}", error)))?;
+    let file = file.into_inner().map_err(|error| {
+        TaibaiError::Storage(format!("unique index delta rewrite failed: {}", error))
+    })?;
     file.sync_all()?;
     std::fs::rename(&tmp, path)?;
     Ok(())
@@ -533,6 +569,23 @@ pub(super) enum UniqueIndexDeltaRecord {
     /// superseded by a materialized segment location recorded right after
     /// it. Real locations of the same key are untouched.
     PlaceholderRetire(Vec<u8>),
+    /// Same placeholder removal on replay, but the key never had a placeholder
+    /// spill into an immutable layer, so no cross-layer retirement mark is
+    /// kept. This keeps the persisted `placeholder_retired` set bounded
+    /// during sustained imports.
+    PlaceholderDrop(Vec<u8>),
+}
+
+fn apply_placeholder_removal(state: &mut UniqueIndexDeltaState, encoded: Vec<u8>) {
+    if let Some(locations) = state.key_locations.get_mut(&encoded) {
+        let before = locations.len();
+        locations.retain(|location| !location.segment_path.is_empty());
+        let removed = before - locations.len();
+        state.entry_count = state.entry_count.saturating_sub(removed as u64);
+        if locations.is_empty() {
+            state.key_locations.remove(&encoded);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -589,16 +642,11 @@ impl UniqueIndexDelta {
                         .insert(super::state_ops::normalize_unique_segment_path(&path));
                 }
                 UniqueIndexDeltaRecord::PlaceholderRetire(encoded) => {
-                    if let Some(locations) = state.key_locations.get_mut(&encoded) {
-                        let before = locations.len();
-                        locations.retain(|location| !location.segment_path.is_empty());
-                        let removed = before - locations.len();
-                        state.entry_count = state.entry_count.saturating_sub(removed as u64);
-                        if locations.is_empty() {
-                            state.key_locations.remove(&encoded);
-                        }
-                    }
+                    apply_placeholder_removal(&mut state, encoded.clone());
                     state.placeholder_retired.insert(encoded);
+                }
+                UniqueIndexDeltaRecord::PlaceholderDrop(encoded) => {
+                    apply_placeholder_removal(&mut state, encoded);
                 }
             }
         }
@@ -736,9 +784,16 @@ pub(super) fn decode_unique_index_delta_records(
             6 => {
                 let encoded_key = read_bytes(&mut record_cursor)?;
                 let generation = read_u64(&mut record_cursor)?;
+                delta.records.push(UniqueIndexDeltaRecord::RemovedKeyAt(
+                    encoded_key,
+                    generation,
+                ));
+            }
+            7 => {
+                let encoded_key = read_bytes(&mut record_cursor)?;
                 delta
                     .records
-                    .push(UniqueIndexDeltaRecord::RemovedKeyAt(encoded_key, generation));
+                    .push(UniqueIndexDeltaRecord::PlaceholderDrop(encoded_key));
             }
             other => {
                 return Err(TaibaiError::Storage(format!(

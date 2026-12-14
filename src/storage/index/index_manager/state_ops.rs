@@ -109,6 +109,14 @@ pub(super) fn replay_unique_index_delta_with_generations(
                     }
                     placeholder_retired.insert(encoded);
                 }
+                UniqueIndexDeltaRecord::PlaceholderDrop(encoded) => {
+                    if let Some(locations) = additions.get_mut(&encoded) {
+                        locations.retain(|location| !location.segment_path.is_empty());
+                        if locations.is_empty() {
+                            additions.remove(&encoded);
+                        }
+                    }
+                }
             }
         }
     }
@@ -263,7 +271,7 @@ pub(super) fn stream_merge_unique_index_layers<W: Write>(
     let mut cursors: Vec<LayerCursor> = Vec::with_capacity(1 + runs.len());
     cursors.push(LayerCursor::new(0, base));
     for run in runs {
-        cursors.push(LayerCursor::new(run.seq, run.base.as_ref()));
+        cursors.push(LayerCursor::new(run.generation, run.base.as_ref()));
     }
     let mut delta_keys: Vec<(Vec<u8>, Vec<UniqueRowLocation>)> = additions.into_iter().collect();
     delta_keys.sort_by(|left, right| left.0.cmp(&right.0));
@@ -273,20 +281,14 @@ pub(super) fn stream_merge_unique_index_layers<W: Write>(
         let mut next_key: Option<Vec<u8>> = None;
         for cursor in &mut cursors {
             if let Some(key) = cursor.peek_key()? {
-                if next_key
-                    .as_deref()
-                    .is_none_or(|current| key < current)
-                {
+                if next_key.as_deref().is_none_or(|current| key < current) {
                     next_key = Some(key.to_vec());
                 }
             }
         }
         if delta_pos < delta_keys.len() {
             let key = delta_keys[delta_pos].0.as_slice();
-            if next_key
-                .as_deref()
-                .is_none_or(|current| key < current)
-            {
+            if next_key.as_deref().is_none_or(|current| key < current) {
                 next_key = Some(key.to_vec());
             }
         }
@@ -336,6 +338,69 @@ pub(super) fn stream_merge_unique_index_layers<W: Write>(
     Ok(())
 }
 
+/// Merge only the selected immutable run layers into a new sorted run,
+/// filtering entries hidden by the snapshot's removals, tombstones and
+/// retired paths. The pending delta is left untouched in its append-only
+/// file, so this pass never rewrites the growing base snapshot.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stream_merge_unique_index_runs<W: Write>(
+    runs: &[UniqueIndexRun],
+    removed_keys: &HashSet<Vec<u8>>,
+    removed_generations: &HashMap<Vec<u8>, u64>,
+    tombstones: &HashSet<UniqueRowLocation>,
+    retired_paths: &HashSet<String>,
+    placeholder_retired: &HashSet<Vec<u8>>,
+    writer: &mut UniqueIndexBaseWriter<W>,
+) -> Result<()> {
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let tombstone_index = UniqueTombstoneIndex::build(tombstones);
+    let mut cursors: Vec<LayerCursor> = Vec::with_capacity(runs.len());
+    for run in runs {
+        cursors.push(LayerCursor::new(run.generation, run.base.as_ref()));
+    }
+    loop {
+        let mut next_key: Option<Vec<u8>> = None;
+        for cursor in &mut cursors {
+            if let Some(key) = cursor.peek_key()? {
+                if next_key.as_deref().is_none_or(|current| key < current) {
+                    next_key = Some(key.to_vec());
+                }
+            }
+        }
+        let Some(key) = next_key else {
+            break;
+        };
+        let mut placeholder_seen = false;
+        for cursor in &mut cursors {
+            let generation = cursor.generation;
+            loop {
+                let matches = cursor
+                    .peek_key()?
+                    .is_some_and(|entry_key| entry_key == key.as_slice());
+                if !matches {
+                    break;
+                }
+                let (_, location) = cursor.take().unwrap();
+                if layer_entry_hidden(removed_keys, removed_generations, &key, generation) {
+                    continue;
+                }
+                emit_unique_location(
+                    writer,
+                    &key,
+                    &location,
+                    &tombstone_index,
+                    retired_paths,
+                    placeholder_retired,
+                    &mut placeholder_seen,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn unique_index_key(db: &str, table: &str, index_name: &str) -> String {
     format!("{}\0{}\0{}", db, table, index_name.to_ascii_lowercase())
 }
@@ -365,12 +430,14 @@ pub(super) fn unique_index_state_contains_any_key(
     if sorted_encoded_keys.is_empty() {
         return Ok(false);
     }
+    let t0 = std::time::Instant::now();
     let runs = state.runs_snapshot();
     let delta = state.delta.read().unwrap();
     // One O(tombstones) index build answers every probe below in O(1); the
     // previous per-location linear scan made large tombstone sets quadratic
     // across the probed keys.
     let tombstone_index = UniqueTombstoneIndex::build(&delta.tombstones);
+    let delta_entries = delta.key_locations.len();
     for encoded in sorted_encoded_keys {
         if let Some(locations) = delta.key_locations.get(encoded.as_slice()) {
             for location in locations {
@@ -388,38 +455,49 @@ pub(super) fn unique_index_state_contains_any_key(
             }
         }
     }
-    for encoded in sorted_encoded_keys {
-        let placeholder_retired = delta.placeholder_retired.contains(encoded.as_slice());
-        if !unique_index_layer_hidden(&delta, encoded, 0) {
-            for location in state.base.find_locations(encoded)? {
-                if location.segment_path.is_empty() && placeholder_retired {
-                    continue;
-                }
-                if !tombstone_index.contains(&location)
-                    && !is_retired_path(&delta.retired_paths, &location.segment_path)
-                    && unique_index_entry_location_is_live(segment_mgr, &location)?
-                {
-                    return Ok(true);
-                }
-            }
+    let t1 = std::time::Instant::now();
+    let placeholder_retired = &delta.placeholder_retired;
+    let location_is_visible = |encoded: &[u8], location: &UniqueRowLocation| -> Result<bool> {
+        if location.segment_path.is_empty() && placeholder_retired.contains(encoded) {
+            return Ok(false);
         }
-        for run in &runs {
-            if unique_index_layer_hidden(&delta, encoded, run.seq) {
-                continue;
+        if tombstone_index.contains(location)
+            || is_retired_path(&delta.retired_paths, &location.segment_path)
+        {
+            return Ok(false);
+        }
+        unique_index_entry_location_is_live(segment_mgr, location)
+    };
+    if state
+        .base
+        .visit_matches_sorted(sorted_encoded_keys, |encoded, location| {
+            if unique_index_layer_hidden(&delta, encoded, 0) {
+                return Ok(false);
             }
-            for location in run.base.find_locations(encoded)? {
-                if location.segment_path.is_empty() && placeholder_retired {
-                    continue;
+            location_is_visible(encoded, location)
+        })?
+    {
+        return Ok(true);
+    }
+    let t2 = std::time::Instant::now();
+    for run in &runs {
+        let generation = run.generation;
+        if run
+            .base
+            .visit_matches_sorted(sorted_encoded_keys, |encoded, location| {
+                if unique_index_layer_hidden(&delta, encoded, generation) {
+                    return Ok(false);
                 }
-                if !tombstone_index.contains(&location)
-                    && !is_retired_path(&delta.retired_paths, &location.segment_path)
-                    && unique_index_entry_location_is_live(segment_mgr, &location)?
-                {
-                    return Ok(true);
-                }
-            }
+                location_is_visible(encoded, location)
+            })?
+        {
+            return Ok(true);
         }
     }
+    let t3 = std::time::Instant::now();
+    super::log_index_profile("contains_delta", delta_entries, t1 - t0);
+    super::log_index_profile("contains_base", state.base.blocks.len(), t2 - t1);
+    super::log_index_profile("contains_runs", runs.len(), t3 - t2);
     Ok(false)
 }
 
@@ -459,7 +537,7 @@ pub(super) fn unique_index_state_contains_key(
         }
     }
     for run in &runs {
-        if unique_index_layer_hidden(&delta, encoded_key, run.seq) {
+        if unique_index_layer_hidden(&delta, encoded_key, run.generation) {
             continue;
         }
         for location in run.base.find_locations(encoded_key)? {
@@ -518,35 +596,49 @@ pub(super) fn build_unique_index_blocks(encoded_keys: &[Vec<u8>]) -> Vec<UniqueI
 /// either identity. Built once per operation instead of paying a linear
 /// `.any()` scan per probed location.
 pub(super) struct UniqueTombstoneIndex {
-    by_path: HashSet<(String, u64)>,
-    by_name: HashSet<(String, u64)>,
+    by_path: HashMap<String, HashSet<u64>>,
+    by_name: HashMap<String, HashSet<u64>>,
 }
 
 impl UniqueTombstoneIndex {
     pub(super) fn build(tombstones: &HashSet<UniqueRowLocation>) -> Self {
-        let mut by_path = HashSet::with_capacity(tombstones.len());
-        let mut by_name = HashSet::with_capacity(tombstones.len());
+        let mut by_path: HashMap<String, HashSet<u64>> = HashMap::new();
+        let mut by_name: HashMap<String, HashSet<u64>> = HashMap::new();
         for tombstone in tombstones {
-            by_path.insert((
-                normalize_unique_segment_path(&tombstone.segment_path),
-                tombstone.row_id,
-            ));
-            by_name.insert((
-                unique_segment_file_name(&tombstone.segment_path).unwrap_or_default(),
-                tombstone.row_id,
-            ));
+            by_path
+                .entry(normalize_unique_segment_path(&tombstone.segment_path))
+                .or_default()
+                .insert(tombstone.row_id);
+            if let Some(name) = unique_segment_file_name(&tombstone.segment_path) {
+                by_name.entry(name).or_default().insert(tombstone.row_id);
+            }
         }
         Self { by_path, by_name }
     }
 
     pub(super) fn contains(&self, location: &UniqueRowLocation) -> bool {
-        self.by_path.contains(&(
-            normalize_unique_segment_path(&location.segment_path),
-            location.row_id,
-        )) || self.by_name.contains(&(
-            unique_segment_file_name(&location.segment_path).unwrap_or_default(),
-            location.row_id,
-        ))
+        if self.by_path.is_empty() {
+            return false;
+        }
+        let path = location.segment_path.as_str();
+        let path_hit = if path.contains('\\') {
+            let normalized = normalize_unique_segment_path(path);
+            self.by_path
+                .get(normalized.as_str())
+                .is_some_and(|rows| rows.contains(&location.row_id))
+        } else {
+            self.by_path
+                .get(path)
+                .is_some_and(|rows| rows.contains(&location.row_id))
+        };
+        if path_hit {
+            return true;
+        }
+        Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| self.by_name.get(name))
+            .is_some_and(|rows| rows.contains(&location.row_id))
     }
 }
 

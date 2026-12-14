@@ -253,7 +253,6 @@ fn read_latest_sidecar_footer_from(meta_path: &Path) -> Result<Option<SidecarFoo
     file.read_to_end(&mut buf)?;
 
     let mut offset = 0usize;
-    let mut latest: Option<SidecarFooter> = None;
     let mut state: Option<SidecarState> = None;
 
     while offset + V3_RECORD_HEADER_SIZE + RECORD_CRC_SIZE <= buf.len() {
@@ -318,13 +317,10 @@ fn read_latest_sidecar_footer_from(meta_path: &Path) -> Result<Option<SidecarFoo
             _ => break,
         }
 
-        if let Some(existing) = &state {
-            latest = Some(existing.to_footer());
-        }
         offset = record_end;
     }
 
-    Ok(latest)
+    Ok(state.map(|state| state.to_footer()))
 }
 
 pub fn append_sidecar_footer(segment_path: &Path, data_end: u64, footer: &[u8]) -> Result<()> {

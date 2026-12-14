@@ -17,6 +17,8 @@ mod types;
 use self::codec::*;
 #[cfg(test)]
 use self::compaction::UniqueIndexCompactionJob;
+#[cfg(test)]
+use self::compaction::UniqueIndexRunMergeJob;
 use self::state_ops::*;
 use self::types::*;
 pub use self::types::{
@@ -223,6 +225,7 @@ impl IndexManager {
             table,
             index_name,
             data.columns.clone(),
+            data.entries.len(),
         )?;
         for (encoded, entry) in data.encoded_keys.iter().zip(&data.entries) {
             writer.push_entry(encoded, &entry.location)?;
@@ -308,16 +311,17 @@ impl IndexManager {
             }
             let base_reader = self.open_unique_index_base(&path)?;
             let mut runs = Vec::new();
-            for (seq, run_path) in unique_index_run_files(&dir, &base)? {
+            for (seq, generation, run_path) in unique_index_run_files(&dir, &base)? {
                 let run_base = self.open_unique_index_base(&run_path)?;
                 runs.push(UniqueIndexRun {
                     seq,
+                    generation,
                     base: Arc::new(run_base),
+                    path: run_path,
                 });
             }
             let delta = read_index_file_if_present(&dir.join(format!("{}.delta.tbi", base)))?;
-            let progress =
-                read_index_file_if_present(&dir.join(format!("{}.progress.tbi", base)))?;
+            let progress = read_index_file_if_present(&dir.join(format!("{}.progress.tbi", base)))?;
             (base_reader, runs, delta, progress)
         };
         let delta = match delta_bytes {
@@ -531,18 +535,19 @@ impl IndexManager {
             .get(&cache_key)
             .is_some_and(|current| Arc::ptr_eq(current, state));
         if !is_current {
-            // Another thread refreshed (or replaced) the state concurrently;
-            // reuse its result instead of falling back to a full rebuild.
-            return Ok(self
-                .unique_indexes
-                .read()
-                .unwrap()
-                .get(&cache_key)
-                .filter(|current| {
-                    current.progress_epoch()
-                        == Some(self.segment_mgr.memtable_flush_epoch(db, table))
-                })
-                .cloned());
+            // Another thread refreshed, compacted, or replaced the state
+            // concurrently. Retry against the newly installed state instead
+            // of returning `None` (which would make the caller fall back to
+            // a full-table validation scan).
+            let current = self.unique_indexes.read().unwrap().get(&cache_key).cloned();
+            drop(_mutation_guard);
+            let Some(current) = current else {
+                return Ok(None);
+            };
+            if current.progress_epoch() == Some(self.segment_mgr.memtable_flush_epoch(db, table)) {
+                return Ok(Some(current));
+            }
+            return self.refresh_stale_unique_index_state(db, table, index_name, &current);
         }
         let prof_start = std::time::Instant::now();
         let progress_watermarks = state.progress_watermarks();
@@ -555,7 +560,9 @@ impl IndexManager {
                 let segment_path = seg_path.to_string_lossy().to_string();
                 let known_watermark = progress_watermarks.get(&segment_path).copied();
                 let reader_t = std::time::Instant::now();
-                let reader = self.segment_mgr.open_reader_cached(&seg_path)?;
+                let reader = self
+                    .segment_mgr
+                    .open_reader_for_incremental_scan(&seg_path)?;
                 let current_rows = reader.row_count();
                 let reader_open_us = reader_t.elapsed().as_micros() as u64;
                 if reader_open_us > 1000 {
@@ -633,8 +640,38 @@ impl IndexManager {
         let delta_path = self
             .unique_index_dir(db, table)
             .join(format!("{}.delta.tbi", sanitize_file_component(index_name)));
+        // A placeholder still sitting in the delta is removed in place; only a
+        // placeholder that already spilled into an immutable base/run layer
+        // needs a persistent cross-layer retirement mark. Marking every
+        // refreshed key would make `placeholder_retired` grow with the whole
+        // table and get re-sorted on every delta run rewrite.
+        let retire_placeholder = if state.compaction_snapshot_active.load(Ordering::Acquire) {
+            // A placeholder present in the snapshot delta will be merged
+            // into the compacted base; a PlaceholderDrop only clears the
+            // suffix delta and would let the base placeholder resurface.
+            vec![true; prepared_additions.len()]
+        } else {
+            let delta = state.delta.read().unwrap();
+            prepared_additions
+                .iter()
+                .map(|addition| {
+                    !delta
+                        .key_locations
+                        .get(&addition.encoded_key)
+                        .is_some_and(|locations| {
+                            locations
+                                .iter()
+                                .any(|location| location.segment_path.is_empty())
+                        })
+                })
+                .collect::<Vec<_>>()
+        };
         let delta_t = std::time::Instant::now();
-        append_unique_index_replacement_delta(&delta_path, &prepared_additions)?;
+        append_unique_index_replacement_delta_with_retire(
+            &delta_path,
+            &prepared_additions,
+            &retire_placeholder,
+        )?;
         log_index_profile(
             "stale_delta_append",
             prepared_additions.len(),
@@ -642,29 +679,32 @@ impl IndexManager {
         );
         let delta_count = {
             let mut delta = state.delta.write().unwrap();
-            for addition in prepared_additions {
+            for (addition, retire) in prepared_additions.into_iter().zip(retire_placeholder) {
                 // The flushed row's real location supersedes the key's
                 // empty-path placeholder (recorded at INSERT time); real
                 // locations of the same key stay untouched, matching the
-                // PlaceholderRetire+Entry pair written above.
-                let (removed, became_empty) = match delta.key_locations.get_mut(&addition.encoded_key)
-                {
-                    Some(locations) => {
-                        let before = locations.len();
-                        locations.retain(|location| !location.segment_path.is_empty());
-                        (before - locations.len(), locations.is_empty())
-                    }
-                    None => (0, false),
-                };
+                // PlaceholderRetire/PlaceholderDrop+Entry pair written above.
+                let (removed, became_empty) =
+                    match delta.key_locations.get_mut(&addition.encoded_key) {
+                        Some(locations) => {
+                            let before = locations.len();
+                            locations.retain(|location| !location.segment_path.is_empty());
+                            (before - locations.len(), locations.is_empty())
+                        }
+                        None => (0, false),
+                    };
                 delta.entry_count = delta.entry_count.saturating_sub(removed as u64);
                 if became_empty {
                     delta.key_locations.remove(&addition.encoded_key);
                 }
-                let encoded = addition.encoded_key.clone();
-                delta.placeholder_retired.insert(encoded.clone());
+                if retire {
+                    delta
+                        .placeholder_retired
+                        .insert(addition.encoded_key.clone());
+                }
                 delta
                     .key_locations
-                    .entry(encoded)
+                    .entry(addition.encoded_key)
                     .or_default()
                     .push(addition.entry.location);
                 delta.entry_count += 1;
@@ -674,13 +714,15 @@ impl IndexManager {
                 .saturating_add(delta.tombstones.len() as u64)
                 .saturating_add(delta.retired_paths.len() as u64)
         };
-        let mut needs_compaction =
-            unique_index_state_needs_compaction(state, delta_count);
-        if !needs_compaction
-            && self.flush_unique_index_delta_run_locked(db, table, index_name, state)?
-        {
-            needs_compaction = state.runs.read().unwrap().len() >= UNIQUE_INDEX_MAX_RUN_LAYERS;
+        let delta_needs_compaction =
+            unique_index_delta_needs_compaction(delta_count, state.base.entry_count);
+        let should_flush_run =
+            !delta_needs_compaction || state.compaction_in_flight.load(Ordering::Acquire);
+        if should_flush_run {
+            self.flush_unique_index_delta_run_locked(db, table, index_name, state)?;
         }
+        let needs_compaction =
+            delta_needs_compaction || unique_index_runs_need_merge(&state.runs.read().unwrap());
         state.set_progress(Some(epoch_before), watermarks);
         let prog_t = std::time::Instant::now();
         self.persist_unique_index_progress(db, table, index_name)?;
@@ -982,18 +1024,20 @@ impl IndexManager {
                     .saturating_add(delta.tombstones.len() as u64)
                     .saturating_add(delta.retired_paths.len() as u64)
             };
-            let mut needs_compaction =
-                unique_index_state_needs_compaction(&state, delta_count);
-            if !needs_compaction {
+            let delta_needs_compaction =
+                unique_index_delta_needs_compaction(delta_count, state.base.entry_count);
+            let should_flush_run =
+                !delta_needs_compaction || state.compaction_in_flight.load(Ordering::Acquire);
+            if should_flush_run {
                 crate::storage::statement_commit::flush_active()?;
-                if self.flush_unique_index_delta_run_locked(db, table, index_name, &state)? {
-                    needs_compaction = state.runs.read().unwrap().len() >= UNIQUE_INDEX_MAX_RUN_LAYERS;
-                }
+                self.flush_unique_index_delta_run_locked(db, table, index_name, &state)?;
             }
-            needs_compaction
+            delta_needs_compaction || unique_index_runs_need_merge(&state.runs.read().unwrap())
         };
         if needs_compaction
-            && !crate::storage::statement_commit::scope_active_for_path(&self.unique_index_dir(db, table))
+            && !crate::storage::statement_commit::scope_active_for_path(
+                &self.unique_index_dir(db, table),
+            )
         {
             self.try_dispatch_unique_index_compaction(db, table, index_name, &state);
         }
@@ -1149,9 +1193,7 @@ impl IndexManager {
             if let Err(error) = crate::storage::statement_commit::flush_active() {
                 return Err((index_name.clone(), error));
             }
-            if let Err(error) =
-                self.maintain_unique_index_delta(db, table, index_name, state)
-            {
+            if let Err(error) = self.maintain_unique_index_delta(db, table, index_name, state) {
                 return Err((index_name.clone(), error));
             }
         }
@@ -1218,7 +1260,9 @@ impl IndexManager {
             )
         };
         if needs_compaction
-            && !crate::storage::statement_commit::scope_active_for_path(&self.unique_index_dir(db, table))
+            && !crate::storage::statement_commit::scope_active_for_path(
+                &self.unique_index_dir(db, table),
+            )
         {
             self.try_dispatch_unique_index_compaction(db, table, index_name, &state);
         }
@@ -1295,7 +1339,9 @@ impl IndexManager {
             unique_index_delta_needs_compaction(delta_count, state.base.entry_count)
         };
         if needs_compaction
-            && !crate::storage::statement_commit::scope_active_for_path(&self.unique_index_dir(db, table))
+            && !crate::storage::statement_commit::scope_active_for_path(
+                &self.unique_index_dir(db, table),
+            )
         {
             self.try_dispatch_unique_index_compaction(db, table, index_name, &state);
         }
@@ -1370,7 +1416,9 @@ impl IndexManager {
             unique_index_delta_needs_compaction(delta_count, state.base.entry_count)
         };
         if needs_compaction
-            && !crate::storage::statement_commit::scope_active_for_path(&self.unique_index_dir(db, table))
+            && !crate::storage::statement_commit::scope_active_for_path(
+                &self.unique_index_dir(db, table),
+            )
         {
             self.try_dispatch_unique_index_compaction(db, table, index_name, &state);
         }
@@ -1485,23 +1533,25 @@ impl IndexManager {
             if !is_current {
                 return Ok(());
             }
-            let mut needs_compaction = {
+            let delta_needs_compaction = {
                 let delta = state.delta.read().unwrap();
                 let delta_count = delta
                     .entry_count
                     .saturating_add(delta.tombstones.len() as u64)
                     .saturating_add(delta.retired_paths.len() as u64);
-                unique_index_state_needs_compaction(state, delta_count)
+                unique_index_delta_needs_compaction(delta_count, state.base.entry_count)
             };
-            if !needs_compaction
-                && self.flush_unique_index_delta_run_locked(db, table, index_name, state)?
-            {
-                needs_compaction = state.runs.read().unwrap().len() >= UNIQUE_INDEX_MAX_RUN_LAYERS;
+            let should_flush_run =
+                !delta_needs_compaction || state.compaction_in_flight.load(Ordering::Acquire);
+            if should_flush_run {
+                self.flush_unique_index_delta_run_locked(db, table, index_name, state)?;
             }
-            needs_compaction
+            delta_needs_compaction || unique_index_runs_need_merge(&state.runs.read().unwrap())
         };
         if needs_compaction
-            && !crate::storage::statement_commit::scope_active_for_path(&self.unique_index_dir(db, table))
+            && !crate::storage::statement_commit::scope_active_for_path(
+                &self.unique_index_dir(db, table),
+            )
         {
             self.try_dispatch_unique_index_compaction(db, table, index_name, state);
         }
@@ -1519,9 +1569,6 @@ impl IndexManager {
         index_name: &str,
         state: &Arc<UniqueIndexState>,
     ) -> Result<bool> {
-        if state.compaction_in_flight.load(Ordering::Acquire) {
-            return Ok(false);
-        }
         crate::storage::statement_commit::flush_active()?;
         let dir = self.unique_index_dir(db, table);
         let base_name = sanitize_file_component(index_name);
@@ -1540,14 +1587,13 @@ impl IndexManager {
             }
             let mut entries = Vec::new();
             for (key, locations) in &delta.key_locations {
-                // Memtable placeholders (empty segment path) are existence
-                // markers just like flushed locations; spilling them too keeps
-                // the append-only delta file bounded during imports. A
-                // placeholder already superseded by a real location is dead
-                // and stays dropped.
-                let key_placeholder_retired = delta.placeholder_retired.contains(key.as_slice());
+                // Memtable placeholders (empty segment path) must stay in
+                // the delta: spilling them into an immutable layer forces a
+                // permanent `placeholder_retired` tombstone when the flushed
+                // row later records its real location, and that retired set
+                // would grow with every imported key.
                 for location in locations {
-                    if location.segment_path.is_empty() && key_placeholder_retired {
+                    if location.segment_path.is_empty() {
                         continue;
                     }
                     entries.push((key.clone(), location.clone()));
@@ -1560,8 +1606,12 @@ impl IndexManager {
         }
         std::fs::create_dir_all(&dir)?;
         run_entries.sort_by(|left, right| left.0.cmp(&right.0));
-        let seq = state.max_generation().saturating_add(1);
-        let final_path = dir.join(format!("{}.run.{:020}.tbi", base_name, seq));
+        let seq = state.allocate_run_id();
+        let generation = state.max_generation().saturating_add(1);
+        let final_path = dir.join(format!(
+            "{}.run.{:020}.g{:020}.tbi",
+            base_name, seq, generation
+        ));
         let tmp_path = final_path.with_extension("tbi.tmp");
         let file = std::fs::File::create(&tmp_path)?;
         let mut writer = UniqueIndexBaseWriter::new(
@@ -1570,6 +1620,7 @@ impl IndexManager {
             table,
             index_name,
             state.base.columns.clone(),
+            run_entries.len(),
         )?;
         for (key, location) in &run_entries {
             writer.push_entry(key, location)?;
@@ -1589,24 +1640,27 @@ impl IndexManager {
             }
         };
         let mut delta = state.delta.write().unwrap();
-        for (key, location) in &run_entries {
-            let mut remove_key = false;
-            if let Some(locations) = delta.key_locations.get_mut(key) {
-                locations.retain(|existing| existing != location);
-                remove_key = locations.is_empty();
-            }
-            if remove_key {
-                delta.key_locations.remove(key);
-            }
-        }
+        // Every materialized (non-empty-path) delta location was gathered
+        // into the run above, so rebuild the pending map with only live
+        // memtable placeholders in one pass instead of hashing every run
+        // entry back into the map.
+        let old_locations = std::mem::take(&mut delta.key_locations);
+        let placeholder_retired = delta.placeholder_retired.clone();
+        let mut new_locations = HashMap::new();
         let mut retained = Vec::new();
-        for (key, locations) in &delta.key_locations {
-            let key_retired = delta.placeholder_retired.contains(key.as_slice());
-            let scalar_key = decode_unique_key(key)?;
+        for (key, locations) in old_locations {
+            let mut kept = Vec::with_capacity(locations.len());
             for location in locations {
-                if location.segment_path.is_empty() && key_retired {
-                    continue;
+                if location.segment_path.is_empty() && !placeholder_retired.contains(key.as_slice())
+                {
+                    kept.push(location);
                 }
+            }
+            if kept.is_empty() {
+                continue;
+            }
+            let scalar_key = decode_unique_key(&key)?;
+            for location in &kept {
                 retained.push(PreparedUniqueIndexEntry {
                     encoded_key: key.clone(),
                     entry: UniqueIndexEntry {
@@ -1615,27 +1669,44 @@ impl IndexManager {
                     },
                 });
             }
+            new_locations.insert(key, kept);
         }
+        delta.key_locations = new_locations;
         delta.entry_count = retained.len() as u64;
-        let rewrite_result = {
-            let _publishing = self
-                .index_files
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            rewrite_unique_index_delta_entries(
-                &dir.join(format!("{}.delta.tbi", base_name)),
-                &retained,
-                &delta.placeholder_retired,
-            )
-        };
-        if let Err(error) = rewrite_result {
-            drop(delta);
-            let _ = std::fs::remove_file(&final_path);
-            return Err(error);
+        // While a compaction snapshot is live the delta file must stay
+        // append-only: publish slices post-snapshot records by byte offset.
+        // Record the spilled locations so publish can drop their duplicate
+        // entries from the suffix delta while keeping this run layer.
+        let snapshot_active = state.compaction_snapshot_active.load(Ordering::Acquire);
+        if snapshot_active {
+            let mut flushed = state.compaction_flushed.lock().unwrap();
+            for (_, location) in run_entries {
+                flushed.insert(location);
+            }
+        }
+        if !snapshot_active {
+            let rewrite_result = {
+                let _publishing = self
+                    .index_files
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                rewrite_unique_index_delta_entries(
+                    &dir.join(format!("{}.delta.tbi", base_name)),
+                    &retained,
+                    &delta.placeholder_retired,
+                )
+            };
+            if let Err(error) = rewrite_result {
+                drop(delta);
+                let _ = std::fs::remove_file(&final_path);
+                return Err(error);
+            }
         }
         state.runs.write().unwrap().push(UniqueIndexRun {
             seq,
+            generation,
             base: Arc::new(run_base),
+            path: final_path,
         });
         Ok(true)
     }
@@ -1665,10 +1736,7 @@ fn unique_index_run_prefix(base: &str) -> String {
     format!("{}.run.", base)
 }
 
-fn unique_index_run_files(
-    dir: &Path,
-    base: &str,
-) -> Result<Vec<(u64, PathBuf)>> {
+fn unique_index_run_files(dir: &Path, base: &str) -> Result<Vec<(u64, u64, PathBuf)>> {
     let prefix = unique_index_run_prefix(base);
     let mut runs = Vec::new();
     let entries = match std::fs::read_dir(dir) {
@@ -1685,26 +1753,63 @@ fn unique_index_run_files(
         else {
             continue;
         };
-        let Ok(seq) = middle.parse::<u64>() else {
+        let (seq_part, generation_part) = middle
+            .split_once(".g")
+            .map_or((middle, None), |(seq, generation)| (seq, Some(generation)));
+        let Ok(seq) = seq_part.parse::<u64>() else {
             continue;
         };
-        runs.push((seq, entry.path()));
+        let generation = match generation_part {
+            Some(part) => match part.parse::<u64>() {
+                Ok(generation) => generation,
+                Err(_) => continue,
+            },
+            None => seq,
+        };
+        runs.push((seq, generation, entry.path()));
     }
-    runs.sort_by_key(|(seq, _)| *seq);
+    runs.sort_by_key(|(seq, _, _)| *seq);
     Ok(runs)
 }
 
-fn remove_unique_index_run_files(dir: &Path, base: &str) {
-    if let Ok(runs) = unique_index_run_files(dir, base) {
-        for (_, path) in runs {
-            let _ = std::fs::remove_file(path);
+fn unique_index_select_run_merge_indices(runs: &[UniqueIndexRun]) -> Option<Vec<usize>> {
+    if runs.len() < UNIQUE_INDEX_RUN_MERGE_FANOUT {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..runs.len()).collect();
+    order.sort_by_key(|&idx| runs[idx].base.entry_count);
+    for start in 0..=order.len() - UNIQUE_INDEX_RUN_MERGE_FANOUT {
+        let group = &order[start..start + UNIQUE_INDEX_RUN_MERGE_FANOUT];
+        let min = runs[group[0]].base.entry_count.max(1);
+        let max = runs[group[group.len() - 1]].base.entry_count;
+        if max > min.saturating_mul(2) {
+            continue;
+        }
+        let total = group.iter().try_fold(0usize, |sum, &idx| {
+            sum.checked_add(runs[idx].base.entry_count)
+        });
+        if total.is_some_and(|total| total <= UNIQUE_INDEX_RUN_MERGE_MAX_ENTRIES) {
+            return Some(group.to_vec());
         }
     }
+    None
+}
+
+fn unique_index_runs_need_merge(runs: &[UniqueIndexRun]) -> bool {
+    unique_index_select_run_merge_indices(runs).is_some()
 }
 
 fn unique_index_state_needs_compaction(state: &UniqueIndexState, delta_count: u64) -> bool {
     unique_index_delta_needs_compaction(delta_count, state.base.entry_count)
-        || state.runs.read().unwrap().len() >= UNIQUE_INDEX_MAX_RUN_LAYERS
+        || unique_index_runs_need_merge(&state.runs.read().unwrap())
+}
+
+fn remove_unique_index_run_files(dir: &Path, base: &str) {
+    if let Ok(runs) = unique_index_run_files(dir, base) {
+        for (_, _, path) in runs {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn log_index_profile(stage: &str, rows: usize, elapsed: std::time::Duration) {

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use super::codec::*;
 use super::state_ops::*;
 use super::types::*;
+use super::unique_index_select_run_merge_indices;
 use super::IndexManager;
 use crate::common::error::Result;
 impl IndexManager {
@@ -43,7 +44,10 @@ impl IndexManager {
                     .saturating_add(delta.tombstones.len() as u64)
                     .saturating_add(delta.retired_paths.len() as u64)
             };
-            if unique_index_delta_needs_compaction(delta_count, state.base.entry_count) {
+            let needs_compaction =
+                unique_index_delta_needs_compaction(delta_count, state.base.entry_count)
+                    || unique_index_select_run_merge_indices(&state.runs.read().unwrap()).is_some();
+            if needs_compaction {
                 self.dispatch_unique_index_compaction(&db, &table, &index_name, &state);
             }
         }
@@ -94,22 +98,53 @@ impl IndexManager {
                 return;
             }
         }
+        let delta_needs_compaction = {
+            let delta = state.delta.read().unwrap();
+            let delta_count = delta
+                .entry_count
+                .saturating_add(delta.tombstones.len() as u64)
+                .saturating_add(delta.retired_paths.len() as u64);
+            unique_index_delta_needs_compaction(delta_count, state.base.entry_count)
+        };
+        let run_merge_needed = !delta_needs_compaction
+            && unique_index_select_run_merge_indices(&state.runs.read().unwrap()).is_some();
+        if !delta_needs_compaction && !run_merge_needed {
+            return;
+        }
         if state.compaction_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
-        let job = UniqueIndexCompactionJob::new(self, db, table, index_name, state);
-        #[cfg(test)]
-        {
-            job.run();
-        }
-        #[cfg(not(test))]
-        {
-            if std::thread::Builder::new()
-                .name("taibai-unique-index-compaction".to_string())
-                .spawn(move || job.run())
-                .is_err()
+        if delta_needs_compaction {
+            let job = UniqueIndexCompactionJob::new(self, db, table, index_name, state);
+            #[cfg(test)]
             {
-                state.compaction_in_flight.store(false, Ordering::Release);
+                job.run();
+            }
+            #[cfg(not(test))]
+            {
+                if std::thread::Builder::new()
+                    .name("taibai-unique-index-compaction".to_string())
+                    .spawn(move || job.run())
+                    .is_err()
+                {
+                    state.compaction_in_flight.store(false, Ordering::Release);
+                }
+            }
+        } else {
+            let job = UniqueIndexRunMergeJob::new(self, db, table, index_name, state);
+            #[cfg(test)]
+            {
+                job.run();
+            }
+            #[cfg(not(test))]
+            {
+                if std::thread::Builder::new()
+                    .name("taibai-unique-index-merge".to_string())
+                    .spawn(move || job.run())
+                    .is_err()
+                {
+                    state.compaction_in_flight.store(false, Ordering::Release);
+                }
             }
         }
     }
@@ -166,6 +201,10 @@ impl UniqueIndexCompactionJob {
     /// threshold crossing retries.
     fn run(self) {
         if let Err(_error) = self.execute() {}
+        self.state.compaction_flushed.lock().unwrap().clear();
+        self.state
+            .compaction_snapshot_active
+            .store(false, Ordering::Release);
         self.state
             .compaction_in_flight
             .store(false, Ordering::Release);
@@ -176,7 +215,8 @@ impl UniqueIndexCompactionJob {
             return Ok(());
         };
         let tmp_path = self.build_compacted_base(&snapshot)?;
-        if !self.publish(snapshot.delta_bytes.len(), &tmp_path)? {
+        let published = self.publish(snapshot.delta_bytes.len(), &tmp_path)?;
+        if !published {
             let _ = std::fs::remove_file(&tmp_path);
         }
         Ok(())
@@ -193,13 +233,7 @@ impl UniqueIndexCompactionJob {
         } else {
             Vec::new()
         };
-        let (
-            tombstones,
-            removed_keys,
-            removed_generations,
-            retired_paths,
-            placeholder_retired,
-        ) = {
+        let (tombstones, removed_keys, removed_generations, retired_paths, placeholder_retired) = {
             let delta = self.state.delta.read().unwrap();
             (
                 delta.tombstones.clone(),
@@ -213,6 +247,10 @@ impl UniqueIndexCompactionJob {
         let max_run_seq = runs.iter().map(|run| run.seq).max().unwrap_or(0);
         self.snapshot_max_run_seq
             .store(max_run_seq, Ordering::Release);
+        self.state.compaction_flushed.lock().unwrap().clear();
+        self.state
+            .compaction_snapshot_active
+            .store(true, Ordering::Release);
         Ok(Some(UniqueIndexCompactionSnapshot {
             delta_bytes,
             tombstones,
@@ -275,6 +313,18 @@ impl UniqueIndexCompactionJob {
         // advance during the merge and outranks this on restart.
         let flush_epoch = self.state.progress_epoch();
         let segment_watermarks = self.state.progress_watermarks();
+        let expected_entries = self
+            .state
+            .base
+            .entry_count
+            .saturating_add(
+                snapshot
+                    .runs
+                    .iter()
+                    .map(|run| run.base.entry_count)
+                    .sum::<usize>(),
+            )
+            .saturating_add(replayed.additions.values().map(Vec::len).sum::<usize>());
         let tmp = self.base_path().with_extension("keys.tbi.tmp");
         let file = std::fs::File::create(&tmp)?;
         let mut writer = UniqueIndexBaseWriter::new(
@@ -283,6 +333,7 @@ impl UniqueIndexCompactionJob {
             &self.state.base.table,
             &self.state.base.index_name,
             self.state.base.columns.clone(),
+            expected_entries,
         )?;
         stream_merge_unique_index_layers(
             &self.state.base,
@@ -333,14 +384,37 @@ impl UniqueIndexCompactionJob {
         } else {
             Vec::new()
         };
-        let suffix = current[snapshot_len.min(current.len())..].to_vec();
-        let suffix_state = decode_unique_index_delta_records(&suffix, 0)?.into_state()?;
+        // A delta file created after an absent snapshot starts with the
+        // format magic; snapshot_len == 0 means there was no file then.
+        let suffix_offset = if snapshot_len == 0 && current.starts_with(UNIQUE_INDEX_DELTA_MAGIC_V2)
+        {
+            UNIQUE_INDEX_DELTA_MAGIC_V2.len()
+        } else {
+            snapshot_len.min(current.len())
+        };
+        let suffix = current[suffix_offset..].to_vec();
+        let mut suffix_state = decode_unique_index_delta_records(&suffix, 0)?.into_state()?;
+        let flushed = {
+            let mut flushed = self.state.compaction_flushed.lock().unwrap();
+            std::mem::take(&mut *flushed)
+        };
+        if !flushed.is_empty() {
+            suffix_state.key_locations.retain(|_, locations| {
+                locations.retain(|location| !flushed.contains(location));
+                !locations.is_empty()
+            });
+            suffix_state.entry_count = suffix_state
+                .key_locations
+                .values()
+                .map(|locations| locations.len() as u64)
+                .sum();
+        }
         std::fs::rename(tmp_path, self.base_path())?;
         let snapshot_max_run_seq = self.snapshot_max_run_seq.load(Ordering::Acquire);
         let dir = self.index_dir();
         let base_name = sanitize_file_component(&self.index_name);
         if let Ok(run_files) = super::unique_index_run_files(&dir, &base_name) {
-            for (seq, path) in run_files {
+            for (seq, _generation, path) in run_files {
                 if seq <= snapshot_max_run_seq {
                     let _ = std::fs::remove_file(path);
                 }
@@ -372,13 +446,236 @@ impl UniqueIndexCompactionJob {
         // instead of reading by path.
         let base = UniqueIndexBase::open(&self.base_path())?;
         let progress = self.state.progress.read().unwrap().clone();
+        let next_run_id = self.state.next_run_id.load(Ordering::Acquire);
+        let new_state =
+            UniqueIndexState::with_progress(base, suffix_state, progress).with_runs(kept_runs);
+        new_state.ensure_next_run_id_at_least(next_run_id);
         self.unique_indexes.write().unwrap().insert(
             unique_index_key(&self.db, &self.table, &self.index_name),
-            Arc::new(
-                UniqueIndexState::with_progress(base, suffix_state, progress)
-                    .with_runs(kept_runs),
-            ),
+            Arc::new(new_state),
         );
+        self.state
+            .compaction_snapshot_active
+            .store(false, Ordering::Release);
+        Ok(true)
+    }
+}
+
+pub(super) struct UniqueIndexRunMergeSnapshot {
+    runs: Vec<UniqueIndexRun>,
+    removed_keys: HashSet<Vec<u8>>,
+    removed_generations: HashMap<Vec<u8>, u64>,
+    tombstones: HashSet<UniqueRowLocation>,
+    retired_paths: HashSet<String>,
+    placeholder_retired: HashSet<Vec<u8>>,
+    new_seq: u64,
+    generation: u64,
+}
+
+/// Background size-tiered merge of a bounded group of immutable run layers.
+/// The base snapshot and append-only delta stay untouched; only the selected
+/// run files are replaced by one merged run whose generation is the maximum
+/// input generation (post-snapshot removals have newer generations and keep
+/// hiding it).
+pub(super) struct UniqueIndexRunMergeJob {
+    db: String,
+    table: String,
+    index_name: String,
+    state: Arc<UniqueIndexState>,
+    unique_indexes: Arc<RwLock<HashMap<String, Arc<UniqueIndexState>>>>,
+    index_files: Arc<Mutex<()>>,
+    data_dir: PathBuf,
+}
+
+impl UniqueIndexRunMergeJob {
+    pub(super) fn new(
+        manager: &IndexManager,
+        db: &str,
+        table: &str,
+        index_name: &str,
+        state: &Arc<UniqueIndexState>,
+    ) -> Self {
+        Self {
+            db: db.to_string(),
+            table: table.to_string(),
+            index_name: index_name.to_string(),
+            state: Arc::clone(state),
+            unique_indexes: Arc::clone(&manager.unique_indexes),
+            index_files: Arc::clone(&manager.index_files),
+            data_dir: manager.data_dir.clone(),
+        }
+    }
+
+    fn run(self) {
+        if let Err(_error) = self.execute() {}
+        self.state
+            .compaction_in_flight
+            .store(false, Ordering::Release);
+    }
+
+    fn execute(&self) -> Result<()> {
+        let Some(snapshot) = self.snapshot()? else {
+            return Ok(());
+        };
+        let tmp = self.build_merged_run(&snapshot)?;
+        let published = self.publish_merged_run(&snapshot, &tmp)?;
+        if !published {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Ok(())
+    }
+
+    pub(super) fn snapshot(&self) -> Result<Option<UniqueIndexRunMergeSnapshot>> {
+        let _guard = self.state.mutation_lock.lock().unwrap();
+        if !self.state_is_current() {
+            return Ok(None);
+        }
+        let all_runs = self.state.runs_snapshot();
+        let Some(indices) = super::unique_index_select_run_merge_indices(&all_runs) else {
+            return Ok(None);
+        };
+        let runs: Vec<UniqueIndexRun> = indices
+            .into_iter()
+            .map(|idx| all_runs[idx].clone())
+            .collect();
+        let generation = runs.iter().map(|run| run.generation).max().unwrap_or(0);
+        let new_seq = self.state.allocate_run_id();
+        let (tombstones, removed_keys, removed_generations, retired_paths, placeholder_retired) = {
+            let delta = self.state.delta.read().unwrap();
+            (
+                delta.tombstones.clone(),
+                delta.removed_keys.clone(),
+                delta.removed_generations.clone(),
+                delta.retired_paths.clone(),
+                delta.placeholder_retired.clone(),
+            )
+        };
+        Ok(Some(UniqueIndexRunMergeSnapshot {
+            runs,
+            removed_keys,
+            removed_generations,
+            tombstones,
+            retired_paths,
+            placeholder_retired,
+            new_seq,
+            generation,
+        }))
+    }
+
+    fn state_is_current(&self) -> bool {
+        self.unique_indexes
+            .read()
+            .unwrap()
+            .get(&unique_index_key(&self.db, &self.table, &self.index_name))
+            .is_some_and(|current| Arc::ptr_eq(current, &self.state))
+    }
+
+    fn index_dir(&self) -> PathBuf {
+        self.data_dir
+            .join(&self.db)
+            .join(&self.table)
+            .join("indexes")
+            .join("unique")
+    }
+
+    fn run_path(&self, seq: u64, generation: u64) -> PathBuf {
+        self.index_dir().join(format!(
+            "{}.run.{:020}.g{:020}.tbi",
+            sanitize_file_component(&self.index_name),
+            seq,
+            generation
+        ))
+    }
+
+    pub(super) fn build_merged_run(
+        &self,
+        snapshot: &UniqueIndexRunMergeSnapshot,
+    ) -> Result<PathBuf> {
+        let expected_entries = snapshot
+            .runs
+            .iter()
+            .map(|run| run.base.entry_count)
+            .sum::<usize>();
+        let tmp = self
+            .run_path(snapshot.new_seq, snapshot.generation)
+            .with_extension("tbi.tmp");
+        let file = std::fs::File::create(&tmp)?;
+        let mut writer = UniqueIndexBaseWriter::new(
+            std::io::BufWriter::new(file),
+            &self.state.base.db,
+            &self.state.base.table,
+            &self.state.base.index_name,
+            self.state.base.columns.clone(),
+            expected_entries,
+        )?;
+        stream_merge_unique_index_runs(
+            &snapshot.runs,
+            &snapshot.removed_keys,
+            &snapshot.removed_generations,
+            &snapshot.tombstones,
+            &snapshot.retired_paths,
+            &snapshot.placeholder_retired,
+            &mut writer,
+        )?;
+        let file = writer
+            .finish(None, &HashMap::new())?
+            .into_inner()
+            .map_err(|error| crate::common::error::TaibaiError::Storage(error.to_string()))?;
+        file.sync_all()?;
+        Ok(tmp)
+    }
+
+    pub(super) fn publish_merged_run(
+        &self,
+        snapshot: &UniqueIndexRunMergeSnapshot,
+        tmp_path: &Path,
+    ) -> Result<bool> {
+        let Some(table_dir) = self
+            .index_dir()
+            .parent()
+            .and_then(|indexes| indexes.parent())
+            .map(|table| table.to_path_buf())
+        else {
+            return Ok(false);
+        };
+        let Some(_rewrite_guard) =
+            crate::storage::statement_commit::ComponentRewriteGuard::try_acquire(&table_dir)
+        else {
+            return Ok(false);
+        };
+        let _guard = self.state.mutation_lock.lock().unwrap();
+        let _publishing = self
+            .index_files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.state_is_current() {
+            return Ok(false);
+        }
+        crate::storage::statement_commit::barrier_table(&table_dir)?;
+        let final_path = self.run_path(snapshot.new_seq, snapshot.generation);
+        std::fs::rename(tmp_path, &final_path)?;
+        let merged_base = match UniqueIndexBase::open(&final_path) {
+            Ok(base) => base,
+            Err(error) => {
+                let _ = std::fs::remove_file(&final_path);
+                return Err(error);
+            }
+        };
+        let selected_seqs: HashSet<u64> = snapshot.runs.iter().map(|run| run.seq).collect();
+        for run in &snapshot.runs {
+            if run.path != final_path {
+                let _ = std::fs::remove_file(&run.path);
+            }
+        }
+        let mut runs = self.state.runs.write().unwrap();
+        runs.retain(|run| !selected_seqs.contains(&run.seq));
+        runs.push(UniqueIndexRun {
+            seq: snapshot.new_seq,
+            generation: snapshot.generation,
+            base: Arc::new(merged_base),
+            path: final_path,
+        });
+        runs.sort_by_key(|run| run.seq);
         Ok(true)
     }
 }

@@ -162,6 +162,7 @@ impl IndexManager {
             chunk_limit,
             chunk: Vec::new(),
             bytes: 0,
+            entry_count: 0,
             flush_epoch: self.segment_mgr.memtable_flush_epoch(db, table),
         })
     }
@@ -191,6 +192,7 @@ impl IndexManager {
         }
         build.bytes = build.bytes.saturating_add(size);
         build.memory.reserve(build.bytes.saturating_mul(2))?;
+        build.entry_count += 1;
         build.chunk.push((key, entry.location));
         Ok(())
     }
@@ -217,12 +219,14 @@ impl IndexManager {
         flush_chunk(&mut build.chunk, &mut build.runs)?;
         let run = build.runs.finish()?;
         let tmp = build.runs.dir.join("base.tmp");
+        let expected_entries = build.entry_count;
         let mut writer = UniqueIndexBaseWriter::new(
             BufWriter::new(std::fs::File::create(&tmp)?),
             db,
             table,
             index_name,
             columns.to_vec(),
+            expected_entries,
         )?;
         let mut held: Option<Entry> = None;
         if let Some(run) = run {
@@ -403,6 +407,7 @@ pub(crate) struct UniqueIndexStreamBuild {
     chunk_limit: usize,
     chunk: Vec<Entry>,
     bytes: usize,
+    entry_count: usize,
     flush_epoch: u64,
 }
 

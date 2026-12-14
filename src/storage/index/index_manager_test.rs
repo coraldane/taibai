@@ -129,8 +129,12 @@ fn placeholder_reinsert_after_retirement_survives_decode_and_replay() -> Result<
         "a later placeholder must supersede the retirement mark"
     );
     let locations = state.key_locations.get(&encoded).expect("key present");
-    assert!(locations.iter().any(|location| location.segment_path.is_empty()));
-    assert!(locations.iter().any(|location| location.segment_path == seg_path));
+    assert!(locations
+        .iter()
+        .any(|location| location.segment_path.is_empty()));
+    assert!(locations
+        .iter()
+        .any(|location| location.segment_path == seg_path));
 
     // 流式合并的增量重放必须与内存中的最终状态一致：新占位不能被
     // 退役标记吞掉，否则 DELETE→重插 的键会失去存在标记而允许重复。
@@ -145,7 +149,9 @@ fn placeholder_reinsert_after_retirement_survives_decode_and_replay() -> Result<
     assert!(replayed
         .additions
         .get(&encoded)
-        .is_some_and(|locations| locations.iter().any(|location| location.segment_path.is_empty())));
+        .is_some_and(|locations| locations
+            .iter()
+            .any(|location| location.segment_path.is_empty())));
     Ok(())
 }
 
@@ -210,6 +216,7 @@ fn stream_merge_drops_tombstones_and_dedups_placeholders() -> Result<()> {
         "ticks",
         "uk_value",
         vec!["value".to_string()],
+        0,
     )?;
     let base_entries = vec![(1u64, 0u64), (1, 1), (2, 5), (2, 6), (3, 2), (5, 3)];
     for (value, row_id) in base_entries {
@@ -253,6 +260,7 @@ fn stream_merge_drops_tombstones_and_dedups_placeholders() -> Result<()> {
         "ticks",
         "uk_value",
         vec!["value".to_string()],
+        0,
     )?;
     let base = UniqueIndexBase::open(&base_path)?;
     stream_merge_unique_index_base(&base, replayed, &mut writer)?;
@@ -711,7 +719,13 @@ fn stale_epoch_refresh_keeps_physical_rows_with_delete_bitmap() -> Result<()> {
     let mut bitmap = vec![0u8; 10usize.div_ceil(8)];
     crate::storage::segment::delete_bitmap::mark_deleted(&mut bitmap, 2);
     crate::storage::segment::delete_bitmap::mark_deleted(&mut bitmap, 3);
-    segment_mgr.publish_deletes(&[crate::storage::segment_manager::DeleteTarget { path: seg0_path.clone(), bitmap: bitmap.clone() }], &crate::storage::deletion_vector::StatementKind::Final)?;
+    segment_mgr.publish_deletes(
+        &[crate::storage::segment_manager::DeleteTarget {
+            path: seg0_path.clone(),
+            bitmap: bitmap.clone(),
+        }],
+        &crate::storage::deletion_vector::StatementKind::Final,
+    )?;
     segment_mgr.note_segments_changed("db", "ticks");
 
     let locations = manager.unique_key_locations(
@@ -905,6 +919,7 @@ fn unique_index_base_v6_roundtrip_preserves_entries_and_watermarks() -> Result<(
         &data.table,
         &data.index_name,
         data.columns.clone(),
+        0,
     )?;
     for (encoded, entry) in data.encoded_keys.iter().zip(&data.entries) {
         writer.push_entry(encoded, &entry.location)?;
@@ -961,6 +976,7 @@ fn find_locations_walks_equal_key_runs_across_block_boundaries() -> Result<()> {
         "ticks",
         "uk_value",
         vec!["value".to_string()],
+        0,
     )?;
 
     // 700 locations of one key span three blocks; single-location keys sit
@@ -1051,6 +1067,7 @@ fn base_block_loads_survive_publish_rename_over_the_path() -> Result<()> {
             "ticks",
             "uk_value",
             vec!["value".to_string()],
+            0,
         )?;
         for value in 0..count {
             writer.push_entry(
@@ -1303,10 +1320,7 @@ fn loading_concurrently_with_publications_never_fails() -> Result<()> {
     Ok(())
 }
 
-fn real_locations(
-    segment_path: &str,
-    values: impl Iterator<Item = i64>,
-) -> Vec<UniqueIndexEntry> {
+fn real_locations(segment_path: &str, values: impl Iterator<Item = i64>) -> Vec<UniqueIndexEntry> {
     values
         .enumerate()
         .map(|(idx, value)| UniqueIndexEntry {
@@ -1339,10 +1353,8 @@ fn setup_run_test(dir: &tempfile::TempDir) -> Result<(Arc<SegmentManager>, Index
     write_value_segment(&seg_path, &(0..16_384).collect::<Vec<_>>())?;
     let seg = seg_path.to_string_lossy().to_string();
     let segment_mgr = Arc::new(SegmentManager::new(dir.path())?);
-    let manager = IndexManager::new_with_data_dir(
-        Arc::clone(&segment_mgr),
-        dir.path().to_path_buf(),
-    );
+    let manager =
+        IndexManager::new_with_data_dir(Arc::clone(&segment_mgr), dir.path().to_path_buf());
     seed_unique_index(&manager, 0..10)?;
     manager.pause_unique_index_compaction();
     Ok((segment_mgr, manager, seg))
@@ -1360,7 +1372,10 @@ fn run_layer_spills_large_delta_and_reloads_without_merging_base() -> Result<()>
     let state = manager.load_unique_index_state("db", "t", "uk")?.unwrap();
     assert_eq!(state.runs.read().unwrap().len(), 1);
     assert_eq!(state.runs.read().unwrap()[0].seq, 1);
-    assert_eq!(state.base.entry_count, 10, "base snapshot must stay untouched");
+    assert_eq!(
+        state.base.entry_count, 10,
+        "base snapshot must stay untouched"
+    );
     assert_eq!(state.delta.read().unwrap().entry_count, 0);
     for value in [0, 5, 9, 1_000, 5_000, 1_000 + flush_count - 1] {
         assert_eq!(
@@ -1377,10 +1392,8 @@ fn run_layer_spills_large_delta_and_reloads_without_merging_base() -> Result<()>
     // Restart: runs are read from the run file; the base is not rebuilt.
     drop(manager);
     let restarted_mgr = Arc::new(SegmentManager::new(dir.path())?);
-    let restarted = IndexManager::new_with_data_dir(
-        Arc::clone(&restarted_mgr),
-        dir.path().to_path_buf(),
-    );
+    let restarted =
+        IndexManager::new_with_data_dir(Arc::clone(&restarted_mgr), dir.path().to_path_buf());
     let reloaded = restarted.load_unique_index_state("db", "t", "uk")?.unwrap();
     assert_eq!(reloaded.base.entry_count, 10);
     assert_eq!(reloaded.runs.read().unwrap().len(), 1);
@@ -1397,7 +1410,7 @@ fn run_layer_spills_large_delta_and_reloads_without_merging_base() -> Result<()>
 }
 
 #[test]
-fn placeholder_entries_spill_into_runs_and_reload_small_delta() -> Result<()> {
+fn placeholder_entries_stay_in_delta_and_reload() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let (_segment_mgr, manager, _seg) = setup_run_test(&dir)?;
     let flush_count = UNIQUE_INDEX_RUN_FLUSH_MIN_ENTRIES as i64;
@@ -1405,22 +1418,17 @@ fn placeholder_entries_spill_into_runs_and_reload_small_delta() -> Result<()> {
         .map(|value| entry(value, (value % 16_384) as u64))
         .collect();
     assert!(manager.append_unique_index_entries("db", "t", "uk", placeholders)?);
-    assert!(flush_run_for_test(&manager, "db", "t", "uk")?);
+    assert!(!flush_run_for_test(&manager, "db", "t", "uk")?);
 
     let state = manager.load_unique_index_state("db", "t", "uk")?.unwrap();
-    assert_eq!(state.runs.read().unwrap().len(), 1);
+    assert_eq!(state.runs.read().unwrap().len(), 0);
     assert_eq!(
-        state.delta.read().unwrap().entry_count,
-        0,
-        "placeholder-only delta must spill into the run layer"
+        state.delta.read().unwrap().entry_count as i64,
+        flush_count,
+        "placeholder-only delta must stay pending in the delta"
     );
     assert_eq!(
-        manager.unique_key_exists(
-            "db",
-            "t",
-            "uk",
-            &[ScalarValue::Int64(Some(1_000))]
-        )?,
+        manager.unique_key_exists("db", "t", "uk", &[ScalarValue::Int64(Some(1_000))])?,
         Some(true)
     );
     assert_eq!(
@@ -1428,30 +1436,25 @@ fn placeholder_entries_spill_into_runs_and_reload_small_delta() -> Result<()> {
         Some(false)
     );
 
-    // A retired placeholder in a run layer must stay hidden once the key's
-    // real location supersedes it.
+    // A retired placeholder must stay hidden once the key's real location
+    // supersedes it.
     let retired = encode_unique_key(&[ScalarValue::Int64(Some(1_000))])?;
-    state.delta.write().unwrap().placeholder_retired.insert(retired);
+    state
+        .delta
+        .write()
+        .unwrap()
+        .placeholder_retired
+        .insert(retired);
     assert_eq!(
-        manager.unique_key_exists(
-            "db",
-            "t",
-            "uk",
-            &[ScalarValue::Int64(Some(1_000))]
-        )?,
+        manager.unique_key_exists("db", "t", "uk", &[ScalarValue::Int64(Some(1_000))])?,
         Some(false)
     );
     assert_eq!(
-        manager.unique_key_exists(
-            "db",
-            "t",
-            "uk",
-            &[ScalarValue::Int64(Some(1_001))]
-        )?,
+        manager.unique_key_exists("db", "t", "uk", &[ScalarValue::Int64(Some(1_001))])?,
         Some(true)
     );
 
-    // Removing a key hides its spilled placeholder with generation semantics.
+    // Removing a key hides its pending placeholder.
     let removed = vec![ScalarValue::Int64(Some(1_001))];
     assert!(manager.remove_unique_index_keys("db", "t", "uk", &[removed.clone()])?);
     assert_eq!(
@@ -1461,24 +1464,20 @@ fn placeholder_entries_spill_into_runs_and_reload_small_delta() -> Result<()> {
 
     drop(manager);
     let restarted_mgr = Arc::new(SegmentManager::new(dir.path())?);
-    let restarted = IndexManager::new_with_data_dir(
-        Arc::clone(&restarted_mgr),
-        dir.path().to_path_buf(),
-    );
+    let restarted =
+        IndexManager::new_with_data_dir(Arc::clone(&restarted_mgr), dir.path().to_path_buf());
     let reloaded = restarted.load_unique_index_state("db", "t", "uk")?.unwrap();
-    assert_eq!(reloaded.runs.read().unwrap().len(), 1);
-    assert_eq!(reloaded.delta.read().unwrap().entry_count, 0);
+    assert_eq!(reloaded.runs.read().unwrap().len(), 0);
+    assert_eq!(
+        reloaded.delta.read().unwrap().entry_count as i64,
+        flush_count - 1
+    );
     assert_eq!(
         restarted.unique_key_exists("db", "t", "uk", &removed)?,
         Some(false)
     );
     assert_eq!(
-        restarted.unique_key_exists(
-            "db",
-            "t",
-            "uk",
-            &[ScalarValue::Int64(Some(1_002))]
-        )?,
+        restarted.unique_key_exists("db", "t", "uk", &[ScalarValue::Int64(Some(1_002))])?,
         Some(true)
     );
     Ok(())
@@ -1526,10 +1525,8 @@ fn generation_aware_removal_hides_run_layers_and_keeps_reinsert_visible() -> Res
 
     drop(manager);
     let restarted_mgr = Arc::new(SegmentManager::new(dir.path())?);
-    let restarted = IndexManager::new_with_data_dir(
-        Arc::clone(&restarted_mgr),
-        dir.path().to_path_buf(),
-    );
+    let restarted =
+        IndexManager::new_with_data_dir(Arc::clone(&restarted_mgr), dir.path().to_path_buf());
     assert_eq!(
         restarted.unique_key_exists("db", "t", "uk", &removed_key)?,
         Some(true),
@@ -1567,7 +1564,8 @@ fn compaction_merges_run_layers_and_keeps_concurrent_suffix_run() -> Result<()> 
     let job = UniqueIndexCompactionJob::new(&manager, "db", "t", "uk", &state);
     let snapshot = job.snapshot()?.unwrap();
 
-    // A third run lands while the merge is building: publish must preserve it.
+    // A third run lands while the merge is building: publish must preserve it
+    // and drop its duplicate entries from the suffix delta.
     let run3 = real_locations(&seg, 200_000..200_000 + flush_count);
     assert!(manager.append_unique_index_entries("db", "t", "uk", run3)?);
     assert!(flush_run_for_test(&manager, "db", "t", "uk")?);
@@ -1580,6 +1578,7 @@ fn compaction_merges_run_layers_and_keeps_concurrent_suffix_run() -> Result<()> 
     let kept = published.runs_snapshot();
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].seq, 3);
+    assert_eq!(published.delta.read().unwrap().entry_count, 0);
     for value in [5, 1_000, 100_000, 200_000] {
         assert_eq!(
             manager.unique_key_exists("db", "t", "uk", &[ScalarValue::Int64(Some(value))])?,
@@ -1591,5 +1590,177 @@ fn compaction_merges_run_layers_and_keeps_concurrent_suffix_run() -> Result<()> 
     let run_files = unique_index_run_files(&dir_path, "uk")?;
     assert_eq!(run_files.len(), 1);
     assert_eq!(run_files[0].0, 3);
+    Ok(())
+}
+
+#[test]
+fn bloom_filter_tracks_membership_and_validates_layout() -> Result<()> {
+    let mut bloom = UniqueIndexBloom::with_expected_entries(1_024).unwrap();
+    let present = encode_unique_key(&[ScalarValue::Int64(Some(42))])?;
+    let absent = encode_unique_key(&[ScalarValue::Int64(Some(43))])?;
+    bloom.insert(&present);
+    assert!(bloom.may_contain(&present));
+    assert!(!bloom.may_contain(&absent));
+    assert!(UniqueIndexBloom::with_expected_entries(0).is_none());
+    assert!(UniqueIndexBloom::from_parts(0, vec![1]).is_err());
+    assert!(UniqueIndexBloom::from_parts(64, vec![0; 7]).is_err());
+    assert!(UniqueIndexBloom::from_parts(64, vec![0; 8]).is_ok());
+    Ok(())
+}
+
+#[test]
+fn base_open_roundtrips_bloom_and_supports_legacy_without_bloom() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let write_base = |name: &str, expected_entries: usize| -> Result<PathBuf> {
+        let path = dir.path().join(name);
+        let file = std::fs::File::create(&path)?;
+        let mut writer = UniqueIndexBaseWriter::new(
+            std::io::BufWriter::new(file),
+            "db",
+            "t",
+            "uk",
+            vec!["id".to_string()],
+            expected_entries,
+        )?;
+        for value in 0..16 {
+            let key = encode_unique_key(&[ScalarValue::Int64(Some(value))])?;
+            writer.push_entry(
+                &key,
+                &UniqueRowLocation {
+                    segment_path: "seg_00000.dat".to_string(),
+                    row_id: value as u64,
+                },
+            )?;
+        }
+        let file = writer
+            .finish(None, &HashMap::new())?
+            .into_inner()
+            .map_err(|error| TaibaiError::Storage(error.to_string()))?;
+        file.sync_all()?;
+        Ok(path)
+    };
+
+    let bloom_path = write_base("with_bloom.keys.tbi", 16)?;
+    let bloom_base = UniqueIndexBase::open(&bloom_path)?;
+    assert!(bloom_base.has_bloom());
+    for value in 0..16 {
+        let key = encode_unique_key(&[ScalarValue::Int64(Some(value))])?;
+        assert_eq!(bloom_base.find_locations(&key)?.len(), 1);
+    }
+    assert!(UniqueIndexBase::open(&bloom_path)?
+        .find_locations(&encode_unique_key(&[ScalarValue::Int64(Some(99))])?)?
+        .is_empty());
+
+    // A base written without an expected entry count omits the optional Bloom
+    // footer section, matching pre-Bloom files that must still open and serve
+    // lookups.
+    let legacy_path = write_base("without_bloom.keys.tbi", 0)?;
+    let legacy_base = UniqueIndexBase::open(&legacy_path)?;
+    assert!(!legacy_base.has_bloom());
+    let present = encode_unique_key(&[ScalarValue::Int64(Some(7))])?;
+    assert_eq!(legacy_base.find_locations(&present)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn tiered_run_merge_replaces_selected_runs_and_preserves_generation_removals() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let (_segment_mgr, manager, seg) = setup_run_test(&dir)?;
+    let flush_count = UNIQUE_INDEX_RUN_FLUSH_MIN_ENTRIES as i64;
+    for idx in 0..UNIQUE_INDEX_RUN_MERGE_FANOUT as i64 {
+        let start = 1_000 + idx * flush_count;
+        let entries = real_locations(&seg, start..start + flush_count);
+        assert!(manager.append_unique_index_entries("db", "t", "uk", entries)?);
+        assert!(flush_run_for_test(&manager, "db", "t", "uk")?);
+    }
+    let state = manager.load_unique_index_state("db", "t", "uk")?.unwrap();
+    {
+        let runs = state.runs.read().unwrap();
+        assert_eq!(runs.len(), UNIQUE_INDEX_RUN_MERGE_FANOUT);
+        assert_eq!(
+            runs.iter().map(|run| run.seq).collect::<Vec<_>>(),
+            (1..=UNIQUE_INDEX_RUN_MERGE_FANOUT as u64).collect::<Vec<_>>()
+        );
+    }
+    let job = UniqueIndexRunMergeJob::new(&manager, "db", "t", "uk", &state);
+    let snapshot = job.snapshot()?.expect("fanout runs must merge");
+
+    // A run flushed while the merge is building must survive publish.
+    let concurrent_start = 1_000 + 10 * flush_count;
+    let concurrent = real_locations(&seg, concurrent_start..concurrent_start + flush_count);
+    assert!(manager.append_unique_index_entries("db", "t", "uk", concurrent)?);
+    assert!(flush_run_for_test(&manager, "db", "t", "uk")?);
+
+    // A removal recorded after the snapshot has a newer generation than the
+    // merged output (max input generation) and must still hide the key.
+    let removed_key = vec![ScalarValue::Int64(Some(1_000))];
+    assert!(manager.remove_unique_index_keys("db", "t", "uk", &[removed_key.clone()])?);
+
+    let tmp = job.build_merged_run(&snapshot)?;
+    assert!(job.publish_merged_run(&snapshot, &tmp)?);
+
+    let published = manager.load_unique_index_state("db", "t", "uk")?.unwrap();
+    assert_eq!(published.base.entry_count, 10, "base must stay untouched");
+    let runs = published.runs_snapshot();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        runs.iter().map(|run| run.seq).collect::<Vec<_>>(),
+        vec![
+            UNIQUE_INDEX_RUN_MERGE_FANOUT as u64 + 1,
+            UNIQUE_INDEX_RUN_MERGE_FANOUT as u64 + 2
+        ]
+    );
+    assert_eq!(
+        runs[0].generation, UNIQUE_INDEX_RUN_MERGE_FANOUT as u64,
+        "merged run keeps the maximum input generation"
+    );
+    assert_eq!(runs[1].generation, UNIQUE_INDEX_RUN_MERGE_FANOUT as u64 + 1);
+    assert_eq!(
+        manager.unique_key_exists("db", "t", "uk", &removed_key)?,
+        Some(false)
+    );
+    for value in [
+        5,
+        1_001,
+        1_000 + 2 * flush_count,
+        1_000 + 3 * flush_count,
+        concurrent_start,
+    ] {
+        assert_eq!(
+            manager.unique_key_exists("db", "t", "uk", &[ScalarValue::Int64(Some(value))])?,
+            Some(true),
+            "key {value} must survive the tiered run merge"
+        );
+    }
+    let dir_path = manager.unique_index_dir("db", "t");
+    let run_files = unique_index_run_files(&dir_path, "uk")?;
+    assert_eq!(
+        run_files.iter().map(|(seq, _, _)| *seq).collect::<Vec<_>>(),
+        vec![
+            UNIQUE_INDEX_RUN_MERGE_FANOUT as u64 + 1,
+            UNIQUE_INDEX_RUN_MERGE_FANOUT as u64 + 2
+        ]
+    );
+    assert!(unique_index_select_run_merge_indices(&runs).is_none());
+
+    drop(manager);
+    let restarted_mgr = Arc::new(SegmentManager::new(dir.path())?);
+    let restarted =
+        IndexManager::new_with_data_dir(Arc::clone(&restarted_mgr), dir.path().to_path_buf());
+    let reloaded = restarted.load_unique_index_state("db", "t", "uk")?.unwrap();
+    assert_eq!(reloaded.runs_snapshot().len(), 2);
+    assert_eq!(
+        restarted.unique_key_exists("db", "t", "uk", &removed_key)?,
+        Some(false)
+    );
+    assert_eq!(
+        restarted.unique_key_exists(
+            "db",
+            "t",
+            "uk",
+            &[ScalarValue::Int64(Some(concurrent_start))]
+        )?,
+        Some(true)
+    );
     Ok(())
 }

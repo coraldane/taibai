@@ -936,10 +936,7 @@ impl SegmentManager {
         true
     }
 
-    fn state_for_dir(
-        &self,
-        table_dir: &Path,
-    ) -> Option<std::sync::Arc<TableSegmentState>> {
+    fn state_for_dir(&self, table_dir: &Path) -> Option<std::sync::Arc<TableSegmentState>> {
         let key = self.table_state_key_from_dir(table_dir).ok()?;
         self.tables.read().unwrap().get(&key).cloned()
     }
@@ -1107,9 +1104,9 @@ impl SegmentManager {
                 continue;
             }
             match crate::storage::manifest::shadow::read_segment_id(&path) {
-                Ok(id) if !id.is_nil() => identities.push(
-                    crate::storage::manifest::shadow::Identity { id, path },
-                ),
+                Ok(id) if !id.is_nil() => {
+                    identities.push(crate::storage::manifest::shadow::Identity { id, path })
+                }
                 Ok(_) => {
                     // 清单驱动读路径下，无法定址的旧段必须让读退回目录发现，
                     // 否则 sync 会把该段视为「磁盘上已不存在」而退役，数据丢失。
@@ -1299,8 +1296,7 @@ impl SegmentManager {
                 state.publish_maintenance_segment(&path);
                 return Ok(path);
             }
-            let dir_max = store::max_segment_seq_by_scan(table_dir, Some(partition_key))?
-                .max(hwm);
+            let dir_max = store::max_segment_seq_by_scan(table_dir, Some(partition_key))?.max(hwm);
             tracing::warn!(
                 seq,
                 dir_max,
@@ -2441,12 +2437,34 @@ impl SegmentManager {
         f().map(Some)
     }
 
-    fn open_mutable_reader_owned(&self, path: &Path) -> Result<SegmentReader> {
+    /// Read-only mmap snapshot of a segment for incremental tail scans.
+    ///
+    /// Active segments are pinned through the owned reader path elsewhere,
+    /// which copies the entire growing file into heap on every open. A tail
+    /// scanner only reads row groups past its watermark and needs a stable
+    /// footer view, so after flushing the writer's pending buffer/meta it can
+    /// map the file instead of copying it.
+    pub fn open_reader_for_incremental_scan(&self, path: &Path) -> Result<Arc<SegmentReader>> {
+        if self.is_mutable_segment_path(path) {
+            Ok(Arc::new(self.open_mutable_reader(path, false)?))
+        } else {
+            self.open_reader_cached(path)
+        }
+    }
+
+    fn open_mutable_reader(&self, path: &Path, owned: bool) -> Result<SegmentReader> {
+        let open = |path: &Path| {
+            if owned {
+                SegmentReader::open_owned(path)
+            } else {
+                SegmentReader::open(path)
+            }
+        };
         let Some(state) = self.state_for_segment_path(path) else {
             // No table state (table never opened this process): still guard
             // against a corrupt segment file leaking into every later read —
             // quarantine only files that match the segment naming pattern.
-            return SegmentReader::open_owned(path).map_err(|err| {
+            return open(path).map_err(|err| {
                 let is_segment_named = path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -2496,12 +2514,15 @@ impl SegmentManager {
             // Active segment: the sidecar footer carries visibility while the
             // embedded one is unwritten; a failure here is the writer's
             // in-flight state, never a quarantine candidate.
-            return SegmentReader::open_owned(path);
+            return open(path);
         }
         // Not active, not sealing: a permanent open failure means the sealed
         // file is corrupt.
-        SegmentReader::open_owned(path)
-            .map_err(|err| self.quarantine_on_permanent_open_error(path, err))
+        open(path).map_err(|err| self.quarantine_on_permanent_open_error(path, err))
+    }
+
+    fn open_mutable_reader_owned(&self, path: &Path) -> Result<SegmentReader> {
+        self.open_mutable_reader(path, true)
     }
 
     fn is_mutable_segment_path(&self, path: &Path) -> bool {
