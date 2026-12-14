@@ -175,6 +175,10 @@ pub(super) struct UniqueIndexProgress {
 #[derive(Default)]
 pub(super) struct UniqueIndexDeltaState {
     pub(super) entry_count: u64,
+    /// Number of empty-path memtable placeholders among `key_locations`.
+    /// Tracked incrementally so run spills can bypass scanning the whole
+    /// pending map when no placeholder is pending.
+    pub(super) placeholder_count: u64,
     pub(super) key_locations: HashMap<Vec<u8>, Vec<UniqueRowLocation>>,
     pub(super) tombstones: HashSet<UniqueRowLocation>,
     /// Encoded keys whose entries were removed by deletes. Replays in record
@@ -195,6 +199,33 @@ pub(super) struct UniqueIndexDeltaState {
     /// placeholder so a later retirement of that segment frees the key;
     /// base placeholder entries for these keys are dropped on merge.
     pub(super) placeholder_retired: HashSet<Vec<u8>>,
+}
+
+impl UniqueIndexDeltaState {
+    pub(super) fn insert_location(&mut self, encoded_key: Vec<u8>, location: UniqueRowLocation) {
+        if location.segment_path.is_empty() {
+            self.placeholder_count += 1;
+        }
+        self.key_locations
+            .entry(encoded_key)
+            .or_default()
+            .push(location);
+        self.entry_count += 1;
+    }
+
+    pub(super) fn remove_key_locations(
+        &mut self,
+        encoded_key: &[u8],
+    ) -> Option<Vec<UniqueRowLocation>> {
+        let locations = self.key_locations.remove(encoded_key)?;
+        self.entry_count = self.entry_count.saturating_sub(locations.len() as u64);
+        let placeholders = locations
+            .iter()
+            .filter(|location| location.segment_path.is_empty())
+            .count() as u64;
+        self.placeholder_count = self.placeholder_count.saturating_sub(placeholders);
+        Some(locations)
+    }
 }
 
 impl UniqueIndexState {

@@ -680,34 +680,28 @@ impl IndexManager {
         let delta_count = {
             let mut delta = state.delta.write().unwrap();
             for (addition, retire) in prepared_additions.into_iter().zip(retire_placeholder) {
+                let PreparedUniqueIndexEntry { encoded_key, entry } = addition;
                 // The flushed row's real location supersedes the key's
                 // empty-path placeholder (recorded at INSERT time); real
                 // locations of the same key stay untouched, matching the
                 // PlaceholderRetire/PlaceholderDrop+Entry pair written above.
-                let (removed, became_empty) =
-                    match delta.key_locations.get_mut(&addition.encoded_key) {
-                        Some(locations) => {
-                            let before = locations.len();
-                            locations.retain(|location| !location.segment_path.is_empty());
-                            (before - locations.len(), locations.is_empty())
-                        }
-                        None => (0, false),
-                    };
+                let (removed, became_empty) = match delta.key_locations.get_mut(&encoded_key) {
+                    Some(locations) => {
+                        let before = locations.len();
+                        locations.retain(|location| !location.segment_path.is_empty());
+                        (before - locations.len(), locations.is_empty())
+                    }
+                    None => (0, false),
+                };
                 delta.entry_count = delta.entry_count.saturating_sub(removed as u64);
+                delta.placeholder_count = delta.placeholder_count.saturating_sub(removed as u64);
                 if became_empty {
-                    delta.key_locations.remove(&addition.encoded_key);
+                    delta.key_locations.remove(&encoded_key);
                 }
                 if retire {
-                    delta
-                        .placeholder_retired
-                        .insert(addition.encoded_key.clone());
+                    delta.placeholder_retired.insert(encoded_key.clone());
                 }
-                delta
-                    .key_locations
-                    .entry(addition.encoded_key)
-                    .or_default()
-                    .push(addition.entry.location);
-                delta.entry_count += 1;
+                delta.insert_location(encoded_key, entry.location);
             }
             delta
                 .entry_count
@@ -1004,17 +998,13 @@ impl IndexManager {
             {
                 let mut delta = state.delta.write().unwrap();
                 for addition in entries {
+                    let PreparedUniqueIndexEntry { encoded_key, entry } = addition;
                     // A placeholder resurrects the key's existence marker
                     // after a DELETE, matching the replay semantics.
-                    if addition.entry.location.segment_path.is_empty() {
-                        delta.placeholder_retired.remove(&addition.encoded_key);
+                    if entry.location.segment_path.is_empty() {
+                        delta.placeholder_retired.remove(&encoded_key);
                     }
-                    delta
-                        .key_locations
-                        .entry(addition.encoded_key.clone())
-                        .or_default()
-                        .push(addition.entry.location.clone());
-                    delta.entry_count += 1;
+                    delta.insert_location(encoded_key, entry.location);
                 }
             }
             let delta_count = {
@@ -1144,12 +1134,10 @@ impl IndexManager {
                     if addition.entry.location.segment_path.is_empty() {
                         delta.placeholder_retired.remove(&addition.encoded_key);
                     }
-                    delta
-                        .key_locations
-                        .entry(addition.encoded_key.clone())
-                        .or_default()
-                        .push(addition.entry.location.clone());
-                    delta.entry_count += 1;
+                    delta.insert_location(
+                        addition.encoded_key.clone(),
+                        addition.entry.location.clone(),
+                    );
                 }
                 let delta_count = delta
                     .entry_count
@@ -1320,10 +1308,7 @@ impl IndexManager {
             let delta_count = {
                 let mut delta = state.delta.write().unwrap();
                 for encoded in &encoded_keys {
-                    if let Some(locations) = delta.key_locations.remove(encoded) {
-                        delta.entry_count =
-                            delta.entry_count.saturating_sub(locations.len() as u64);
-                    }
+                    let _ = delta.remove_key_locations(encoded);
                     delta.removed_keys.insert(encoded.clone());
                     delta
                         .removed_generations
@@ -1572,8 +1557,9 @@ impl IndexManager {
         crate::storage::statement_commit::flush_active()?;
         let dir = self.unique_index_dir(db, table);
         let base_name = sanitize_file_component(index_name);
-        let mut run_entries: Vec<(Vec<u8>, UniqueRowLocation)> = {
-            let delta = state.delta.read().unwrap();
+        let delta_guard = state.delta.read().unwrap();
+        let (mut run_entries, path_table): (Vec<(&[u8], u32, u64)>, Vec<String>) = {
+            let delta = &*delta_guard;
             let delta_count = delta
                 .entry_count
                 .saturating_add(delta.tombstones.len() as u64)
@@ -1586,6 +1572,9 @@ impl IndexManager {
                 return Ok(false);
             }
             let mut entries = Vec::new();
+            let mut paths: Vec<String> = Vec::new();
+            let mut path_ids: HashMap<&str, u32> = HashMap::new();
+            let mut last_path_idx: Option<(u32, &str)> = None;
             for (key, locations) in &delta.key_locations {
                 // Memtable placeholders (empty segment path) must stay in
                 // the delta: spilling them into an immutable layer forces a
@@ -1593,19 +1582,35 @@ impl IndexManager {
                 // row later records its real location, and that retired set
                 // would grow with every imported key.
                 for location in locations {
-                    if location.segment_path.is_empty() {
+                    let location_path = location.segment_path.as_str();
+                    if location_path.is_empty() {
                         continue;
                     }
-                    entries.push((key.clone(), location.clone()));
+                    let path_idx = match last_path_idx {
+                        Some((idx, path)) if path == location_path => idx,
+                        _ => {
+                            let idx = if let Some(&idx) = path_ids.get(location_path) {
+                                idx
+                            } else {
+                                let idx = paths.len() as u32;
+                                paths.push(location.segment_path.clone());
+                                path_ids.insert(location_path, idx);
+                                idx
+                            };
+                            last_path_idx = Some((idx, location_path));
+                            idx
+                        }
+                    };
+                    entries.push((key.as_slice(), path_idx, location.row_id));
                 }
             }
-            entries
+            (entries, paths)
         };
         if (run_entries.len() as u64) < UNIQUE_INDEX_RUN_FLUSH_MIN_ENTRIES {
             return Ok(false);
         }
         std::fs::create_dir_all(&dir)?;
-        run_entries.sort_by(|left, right| left.0.cmp(&right.0));
+        run_entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
         let seq = state.allocate_run_id();
         let generation = state.max_generation().saturating_add(1);
         let final_path = dir.join(format!(
@@ -1622,8 +1627,12 @@ impl IndexManager {
             state.base.columns.clone(),
             run_entries.len(),
         )?;
-        for (key, location) in &run_entries {
-            writer.push_entry(key, location)?;
+        let writer_path_ids: Vec<u32> = path_table
+            .iter()
+            .map(|path| writer.register_segment_path(path))
+            .collect();
+        for (key, path_idx, row_id) in &run_entries {
+            writer.push_entry_with_path_id(key, writer_path_ids[*path_idx as usize], *row_id)?;
         }
         let file = writer
             .finish(None, &HashMap::new())?
@@ -1639,40 +1648,6 @@ impl IndexManager {
                 return Err(error);
             }
         };
-        let mut delta = state.delta.write().unwrap();
-        // Every materialized (non-empty-path) delta location was gathered
-        // into the run above, so rebuild the pending map with only live
-        // memtable placeholders in one pass instead of hashing every run
-        // entry back into the map.
-        let old_locations = std::mem::take(&mut delta.key_locations);
-        let placeholder_retired = delta.placeholder_retired.clone();
-        let mut new_locations = HashMap::new();
-        let mut retained = Vec::new();
-        for (key, locations) in old_locations {
-            let mut kept = Vec::with_capacity(locations.len());
-            for location in locations {
-                if location.segment_path.is_empty() && !placeholder_retired.contains(key.as_slice())
-                {
-                    kept.push(location);
-                }
-            }
-            if kept.is_empty() {
-                continue;
-            }
-            let scalar_key = decode_unique_key(&key)?;
-            for location in &kept {
-                retained.push(PreparedUniqueIndexEntry {
-                    encoded_key: key.clone(),
-                    entry: UniqueIndexEntry {
-                        key: scalar_key.clone(),
-                        location: location.clone(),
-                    },
-                });
-            }
-            new_locations.insert(key, kept);
-        }
-        delta.key_locations = new_locations;
-        delta.entry_count = retained.len() as u64;
         // While a compaction snapshot is live the delta file must stay
         // append-only: publish slices post-snapshot records by byte offset.
         // Record the spilled locations so publish can drop their duplicate
@@ -1680,10 +1655,62 @@ impl IndexManager {
         let snapshot_active = state.compaction_snapshot_active.load(Ordering::Acquire);
         if snapshot_active {
             let mut flushed = state.compaction_flushed.lock().unwrap();
-            for (_, location) in run_entries {
-                flushed.insert(location);
+            for (_, path_idx, row_id) in &run_entries {
+                flushed.insert(UniqueRowLocation {
+                    segment_path: path_table[*path_idx as usize].clone(),
+                    row_id: *row_id,
+                });
             }
         }
+        drop(run_entries);
+        drop(delta_guard);
+        let mut delta = state.delta.write().unwrap();
+        // Every materialized (non-empty-path) delta location was gathered
+        // into the run above, so rebuild the pending map with only live
+        // memtable placeholders. The common import case has no placeholders
+        // pending, so avoid allocating a Vec per spilled key on the way out.
+        let old_locations = std::mem::take(&mut delta.key_locations);
+        let has_live_placeholders = delta.placeholder_count > 0
+            && old_locations.iter().any(|(key, locations)| {
+                locations.iter().any(|location| {
+                    location.segment_path.is_empty()
+                        && !delta.placeholder_retired.contains(key.as_slice())
+                })
+            });
+        let mut new_locations = HashMap::new();
+        let mut retained = Vec::new();
+        let deferred_drop = if has_live_placeholders {
+            for (key, locations) in old_locations {
+                let mut kept = Vec::new();
+                for location in locations {
+                    if location.segment_path.is_empty()
+                        && !delta.placeholder_retired.contains(key.as_slice())
+                    {
+                        kept.push(location);
+                    }
+                }
+                if kept.is_empty() {
+                    continue;
+                }
+                let scalar_key = decode_unique_key(&key)?;
+                for location in &kept {
+                    retained.push(PreparedUniqueIndexEntry {
+                        encoded_key: key.clone(),
+                        entry: UniqueIndexEntry {
+                            key: scalar_key.clone(),
+                            location: location.clone(),
+                        },
+                    });
+                }
+                new_locations.insert(key, kept);
+            }
+            None
+        } else {
+            Some(old_locations)
+        };
+        delta.key_locations = new_locations;
+        delta.entry_count = retained.len() as u64;
+        delta.placeholder_count = retained.len() as u64;
         if !snapshot_active {
             let rewrite_result = {
                 let _publishing = self
@@ -1700,6 +1727,16 @@ impl IndexManager {
                 drop(delta);
                 let _ = std::fs::remove_file(&final_path);
                 return Err(error);
+            }
+        }
+        drop(delta);
+        if let Some(old_locations) = deferred_drop {
+            if old_locations.capacity() >= 1024 {
+                // Releasing ~140k spilled keys/segments is pure allocator
+                // cleanup; keep it off the statement's critical path.
+                std::thread::spawn(move || drop(old_locations));
+            } else {
+                drop(old_locations);
             }
         }
         state.runs.write().unwrap().push(UniqueIndexRun {

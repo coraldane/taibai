@@ -372,13 +372,14 @@
 
 ### 顺带查到、还没有解决的问题
 
-1. **一条单行语句落盘 3–5 次**。删除向量日志、索引增量文件、tail 提交、多腿语句的定稿各 fsync 一次，本机一次 fsync 约 2 ms。UPDATE 因此和主干持平。步 1 的提交记录把它们合成一次。
+1. **一条单行语句落盘 3–5 次**。删除向量日志、索引增量文件、tail 提交、多腿语句的定稿各 fsync 一次，本机一次 fsync 约 2 ms。UPDATE 因此和主干持平。**已解决（2026-12-15，`ebf159c`）**：单语句落盘合并提交把删除向量、索引增量与 tail 的提交合成一次 fsync，REPLACE 与增量索引缺口一并补齐。
 2. **重启后第一条写入语句卡 1.4–2.1 秒**（1000 万行的表）。主键索引是「排序基座 + 追加增量」的派生结构，导入 1000 万行后增量文件涨到 146 MB，第一次用到时整体解码。**已解决（2026-12-14）**：根因是普通 INSERT 写入的 memtable 占位条目（空段路径）长期留在 `.delta.tbi`，增量文件随导入无界增长；现在增量里已物化（非空段路径）的位置按阈值溢进不可变 V6 run 层（重启时 run 只开 header/footer，不整体解码），空路径占位仍留在小增量里、真实位置刷新时以 `PlaceholderDrop` 就地替换，因此不再累积 `placeholder_retired`。新增 `run_layer_spills_large_delta_and_reloads_without_merging_base`、`placeholder_entries_stay_in_delta_and_reload` 与 `generation_aware_removal_hides_run_layers_and_keeps_reinsert_visible` 覆盖溢出、重启、占位保留与删除代次重放。
 3. **导入时每条 INSERT 随表变大而变慢**：每 5000 行一条的 INSERT，表在 50 万行时 5 ms，到 1000 万行时 180–200 ms。另有周期性 1.3 秒左右的卡顿（落在 REPLACE / UPDATE / DELETE 的最大值上）。**已解决（2026-12-15）**：
    - 主键索引每次增量刷新会为扫段尾打开活动段，旧路径 `open_mutable_reader_owned` 每次把整段文件拷贝进堆，段越大每条语句越慢；增量扫尾改用活动段的只读 mmap 快照（`open_reader_for_incremental_scan`），并修正 sidecar footer 读取里多分配一份记录的写法。
    - V6 基座与每个 run 层写入/解析按层 Bloom 过滤器（10 bit/entry，7 哈希；无 Bloom 的老文件和空层仍兼容），探测缺失键直接跳过全部数据块，不再随基座/层数增长做散落块读。
    - 周期性 1.3 秒卡顿来自全量基座压缩：每 8 个溢出 run 就把不断变大的基座和全部增量重写一遍，O(N²)。改为**分层 run-only 合并**：选出 fanout（测试 4 / 线上 8）个大小相近且总条目不超上限的不可变 run 合并成一个新 run，基座与 delta 不动；合并产物的 generation 取输入最大值，合并快照之后的删除代次仍能隐藏它，并发新流出的 run 保留；只有 delta 达到 ratio/count 阈值才触发全量基座压缩。另外流式合并的墓碑判断改为按路径/文件名建索引（`UniqueTombstoneIndex`），避免逐条规范化路径和多次分配。
-   - 同一 release 探针对比（1000 万行、2000 条 5000 行 INSERT、临时探针已删）：改动前 avg 43.6 ms / p95 116.7 ms / p99 452.9 ms / max 2432 ms，改动后 avg 39.2 ms / p95 114.4 ms / p99 212.9 ms / max 249.0 ms；导入期间不再出现全量基座压缩日志，剩余长尾是每约 14 万行一次 run 溢出写入（约 100–150 ms，含 fsync）。
+   - 同一 release 探针对比（1000 万行、2000 条 5000 行 INSERT、临时探针已删）：改动前 avg 43.6 ms / p95 116.7 ms / p99 452.9 ms / max 2432 ms，首轮改动后 avg 39.2 ms / p95 114.4 ms / p99 212.9 ms / max 249.0 ms；导入期间不再出现全量基座压缩日志。
+   - 剩余每约 14 万行一次的 run 溢出写入进一步收短：溢出收集改为持增量读锁借用键与位置、跳过逐条键/路径克隆，V6 写入复用段路径表与路径 ID（gather 从 31–50 ms 降到约 7–11 ms）；增量状态新增 `placeholder_count` 精确计数，无待处理占位时直接跳过旧 map 扫描并把大旧 map 交给后台线程释放（尾段从 35–44 ms 降到约 3 ms）。500 万行探针单次 flush 从约 93–141 ms 降到约 36–45 ms；每 5000 行一条 INSERT 的 50 万行探针 avg 27.7 ms / p95 97.1 ms / p99 178.8 ms，降到 avg 21–23 ms / p95 39–49 ms / p99 94–104 ms。
 
 前三条的根因都在主键索引：它靠「落盘纪元 + 行数水位」判断自己旧没旧，旧了就在下一条写入语句里扫段尾补齐。压缩/DDL/TTL 触发的整表重建已在本轮的步 1 收尾里全部去掉；第 2 条里 146 MB 增量文件首次整体解码的问题已随增量 run 层溢出解决，第 3 条已由增量扫尾 mmap、按层 Bloom 与分层 run-only 合并解决。
 

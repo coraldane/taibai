@@ -160,12 +160,29 @@ impl<W: Write> UniqueIndexBaseWriter<W> {
         id
     }
 
+    pub(super) fn register_segment_path(&mut self, segment_path: &str) -> u32 {
+        self.path_id(segment_path)
+    }
+
     /// Append one entry. Entries must be pushed in ascending encoded-key
     /// order; the sort that guarantees this happens on the caller's side.
     pub(super) fn push_entry(
         &mut self,
         encoded_key: &[u8],
         location: &UniqueRowLocation,
+    ) -> Result<()> {
+        let path_id = self.path_id(&location.segment_path);
+        self.push_entry_with_path_id(encoded_key, path_id, location.row_id)
+    }
+
+    /// Append an entry whose segment path was already interned through
+    /// [`Self::register_segment_path`], avoiding a path-table hash lookup per
+    /// entry when spilling a large delta into a run layer.
+    pub(super) fn push_entry_with_path_id(
+        &mut self,
+        encoded_key: &[u8],
+        path_id: u32,
+        row_id: u64,
     ) -> Result<()> {
         if self.run_entries == 0 {
             self.run_first_key = encoded_key.to_vec();
@@ -177,9 +194,8 @@ impl<W: Write> UniqueIndexBaseWriter<W> {
         put_varint(&mut self.run, prefix_len as u64);
         put_varint(&mut self.run, (encoded_key.len() - prefix_len) as u64);
         self.run.extend_from_slice(&encoded_key[prefix_len..]);
-        let path_id = self.path_id(&location.segment_path);
         put_varint(&mut self.run, path_id as u64);
-        put_varint(&mut self.run, location.row_id);
+        put_varint(&mut self.run, row_id);
         self.run_entries += 1;
         self.next_entry_index += 1;
         if self.run_entries == UNIQUE_INDEX_BLOCK_SIZE {
@@ -582,6 +598,7 @@ fn apply_placeholder_removal(state: &mut UniqueIndexDeltaState, encoded: Vec<u8>
         locations.retain(|location| !location.segment_path.is_empty());
         let removed = before - locations.len();
         state.entry_count = state.entry_count.saturating_sub(removed as u64);
+        state.placeholder_count = state.placeholder_count.saturating_sub(removed as u64);
         if locations.is_empty() {
             state.key_locations.remove(&encoded);
         }
@@ -603,32 +620,22 @@ impl UniqueIndexDelta {
                     // existence marker; without this a DELETE followed by a
                     // re-INSERT before compaction would lose the marker and
                     // admit duplicates.
-                    if addition.entry.location.segment_path.is_empty() {
-                        state.placeholder_retired.remove(&addition.encoded_key);
+                    let PreparedUniqueIndexEntry { encoded_key, entry } = addition;
+                    if entry.location.segment_path.is_empty() {
+                        state.placeholder_retired.remove(&encoded_key);
                     }
-                    state
-                        .key_locations
-                        .entry(addition.encoded_key.clone())
-                        .or_default()
-                        .push(addition.entry.location);
-                    state.entry_count += 1;
+                    state.insert_location(encoded_key, entry.location);
                 }
                 UniqueIndexDeltaRecord::Tombstone(location) => {
                     state.tombstones.insert(location);
                 }
                 UniqueIndexDeltaRecord::RemovedKey(encoded) => {
-                    if let Some(locations) = state.key_locations.remove(&encoded) {
-                        state.entry_count =
-                            state.entry_count.saturating_sub(locations.len() as u64);
-                    }
+                    let _ = state.remove_key_locations(&encoded);
                     state.removed_keys.insert(encoded.clone());
                     state.removed_generations.insert(encoded, 0);
                 }
                 UniqueIndexDeltaRecord::RemovedKeyAt(encoded, generation) => {
-                    if let Some(locations) = state.key_locations.remove(&encoded) {
-                        state.entry_count =
-                            state.entry_count.saturating_sub(locations.len() as u64);
-                    }
+                    let _ = state.remove_key_locations(&encoded);
                     state.removed_keys.insert(encoded.clone());
                     state
                         .removed_generations

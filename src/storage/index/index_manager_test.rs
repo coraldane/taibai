@@ -435,12 +435,7 @@ fn background_compaction_preserves_appends_that_raced_the_merge() -> Result<()> 
     {
         let mut delta = state.delta.write().unwrap();
         for addition in prepared {
-            delta
-                .key_locations
-                .entry(addition.encoded_key.clone())
-                .or_default()
-                .push(addition.entry.location.clone());
-            delta.entry_count += 1;
+            delta.insert_location(addition.encoded_key, addition.entry.location);
         }
     }
 

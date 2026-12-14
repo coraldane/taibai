@@ -408,6 +408,12 @@ impl UniqueIndexCompactionJob {
                 .values()
                 .map(|locations| locations.len() as u64)
                 .sum();
+            suffix_state.placeholder_count = suffix_state
+                .key_locations
+                .values()
+                .flatten()
+                .filter(|location| location.segment_path.is_empty())
+                .count() as u64;
         }
         std::fs::rename(tmp_path, self.base_path())?;
         let snapshot_max_run_seq = self.snapshot_max_run_seq.load(Ordering::Acquire);
