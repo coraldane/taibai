@@ -621,3 +621,63 @@ fn clear_tombstones_do_not_force_unrelated_memtables_to_flush() -> Result<()> {
     writer.stop();
     Ok(())
 }
+
+fn segment_ids(path: &Path, schema: &Schema) -> Result<Vec<i64>> {
+    let reader = SegmentReader::open(path)?;
+    let mut ids = Vec::new();
+    for rg in 0..reader.num_row_groups() {
+        let batch = reader.read_row_group_columns_aligned(rg, schema)?;
+        for row in 0..batch.num_rows() {
+            match batch.scalar(row, 0) {
+                Some(ScalarValue::Int64(Some(value))) => ids.push(value),
+                other => panic!("unexpected id {other:?}"),
+            }
+        }
+    }
+    Ok(ids)
+}
+
+#[test]
+fn flush_sorts_unsorted_memtable_by_cluster_key() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let table_dir = temp.path().join(TEST_DB).join(TEST_TABLE);
+    std::fs::create_dir_all(&table_dir)?;
+
+    let schema = test_schema();
+    let segment_mgr = Arc::new(SegmentManager::new(temp.path())?);
+    segment_mgr.set_table_cluster_key(TEST_DB, TEST_TABLE, &["id".to_string()]);
+    let mut writer = BatchWriter::new(test_config(1024), Arc::clone(&segment_mgr), None);
+
+    // Each batch is cluster-sorted on INSERT, but appending them to one
+    // memtable concatenates the sorted runs, so the flush must sort again.
+    writer.write_columns(TEST_DB, TEST_TABLE, "", make_batch(&schema, 5, 2)?, schema.clone(), true)?;
+    writer.write_columns(TEST_DB, TEST_TABLE, "", make_batch(&schema, 1, 2)?, schema.clone(), true)?;
+    writer.flush_table(TEST_DB, TEST_TABLE)?;
+    writer.stop();
+
+    let files = segment_files(&table_dir);
+    assert_eq!(files.len(), 1);
+    assert_eq!(segment_ids(&files[0], &schema)?, vec![1, 2, 5, 6]);
+    Ok(())
+}
+
+#[test]
+fn flush_without_cluster_key_preserves_insert_order() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let table_dir = temp.path().join(TEST_DB).join(TEST_TABLE);
+    std::fs::create_dir_all(&table_dir)?;
+
+    let schema = test_schema();
+    let segment_mgr = Arc::new(SegmentManager::new(temp.path())?);
+    let mut writer = BatchWriter::new(test_config(1024), Arc::clone(&segment_mgr), None);
+
+    writer.write_columns(TEST_DB, TEST_TABLE, "", make_batch(&schema, 5, 2)?, schema.clone(), true)?;
+    writer.write_columns(TEST_DB, TEST_TABLE, "", make_batch(&schema, 1, 2)?, schema.clone(), true)?;
+    writer.flush_table(TEST_DB, TEST_TABLE)?;
+    writer.stop();
+
+    let files = segment_files(&table_dir);
+    assert_eq!(files.len(), 1);
+    assert_eq!(segment_ids(&files[0], &schema)?, vec![5, 6, 1, 2]);
+    Ok(())
+}

@@ -14,6 +14,7 @@ impl Parser {
     }
 
     fn parse_insert_like(&mut self, replace: bool) -> Result<Statement> {
+        let mut overwrite = false;
         if replace {
             self.expect(&Token::Replace)?;
             // MySQL permits INTO to be omitted for REPLACE, while INSERT keeps
@@ -23,7 +24,16 @@ impl Parser {
             }
         } else {
             self.expect(&Token::Insert)?;
-            self.expect(&Token::Into)?;
+            if self.peek() == &Token::Overwrite {
+                self.advance();
+                overwrite = true;
+                // `INSERT OVERWRITE [INTO] t ...`
+                if self.peek() == &Token::Into {
+                    self.advance();
+                }
+            } else {
+                self.expect(&Token::Into)?;
+            }
         }
         let table = self.parse_object_name()?;
 
@@ -57,6 +67,7 @@ impl Parser {
                     table,
                     columns,
                     query,
+                    overwrite,
                 }
             });
         }
@@ -96,6 +107,7 @@ impl Parser {
                 table,
                 columns,
                 values: all_values,
+                overwrite,
             })
         }
     }

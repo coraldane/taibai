@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -148,6 +148,10 @@ pub(super) struct TableSegmentState {
     /// and the engine write paths. `0` means unset — writes fall back to the
     /// global `bulk_compression_level()`.
     pub(super) compression_level_override: AtomicI32,
+    /// Cluster-key column names, refreshed by DDL and the engine write paths
+    /// (same lifecycle as the compression override). Memtable flush sorts a
+    /// merged group by these keys so each row group's zone maps stay tight.
+    pub(super) cluster_key: RwLock<Vec<String>>,
     pub(super) partition_seq: Mutex<HashMap<String, u32>>,
     pub(super) active_segments: Mutex<HashMap<String, ActiveSegmentWriter>>,
     pub(super) maintenance_entries: Mutex<HashMap<PathBuf, MaintenanceEntry>>,
@@ -188,6 +192,9 @@ pub(super) struct TableSegmentState {
     /// the seal publishes the footer.
     pub(super) sealing_segments: Mutex<Vec<(String, PathBuf)>>,
     pub(super) sealing_condvar: Condvar,
+    /// 清单读路径的就绪度：0 未 bootstrap，1 清单可用，2 退回目录发现
+    /// （表里有旧段没有段 ID，或 bootstrap/提交失败）。
+    pub(super) manifest_reads: AtomicU8,
     pub(super) flush_visibility: RwLock<()>,
     pub(super) retired: AtomicBool,
 }
@@ -204,6 +211,7 @@ impl TableSegmentState {
         Self {
             seq: AtomicU32::new(initial_seq),
             compression_level_override: AtomicI32::new(0),
+            cluster_key: RwLock::new(Vec::new()),
             partition_seq: Mutex::new(partition_seq),
             active_segments: Mutex::new(HashMap::new()),
             maintenance_entries: Mutex::new(HashMap::new()),
@@ -219,6 +227,7 @@ impl TableSegmentState {
             partition_gate: AtomicBool::new(false),
             sealing_segments: Mutex::new(Vec::new()),
             sealing_condvar: Condvar::new(),
+            manifest_reads: AtomicU8::new(0),
             flush_visibility: RwLock::new(()),
             retired: AtomicBool::new(false),
         }
@@ -234,6 +243,17 @@ impl TableSegmentState {
     pub(super) fn set_compression_level_override(&self, level: Option<i32>) {
         self.compression_level_override
             .store(level.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub(super) fn cluster_key(&self) -> Vec<String> {
+        self.cluster_key.read().unwrap().clone()
+    }
+
+    pub(super) fn set_cluster_key(&self, keys: &[String]) {
+        let mut current = self.cluster_key.write().unwrap();
+        if current.as_slice() != keys {
+            *current = keys.to_vec();
+        }
     }
 
     pub(super) fn maintenance_revision(&self, path: &Path) -> (u64, bool) {
@@ -495,6 +515,15 @@ impl TableSegmentState {
             sealing = guard;
         }
         Ok(())
+    }
+
+    /// 清单读路径就绪度（见字段说明）。
+    pub(super) fn manifest_reads_state(&self) -> u8 {
+        self.manifest_reads.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_manifest_reads_state(&self, state: u8) {
+        self.manifest_reads.store(state, Ordering::Release);
     }
 
     /// Paths currently being sealed outside the locks; discovery and

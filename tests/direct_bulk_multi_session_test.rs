@@ -110,6 +110,98 @@ fn repeated_bulk_sessions_keep_sum_and_rows_exact() {
     }
 }
 
+#[test]
+fn tokenized_bulk_retry_replays_without_duplicating_rows() {
+    let temp_dir = tempfile::TempDir::new().expect("temp dir");
+    let engine = Engine::new(temp_dir.path(), "main").expect("engine");
+    let mut session = Session::new("root".to_string(), "main".to_string());
+
+    engine
+        .execute(
+            &mut session,
+            "CREATE TABLE tok_ticks (
+                deal_date INT32 NOT NULL,
+                security_id VARCHAR NOT NULL,
+                trans_volume INT64 NOT NULL
+            ) PARTITION BY deal_date",
+        )
+        .expect("create table");
+
+    let payload = build_payload("tok_ticks", 20260101, &["000001.SZ"], 10);
+
+    let (rows, replayed) = engine
+        .exec_bulk_insert_payload_token("main", 424242, &payload, true, None)
+        .expect("first tokenized import");
+    assert_eq!(rows, 10);
+    assert!(!replayed);
+
+    let (rows, replayed) = engine
+        .exec_bulk_insert_payload_token("main", 424242, &payload, true, None)
+        .expect("retry with same token");
+    assert_eq!(rows, 10);
+    assert!(replayed);
+
+    engine.end_bulk_import();
+    engine
+        .flush_bulk_dirty_tables()
+        .expect("flush dirty tables");
+
+    match engine
+        .execute(&mut session, "SELECT COUNT(*) FROM tok_ticks")
+        .expect("count query")
+    {
+        taibai::sql::execution::ExecResult::Query { batches, .. } => {
+            let batch = batches.first().expect("one result batch");
+            assert_eq!(batch.scalar(0, 0).unwrap().to_string(), "10");
+        }
+        other => panic!("expected query result, got {:?}", other_name(&other)),
+    }
+}
+
+#[test]
+fn tokenized_bulk_same_token_different_payload_errors() {
+    let temp_dir = tempfile::TempDir::new().expect("temp dir");
+    let engine = Engine::new(temp_dir.path(), "main").expect("engine");
+    let mut session = Session::new("root".to_string(), "main".to_string());
+
+    engine
+        .execute(
+            &mut session,
+            "CREATE TABLE tok_conflict (deal_date INT32 NOT NULL, security_id VARCHAR NOT NULL, trans_volume INT64 NOT NULL) PARTITION BY deal_date",
+        )
+        .expect("create table");
+
+    let first = build_payload("tok_conflict", 20260101, &["000001.SZ"], 5);
+    let second = build_payload("tok_conflict", 20260102, &["000002.SZ"], 7);
+
+    engine
+        .exec_bulk_insert_payload_token("main", 7, &first, true, None)
+        .expect("first import");
+    let err = engine
+        .exec_bulk_insert_payload_token("main", 7, &second, true, None)
+        .expect_err("reused token with new payload must fail");
+    assert!(
+        err.to_string().contains("different payload"),
+        "unexpected error: {err}"
+    );
+
+    engine.end_bulk_import();
+    engine
+        .flush_bulk_dirty_tables()
+        .expect("flush dirty tables");
+
+    match engine
+        .execute(&mut session, "SELECT COUNT(*) FROM tok_conflict")
+        .expect("count query")
+    {
+        taibai::sql::execution::ExecResult::Query { batches, .. } => {
+            let batch = batches.first().expect("one result batch");
+            assert_eq!(batch.scalar(0, 0).unwrap().to_string(), "5");
+        }
+        other => panic!("expected query result, got {:?}", other_name(&other)),
+    }
+}
+
 fn other_name(result: &taibai::sql::execution::ExecResult) -> String {
     match result {
         taibai::sql::execution::ExecResult::Query { .. } => "query".into(),

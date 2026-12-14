@@ -61,6 +61,15 @@ pub(super) struct UniqueIndexDeltaState {
     /// order during materialization so a later re-insert of the same key
     /// survives; also blocks placeholder resurrection on reload.
     pub(super) removed_keys: HashSet<Vec<u8>>,
+    /// Normalized segment paths dead at commit time (compaction/TTL inputs).
+    /// Their locations are filtered out of every probe immediately, even
+    /// while the files themselves still exist during a removal lease.
+    pub(super) retired_paths: HashSet<String>,
+    /// Encoded keys whose empty-path placeholder was superseded by a
+    /// materialized segment location. The incremental refresh retires the
+    /// placeholder so a later retirement of that segment frees the key;
+    /// base placeholder entries for these keys are dropped on merge.
+    pub(super) placeholder_retired: HashSet<Vec<u8>>,
 }
 
 impl UniqueIndexState {

@@ -513,6 +513,101 @@ fn ok_rows(resp: &[Message]) -> u64 {
     u64::from_le_bytes(resp[0].payload[..8].try_into().unwrap())
 }
 
+#[test]
+fn tokenized_bulk_insert_replays_without_writing_twice() {
+    use crate::types::batch::{ColumnDef, RecordBatch, Schema};
+    use crate::types::scalar::ScalarValue;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let engine = Arc::new(Engine::new(dir.path(), "main").unwrap());
+    let config = Arc::new(ServerConfig::default());
+    let mut handler = Handler::new(config, engine.clone());
+
+    let mut payload = Vec::new();
+    write_len_prefixed_string(&mut payload, "root");
+    write_len_prefixed_string(&mut payload, "taibai");
+    write_len_prefixed_string(&mut payload, "main");
+    payload.extend_from_slice(&0i32.to_le_bytes());
+    payload.push(0);
+    handler
+        .handle_message(Message::new(MSG_TYPE_LOGIN, Bytes::from(payload)))
+        .unwrap();
+
+    let mut sql_payload = Vec::new();
+    write_len_prefixed_string(&mut sql_payload, "main");
+    write_len_prefixed_string(&mut sql_payload, "CREATE TABLE tok (id INT64, label VARCHAR)");
+    handler
+        .handle_message(Message::new(MSG_TYPE_QUERY, Bytes::from(sql_payload)))
+        .unwrap();
+
+    let build = |id: i64| {
+        let schema = Schema::new(vec![
+            ColumnDef::new("id", DataType::Int64).with_nullable(false),
+            ColumnDef::new("label", DataType::VarChar).with_nullable(false),
+        ]);
+        let mut batch = RecordBatch::new(schema);
+        batch
+            .column_mut(0)
+            .unwrap()
+            .push(&ScalarValue::Int64(Some(id)))
+            .unwrap();
+        batch
+            .column_mut(1)
+            .unwrap()
+            .push(&ScalarValue::VarChar(Some("a".to_string())))
+            .unwrap();
+        crate::net::bulk_importer::encode_columnar_bulk_insert("tok", &batch).unwrap()
+    };
+    let tokenized = |token: u64, inner: &Bytes| {
+        let mut framed = Vec::with_capacity(8 + inner.len());
+        framed.extend_from_slice(&token.to_le_bytes());
+        framed.extend_from_slice(inner);
+        Bytes::from(framed)
+    };
+
+    let inner = build(1);
+    let resp = handler
+        .handle_message(Message::new(
+            MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN,
+            tokenized(9, &inner),
+        ))
+        .unwrap();
+    assert_eq!(ok_rows(&resp), 1);
+
+    // Exact retry: same token, same payload -> same row count, no second write.
+    let resp = handler
+        .handle_message(Message::new(
+            MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN,
+            tokenized(9, &inner),
+        ))
+        .unwrap();
+    assert_eq!(ok_rows(&resp), 1);
+
+    // Same token, different payload -> explicit protocol error.
+    let resp = handler
+        .handle_message(Message::new(
+            MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN,
+            tokenized(9, &build(2)),
+        ))
+        .unwrap();
+    assert_eq!(resp.len(), 1);
+    assert_eq!(resp[0].msg_type, MSG_TYPE_ERROR);
+    assert!(
+        String::from_utf8_lossy(&resp[0].payload).contains("different payload"),
+        "unexpected error: {}",
+        String::from_utf8_lossy(&resp[0].payload)
+    );
+
+    // A short frame is rejected, not panicked on.
+    let resp = handler
+        .handle_message(Message::new(
+            MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN,
+            Bytes::from_static(b"short"),
+        ))
+        .unwrap();
+    assert_eq!(resp[0].msg_type, MSG_TYPE_ERROR);
+}
+
 fn append_int64_param(payload: &mut Vec<u8>, value: i64) {
     payload.push(DataType::Int64 as u8);
     payload.extend_from_slice(&value.to_le_bytes());

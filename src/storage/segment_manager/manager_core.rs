@@ -721,6 +721,37 @@ impl SegmentManager {
         state.set_compression_level_override(level);
     }
 
+    /// Refresh the table's cluster-key column names, used by the memtable
+    /// flush to sort merged row groups. Called from DDL and the engine write
+    /// paths that hold fresh `TableMeta`, alongside the compression override.
+    pub fn set_table_cluster_key(&self, db: &str, table: &str, keys: &[String]) {
+        let key = table_key(db, table);
+        let state = self.get_or_create_state(&key);
+        state.set_cluster_key(keys);
+    }
+
+    /// Refresh both storage-side writer hints (compression level, cluster
+    /// key) from the current catalog metadata. Called from DDL and engine
+    /// write paths before any append/flush can create a writer.
+    pub fn set_table_write_hints(
+        &self,
+        db: &str,
+        table: &str,
+        table_meta: &crate::storage::catalog::schema::TableMeta,
+    ) {
+        self.set_table_compression_level(db, table, table_meta.compression_level);
+        self.set_table_cluster_key(db, table, &table_meta.cluster_key);
+    }
+
+    pub(crate) fn table_cluster_key(&self, db: &str, table: &str) -> Vec<String> {
+        let key = table_key(db, table);
+        let tables = self.tables.read().unwrap();
+        tables
+            .get(&key)
+            .map(|state| state.cluster_key())
+            .unwrap_or_default()
+    }
+
     /// Effective level for the table right now: its DDL override, or the
     /// global configured level when unset. Test-only observation point —
     /// production writers resolve through `table_compression_level_for_path`.
@@ -814,6 +845,370 @@ impl SegmentManager {
             .collect())
     }
 
+    /// 影子清单：把「当前已封存段」与清单求差，有变化就记一笔提交。
+    /// 默认关闭（见 `manifest::shadow::ENABLE_ENV`）；任何失败只告警，
+    /// 绝不影响写入。
+    pub(crate) fn shadow_sync_sealed(&self, table_dir: &Path) {
+        if !crate::storage::manifest::shadow::enabled() {
+            return;
+        }
+        let identities = match self.sealed_identities(table_dir) {
+            Ok(identities) => identities,
+            Err(error) => {
+                tracing::warn!(
+                    table_dir = %table_dir.display(),
+                    %error,
+                    "manifest shadow: sealed scan failed"
+                );
+                return;
+            }
+        };
+        let result = crate::storage::manifest::shadow::sync(table_dir, &identities);
+        if let Err(error) = result {
+            tracing::warn!(
+                table_dir = %table_dir.display(),
+                %error,
+                "manifest shadow: commit failed"
+            );
+            self.disable_manifest_reads(table_dir);
+        }
+    }
+
+    /// 扫描读路径的段快照：
+    /// - 清单读未启用 → 目录发现（原行为）。
+    /// - 清单可用 → 已封存段取清单，活动段/封存中段取内存状态。
+    /// - bootstrap 失败、表里有旧段（无段 ID）、或提交失败 → 退回目录发现。
+    pub fn snapshot_visible_segments(
+        &self,
+        table_dir: &Path,
+    ) -> Result<std::sync::Arc<crate::storage::segment::snapshot::SegmentSnapshot>> {
+        use crate::storage::segment::snapshot;
+        match self.visible_segment_paths(table_dir)? {
+            Some(paths) => snapshot::snapshot_with_paths(table_dir, paths),
+            None => snapshot::snapshot_segments(table_dir),
+        }
+    }
+
+    /// 清单可用时的可见段路径：已封存段（清单）∪ 内存活动段 ∪ 封存中段。
+    /// 返回 `None` 表示该表此刻不能由清单表示（未启用、未 bootstrap、旧段、
+    /// 提交失败），调用方应退回目录发现。
+    ///
+    /// 写入与压缩决策也走这里：清单驱动后，段枚举不再每语句扫一遍目录。
+    pub fn visible_segment_paths(&self, table_dir: &Path) -> Result<Option<Vec<PathBuf>>> {
+        if !crate::storage::manifest::shadow::reads_enabled() {
+            return Ok(None);
+        }
+        let Ok(state) = self.get_or_create_state_for_table_dir(table_dir) else {
+            return Ok(None);
+        };
+        match state.manifest_reads_state() {
+            0 => {
+                if !self.bootstrap_manifest_reads(table_dir, &state) {
+                    return Ok(None);
+                }
+            }
+            2 => return Ok(None),
+            _ => {}
+        }
+        let sealed = match crate::storage::manifest::shadow::sealed_paths(table_dir) {
+            Ok(Some(paths)) => paths,
+            _ => return Ok(None),
+        };
+        let mut paths = sealed;
+        {
+            let active = state.active_segments.lock().unwrap();
+            paths.extend(active.values().map(|writer| writer.path.clone()));
+        }
+        paths.extend(state.sealing_paths());
+        paths.retain(|path| path.exists());
+        paths.sort();
+        paths.dedup();
+        Ok(Some(paths))
+    }
+
+    /// 决策用的段枚举：清单可用时按可见段集合，否则目录发现。语义与
+    /// `store::discover_segments` 对齐（含活动/封存中段），只是不再扫目录。
+    pub fn discover_visible_segments(&self, table_dir: &Path) -> Result<Vec<PathBuf>> {
+        match self.visible_segment_paths(table_dir)? {
+            Some(paths) => Ok(paths),
+            None => store::discover_segments(table_dir),
+        }
+    }
+
+    /// 读路径首次启用时与目录对账一次：有旧段（无段 ID）说明清单表示不了
+    /// 全部段，退回目录发现；否则用一次全量 `sync` 把清单对齐到磁盘已封存
+    /// 段集合，之后读路径只看清单 + 内存活动段。
+    fn bootstrap_manifest_reads(
+        &self,
+        table_dir: &Path,
+        state: &std::sync::Arc<TableSegmentState>,
+    ) -> bool {
+        // 持久日志优先：提交在发布前已 fsync 并写了持久标记，重放结果就是
+        // 可见段集合，不必再扫一遍目录。
+        match crate::storage::manifest::shadow::replay_ready(table_dir) {
+            Ok(true) => {
+                crate::storage::manifest::shadow::trust_replayed(table_dir);
+                state.set_manifest_reads_state(1);
+                return true;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    table_dir = %table_dir.display(),
+                    %error,
+                    "manifest reads: log replay failed, falling back to directory bootstrap"
+                );
+            }
+        }
+        crate::storage::manifest::shadow::note_directory_bootstrap();
+        let paths = match store::discover_segments(table_dir) {
+            Ok(paths) => paths,
+            Err(error) => {
+                tracing::warn!(
+                    table_dir = %table_dir.display(),
+                    %error,
+                    "manifest reads: discovery failed, falling back to directory"
+                );
+                state.set_manifest_reads_state(2);
+                return false;
+            }
+        };
+        for path in &paths {
+            match crate::storage::manifest::shadow::read_segment_id(path) {
+                Ok(id) if id.is_nil() => {
+                    // 旧段没有稳定段 ID，清单无法表示；这表退回目录发现。
+                    state.set_manifest_reads_state(2);
+                    return false;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "manifest reads: header read failed, falling back to directory"
+                    );
+                    state.set_manifest_reads_state(2);
+                    return false;
+                }
+            }
+        }
+        let identities = match self.sealed_identities(table_dir) {
+            Ok(identities) => identities,
+            Err(error) => {
+                tracing::warn!(
+                    table_dir = %table_dir.display(),
+                    %error,
+                    "manifest reads: sealed scan failed, falling back to directory"
+                );
+                state.set_manifest_reads_state(2);
+                return false;
+            }
+        };
+        if let Err(error) = crate::storage::manifest::shadow::sync(table_dir, &identities) {
+            tracing::warn!(
+                table_dir = %table_dir.display(),
+                %error,
+                "manifest reads: bootstrap commit failed, falling back to directory"
+            );
+            state.set_manifest_reads_state(2);
+            return false;
+        }
+        state.set_manifest_reads_state(1);
+        true
+    }
+
+    fn state_for_dir(
+        &self,
+        table_dir: &Path,
+    ) -> Option<std::sync::Arc<TableSegmentState>> {
+        let key = self.table_state_key_from_dir(table_dir).ok()?;
+        self.tables.read().unwrap().get(&key).cloned()
+    }
+
+    fn disable_manifest_reads(&self, table_dir: &Path) {
+        if !crate::storage::manifest::shadow::reads_enabled() {
+            return;
+        }
+        crate::storage::manifest::shadow::disable_reads(table_dir);
+        if let Some(state) = self.state_for_dir(table_dir) {
+            state.set_manifest_reads_state(2);
+        }
+    }
+
+    /// 把一个刚封存的段显式记入清单。调用点在它离开活动/封存中集合之前，
+    /// 读路径因此不会出现「两边都不认」的空窗。失败即退回目录发现。
+    pub(crate) fn shadow_add_sealed_path(&self, table_dir: &Path, path: &Path) {
+        use crate::storage::manifest::shadow;
+        if !shadow::enabled() {
+            return;
+        }
+        match shadow::read_segment_id(path) {
+            Ok(id) if !id.is_nil() => {
+                let identity = shadow::Identity {
+                    id,
+                    path: path.to_path_buf(),
+                };
+                if let Err(error) = shadow::add_sealed(table_dir, std::slice::from_ref(&identity)) {
+                    tracing::warn!(
+                        table_dir = %table_dir.display(),
+                        path = %path.display(),
+                        %error,
+                        "manifest shadow: explicit sealed add failed"
+                    );
+                    self.disable_manifest_reads(table_dir);
+                }
+            }
+            Ok(_) => self.disable_manifest_reads(table_dir),
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "manifest shadow: sealed header read failed"
+                );
+                self.disable_manifest_reads(table_dir);
+            }
+        }
+    }
+
+    /// 一次删除语句发布后，把变化段的删除数并入影子清单的提交。只动已在清单
+    /// 里的段（已封存）；活动段跳过，封存时由 `shadow_sync_sealed` 以 footer
+    /// 的当前删除数为种子。非持久、失败不影响语句结果——影子阶段对齐靠对账。
+    fn shadow_record_deletes(
+        &self,
+        any_target: &Path,
+        changes: &[crate::storage::manifest::DeleteChange],
+    ) {
+        if changes.is_empty() || !crate::storage::manifest::shadow::enabled() {
+            return;
+        }
+        let Some(table_dir) = any_target.parent() else {
+            return;
+        };
+        if let Err(error) = crate::storage::manifest::shadow::record_deleted(table_dir, changes) {
+            tracing::warn!(
+                table_dir = %table_dir.display(),
+                %error,
+                "manifest shadow: delete commit failed"
+            );
+            self.disable_manifest_reads(table_dir);
+        }
+    }
+
+    /// 磁盘上已封存段的身份：存在、且不在活动/封存中集合里。段头只读 32
+    /// 字节取段 ID；没有 ID 的旧段暂不纳入影子清单。
+    fn sealed_identities(
+        &self,
+        table_dir: &Path,
+    ) -> Result<Vec<crate::storage::manifest::shadow::Identity>> {
+        let paths = store::discover_segments(table_dir)?;
+        let (active, sealing) = match self.table_state_key_from_dir(table_dir) {
+            Ok(key) => {
+                let tables = self.tables.read().unwrap();
+                match tables.get(&key) {
+                    Some(state) => {
+                        let active = state
+                            .active_segments
+                            .lock()
+                            .unwrap()
+                            .values()
+                            .map(|segment| segment.path.clone())
+                            .collect::<HashSet<_>>();
+                        (active, state.sealing_paths())
+                    }
+                    None => (HashSet::new(), HashSet::new()),
+                }
+            }
+            Err(_) => (HashSet::new(), HashSet::new()),
+        };
+
+        let mut identities = Vec::new();
+        for path in paths {
+            if active.contains(&path) || sealing.contains(&path) {
+                continue;
+            }
+            match crate::storage::manifest::shadow::read_segment_id(&path) {
+                Ok(id) if !id.is_nil() => identities.push(
+                    crate::storage::manifest::shadow::Identity { id, path },
+                ),
+                Ok(_) => {
+                    // 清单驱动读路径下，无法定址的旧段必须让读退回目录发现，
+                    // 否则 sync 会把该段视为「磁盘上已不存在」而退役，数据丢失。
+                    if crate::storage::manifest::shadow::reads_enabled() {
+                        return Err(TaibaiError::Storage(format!(
+                            "segment without id under manifest reads: {}",
+                            path.display()
+                        )));
+                    }
+                }
+                Err(error) => {
+                    if crate::storage::manifest::shadow::reads_enabled() {
+                        return Err(error);
+                    }
+                    tracing::debug!(
+                        path = %path.display(),
+                        %error,
+                        "manifest shadow: segment header read skipped"
+                    );
+                }
+            }
+        }
+        Ok(identities)
+    }
+
+    /// 影子对账：清单（按日志重放）与当前已封存段比较身份与路径。诊断用，
+    /// 只读段头取 ID，不解析 footer。
+    pub fn manifest_reconcile(
+        &self,
+        db: &str,
+        table: &str,
+    ) -> Result<crate::storage::manifest::ManifestDiff> {
+        let table_dir = self.table_dir(db, table);
+        let identities = self.sealed_identities(&table_dir)?;
+        let records = crate::storage::manifest::read_all(&table_dir)?;
+        let manifest = crate::storage::manifest::TableManifest::replay(&records);
+        // 对账身份与删除数（不比行数：已封存段可被重新打开追加）。读每个已
+        // 封存段的当前删除数，含 footer 位图与删除向量。
+        let mut observed = Vec::with_capacity(identities.len());
+        for identity in &identities {
+            let reader = SegmentReader::open(&identity.path)?;
+            observed.push(crate::storage::manifest::Observation {
+                id: identity.id,
+                path: identity.path.clone(),
+                rows: reader.row_count(),
+                deleted: reader.deleted_row_count(),
+            });
+        }
+        // 磁盘上仍存在、但此刻不在已封存集合里的段（被重新打开追加的活动段、
+        // 正处封存中的段）：不算丢失。
+        let other_present = self.all_segment_ids(&table_dir)?;
+        Ok(crate::storage::manifest::reconcile_deleted(
+            &manifest,
+            &observed,
+            &other_present,
+        ))
+    }
+
+    /// 磁盘上全部段文件（含活动段与封存中的段）的稳定段 ID。读不出来的跳过。
+    fn all_segment_ids(&self, table_dir: &Path) -> Result<std::collections::BTreeSet<uuid::Uuid>> {
+        let mut ids = std::collections::BTreeSet::new();
+        for path in store::discover_segments(table_dir)? {
+            match crate::storage::manifest::shadow::read_segment_id(&path) {
+                Ok(id) if !id.is_nil() => {
+                    ids.insert(id);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        path = %path.display(),
+                        %error,
+                        "manifest reconcile: segment header read skipped"
+                    );
+                }
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn find_unsealed_segment(
         table_dir: &Path,
         min_seal_size: u64,
@@ -867,8 +1262,18 @@ impl SegmentManager {
         loop {
             let state = self.get_or_create_state_for_table_dir(table_dir)?;
             let seq = state.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            // A segment path is part of every unique-index location's
+            // identity, so the sequence must also clear names whose files
+            // were already deleted (compaction cleanup): consult the
+            // persistent high-water mark, not just the in-process counter.
+            let hwm = store::segment_seq_hwm(table_dir, None);
+            if seq <= hwm {
+                state.seq.fetch_max(hwm, Ordering::Relaxed);
+                continue;
+            }
             let path = table_dir.join(store::regular_segment_filename(seq));
             if !path.exists() {
+                store::bump_segment_seq_hwm(table_dir, None, seq)?;
                 state.publish_maintenance_segment(&path);
                 return Ok(path);
             }
@@ -876,7 +1281,7 @@ impl SegmentManager {
             // allocation (compaction replacement) owns this sequence. Reseed
             // from the on-disk truth and retry; opening with truncate would
             // silently destroy the replacement segment.
-            let dir_max = store::max_segment_seq_by_scan(table_dir, None)?;
+            let dir_max = store::max_segment_seq_by_scan(table_dir, None)?.max(hwm);
             tracing::warn!(
                 seq,
                 dir_max,
@@ -900,12 +1305,22 @@ impl SegmentManager {
                 *entry += 1;
                 *entry
             };
+            let hwm = store::segment_seq_hwm(table_dir, Some(partition_key));
+            if seq <= hwm {
+                let mut partition_seq = state.partition_seq.lock().unwrap();
+                if let Some(entry) = partition_seq.get_mut(partition_key) {
+                    *entry = (*entry).max(hwm);
+                }
+                continue;
+            }
             let path = table_dir.join(store::partition_segment_filename(partition_key, seq));
             if !path.exists() {
+                store::bump_segment_seq_hwm(table_dir, Some(partition_key), seq)?;
                 state.publish_maintenance_segment(&path);
                 return Ok(path);
             }
-            let dir_max = store::max_segment_seq_by_scan(table_dir, Some(partition_key))?;
+            let dir_max = store::max_segment_seq_by_scan(table_dir, Some(partition_key))?
+                .max(hwm);
             tracing::warn!(
                 seq,
                 dir_max,
@@ -1502,6 +1917,40 @@ impl SegmentManager {
             if let Some(state) = self.state_for_segment_path(final_path) {
                 state.publish_maintenance_segment(final_path);
             }
+            // Manifest-driven reads: commit "add new, retire old" atomically
+            // before the old files can be physically removed below.
+            if crate::storage::manifest::shadow::reads_enabled() {
+                let new_id = crate::storage::manifest::shadow::read_segment_id(final_path);
+                let mut old_known = true;
+                let mut old_ids = Vec::with_capacity(old_segments.len());
+                for old in old_segments {
+                    match crate::storage::manifest::shadow::read_segment_id(old) {
+                        Ok(id) if !id.is_nil() => old_ids.push(id),
+                        _ => old_known = false,
+                    }
+                }
+                match new_id {
+                    Ok(id) if !id.is_nil() && old_known => {
+                        let identity = crate::storage::manifest::shadow::Identity {
+                            id,
+                            path: final_path.to_path_buf(),
+                        };
+                        if let Err(error) = crate::storage::manifest::shadow::replace_sealed(
+                            table_dir,
+                            std::slice::from_ref(&identity),
+                            &old_ids,
+                        ) {
+                            tracing::warn!(
+                                table_dir = %table_dir.display(),
+                                %error,
+                                "manifest shadow: replacement commit failed"
+                            );
+                            self.disable_manifest_reads(table_dir);
+                        }
+                    }
+                    _ => self.disable_manifest_reads(table_dir),
+                }
+            }
             // The journal now retires the old paths for discovery. Existing
             // leases retain their files; failed physical deletion remains
             // recoverable without exposing duplicate rows to new scans.
@@ -1523,6 +1972,7 @@ impl SegmentManager {
         // snapshots pointing at the old segments must refresh).
         self.bump_flush_epoch_for_segment(final_path);
         self.emit_segments_replaced(final_path, old_segments);
+        self.shadow_sync_sealed(table_dir);
         Ok(())
     }
 
@@ -1542,6 +1992,7 @@ impl SegmentManager {
             Ok(())
         })?;
         Self::retire_deletion_vectors(table_dir, paths);
+        self.shadow_sync_sealed(table_dir);
         Ok(())
     }
 
@@ -1583,6 +2034,8 @@ impl SegmentManager {
             })
             .collect();
         let publication = deletion_vector::publish(&states, kind, self.rep_log().is_some())?;
+        // 段 ID 用来把删除数记进清单；必须在 reader 释放前取。
+        let ids: Vec<uuid::Uuid> = readers.iter().map(|reader| reader.segment_id()).collect();
         drop(readers);
 
         let mut changed = false;
@@ -1608,6 +2061,22 @@ impl SegmentManager {
             // epoch here so no caller can forget (a stale unique-index
             // snapshot must not keep pointing at rows the vector just hid).
             self.bump_flush_epoch_for_segment(&targets[0].path);
+        }
+        let changes: Vec<crate::storage::manifest::DeleteChange> = targets
+            .iter()
+            .zip(&ids)
+            .zip(&publication.outcomes)
+            .filter_map(|((_, &id), outcome)| {
+                (outcome.changed && !id.is_nil()).then_some(
+                    crate::storage::manifest::DeleteChange {
+                        id,
+                        deleted: outcome.deleted_count,
+                    },
+                )
+            })
+            .collect();
+        if let Some(first) = targets.first() {
+            self.shadow_record_deletes(&first.path, &changes);
         }
         Ok(DeletePublication {
             outcomes: targets
@@ -2158,6 +2627,7 @@ impl SegmentManager {
             &db.as_os_str().to_string_lossy(),
             &table.as_os_str().to_string_lossy(),
         );
+        self.shadow_sync_sealed(table_dir);
     }
 
     pub(super) fn table_states_snapshot(&self) -> Vec<Arc<TableSegmentState>> {

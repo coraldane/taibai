@@ -71,6 +71,104 @@ pub struct MemTable {
     /// (if any was created) may be torn, so the next flush must take the
     /// segment protocol instead of trusting the tail's presence on disk.
     needs_segment_flush: AtomicBool,
+    /// Logically deleted rows as absolute positions in the never-compacted
+    /// resident batch. DELETE/REPLACE no longer copy the batch: they set
+    /// bits here, and every read returns the mask-filtered view. Positions
+    /// stay stable for the lifetime of the batch, so the durable-tail
+    /// sidecars and the REPLACE key index keep their coordinates.
+    deleted: RwLock<DeletedRows>,
+    /// Cached mask-filtered view, keyed by the (content version, physical
+    /// rows, mask version) it was built from. Appends and new deletes make
+    /// the key stale and the next read rebuilds.
+    filtered_view: RwLock<Option<FilteredView>>,
+}
+
+/// Immutable snapshot of a memtable's deleted-row positions, for probes that
+/// run outside the memtable's lock (REPLACE conflict matching, live-position
+/// mapping).
+#[derive(Clone, Default)]
+pub struct DeletedRows {
+    bits: Vec<u64>,
+    count: u64,
+    version: u64,
+}
+
+impl DeletedRows {
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn is_deleted(&self, position: u32) -> bool {
+        let word = position as usize / 64;
+        self.bits
+            .get(word)
+            .is_some_and(|bits| bits & (1u64 << (position % 64)) != 0)
+    }
+
+    /// Number of deleted rows strictly below `position`.
+    pub fn deleted_before(&self, position: u32) -> u32 {
+        let word = position as usize / 64;
+        let mut count: u32 = 0;
+        for bits in self.bits.iter().take(word) {
+            count += bits.count_ones();
+        }
+        if word < self.bits.len() {
+            let remainder = position % 64;
+            if remainder > 0 {
+                count += (self.bits[word] & ((1u64 << remainder) - 1)).count_ones();
+            }
+        }
+        count
+    }
+
+    fn set(&mut self, position: u32) -> bool {
+        let word = position as usize / 64;
+        if self.bits.len() <= word {
+            self.bits.resize(word + 1, 0);
+        }
+        let mask = 1u64 << (position % 64);
+        if self.bits[word] & mask != 0 {
+            return false;
+        }
+        self.bits[word] |= mask;
+        self.count += 1;
+        true
+    }
+
+    fn clear(&mut self, position: u32) -> bool {
+        let word = position as usize / 64;
+        let Some(bits) = self.bits.get_mut(word) else {
+            return false;
+        };
+        let mask = 1u64 << (position % 64);
+        if *bits & mask == 0 {
+            return false;
+        }
+        *bits &= !mask;
+        self.count -= 1;
+        true
+    }
+
+    /// Map an absolute (batch) position to its index in the mask-filtered
+    /// view. Callers only map positions of rows they know are not deleted.
+    pub fn visible_position(&self, position: u32) -> u32 {
+        position - self.deleted_before(position)
+    }
+}
+
+struct FilteredView {
+    content_version: u64,
+    physical_rows: u64,
+    mask_version: u64,
+    batch: Arc<RecordBatch>,
 }
 
 impl MemTable {
@@ -91,6 +189,8 @@ impl MemTable {
             visibility: RwLock::new(TxnVisibility::Committed),
             content_version: AtomicU64::new(0),
             needs_segment_flush: AtomicBool::new(false),
+            deleted: RwLock::new(DeletedRows::default()),
+            filtered_view: RwLock::new(None),
         }
     }
 
@@ -117,6 +217,8 @@ impl MemTable {
             visibility: RwLock::new(TxnVisibility::Uncommitted(txn_id)),
             content_version: AtomicU64::new(0),
             needs_segment_flush: AtomicBool::new(false),
+            deleted: RwLock::new(DeletedRows::default()),
+            filtered_view: RwLock::new(None),
         }
     }
 
@@ -320,14 +422,8 @@ impl MemTable {
     }
 
     pub fn read(&self) -> Option<RecordBatch> {
-        if self.row_count() == 0 {
-            return None;
-        }
-        if self.ensure_resident().is_err() {
-            return None;
-        }
-        let guard = self.batch.read().unwrap();
-        guard.as_ref().map(|batch| batch.as_ref().clone())
+        self.visible_snapshot_arc()
+            .map(|batch| batch.as_ref().clone())
     }
 
     /// Owned-batch view without the deep copy: the same snapshot as `read()`
@@ -347,24 +443,23 @@ impl MemTable {
     /// snapshot's ownership (zero copy) when this memtable is the sole
     /// holder.
     pub fn read_with<R>(&self, f: impl FnOnce(Arc<RecordBatch>) -> R) -> Option<R> {
-        if self.ensure_resident().is_err() {
-            return None;
-        }
-        let snapshot = {
-            let guard = self.batch.read().unwrap();
-            guard.as_ref().map(Arc::clone)
-        };
-        snapshot.map(f)
+        self.visible_snapshot_arc().map(f)
     }
 
     pub fn take_batch(&self) -> Option<RecordBatch> {
-        if self.ensure_resident().is_err() {
-            return None;
+        if !self.has_deleted_rows() {
+            if self.ensure_resident().is_err() {
+                return None;
+            }
+            let mut guard = self.batch.write().unwrap();
+            return guard
+                .take()
+                .map(|batch| Arc::try_unwrap(batch).unwrap_or_else(|shared| shared.as_ref().clone()));
         }
-        let mut guard = self.batch.write().unwrap();
-        guard
-            .take()
-            .map(|batch| Arc::try_unwrap(batch).unwrap_or_else(|shared| shared.as_ref().clone()))
+        let view = self.visible_snapshot_arc();
+        self.batch.write().unwrap().take();
+        self.clear_deleted_rows();
+        view.map(|batch| Arc::try_unwrap(batch).unwrap_or_else(|shared| shared.as_ref().clone()))
     }
 
     /// Empty the memtable without materializing the batch. Unlike
@@ -374,33 +469,169 @@ impl MemTable {
     pub fn clear_batch(&self) {
         let mut guard = self.batch.write().unwrap();
         guard.take();
+        drop(guard);
+        self.clear_deleted_rows();
     }
 
     /// Copy the current batch without moving it out. Used by the checkpoint
     /// flush path so the data stays resident (then the memtable is marked
     /// `Archived`), in contrast to `take_batch()` which empties the memtable.
     pub fn read_snapshot(&self) -> Option<RecordBatch> {
-        if self.row_count() == 0 {
-            return None;
-        }
-        if self.ensure_resident().is_err() {
-            return None;
-        }
-        let guard = self.batch.read().unwrap();
-        guard.as_ref().map(|batch| batch.as_ref().clone())
+        self.visible_snapshot_arc()
+            .map(|batch| batch.as_ref().clone())
     }
 
     /// Share the current batch without copying it. The pubsub commit hook
     /// uses this so change notifications cost an `Arc` clone instead of a
     /// full column copy on the transaction-commit path.
     pub fn read_snapshot_arc(&self) -> Option<Arc<RecordBatch>> {
+        self.visible_snapshot_arc()
+    }
+
+    /// Mask-filtered view of the resident batch, shared through its `Arc`.
+    /// Returns `None` when the memtable holds no visible rows (empty or
+    /// entirely deleted). The filtered form is built once per generation
+    /// and cached.
+    fn visible_snapshot_arc(&self) -> Option<Arc<RecordBatch>> {
         if self.row_count() == 0 {
             return None;
         }
         if self.ensure_resident().is_err() {
             return None;
         }
-        self.batch.read().unwrap().clone()
+        // Clone the batch FIRST: appends extend the resident batch, so a row
+        // count read before the clone could lag the batch and the keep list
+        // would silently drop rows appended in between.
+        let (batch, physical_rows) = {
+            let guard = self.batch.read().unwrap();
+            match guard.as_ref() {
+                Some(batch) => (Arc::clone(batch), batch.num_rows() as u64),
+                None => return None,
+            }
+        };
+        if physical_rows == 0 {
+            return None;
+        }
+        let content_version = self.content_version();
+        let mask = self.deleted.read().unwrap().clone();
+        if mask.is_empty() {
+            return Some(batch);
+        }
+        let mask_version = mask.version();
+        if let Some(cached) = self.filtered_view.read().unwrap().as_ref() {
+            if cached.content_version == content_version
+                && cached.physical_rows == physical_rows
+                && cached.mask_version == mask_version
+            {
+                return Some(Arc::clone(&cached.batch));
+            }
+        }
+        let mut keep = Vec::with_capacity(physical_rows as usize - mask.count() as usize);
+        for row in 0..physical_rows as u32 {
+            if !mask.is_deleted(row) {
+                keep.push(row);
+            }
+        }
+        if keep.is_empty() {
+            return None;
+        }
+        let filtered = match batch.take_rows_shared(keep.into()) {
+            Ok(filtered) => Arc::new(filtered),
+            Err(_) => return None,
+        };
+        *self.filtered_view.write().unwrap() = Some(FilteredView {
+            content_version,
+            physical_rows,
+            mask_version,
+            batch: Arc::clone(&filtered),
+        });
+        Some(filtered)
+    }
+
+    /// Logically delete rows at absolute positions in the resident batch.
+    /// Positions stay stable for the lifetime of the batch; reads return the
+    /// mask-filtered view. Returns `false` when the memtable is no longer
+    /// pending (a flush raced the caller).
+    pub fn mark_rows_deleted(&self, positions: &[u32]) -> bool {
+        if self.state() != MemTableState::Pending {
+            return false;
+        }
+        if positions.is_empty() {
+            return true;
+        }
+        if self.ensure_resident().is_err() {
+            return false;
+        }
+        let physical_rows = self.row_count();
+        let mut deleted = self.deleted.write().unwrap();
+        let mut changed = false;
+        for &position in positions {
+            if position as u64 >= physical_rows {
+                continue;
+            }
+            changed |= deleted.set(position);
+        }
+        if changed {
+            deleted.version += 1;
+            drop(deleted);
+            *self.filtered_view.write().unwrap() = None;
+        }
+        true
+    }
+
+    /// Undo a [`Self::mark_rows_deleted`] (statement rollback). Best effort:
+    /// positions of an already-compacted batch are simply absent.
+    pub fn unmark_rows_deleted(&self, positions: &[u32]) {
+        if positions.is_empty() {
+            return;
+        }
+        let mut deleted = self.deleted.write().unwrap();
+        let mut changed = false;
+        for &position in positions {
+            changed |= deleted.clear(position);
+        }
+        if changed {
+            deleted.version += 1;
+            drop(deleted);
+            *self.filtered_view.write().unwrap() = None;
+        }
+    }
+
+    pub fn deleted_rows_snapshot(&self) -> DeletedRows {
+        self.deleted.read().unwrap().clone()
+    }
+
+    pub fn has_deleted_rows(&self) -> bool {
+        self.deleted.read().unwrap().count > 0
+    }
+
+    /// Rows visible to readers: physical rows minus logically deleted rows.
+    pub fn live_row_count(&self) -> u64 {
+        self.row_count()
+            .saturating_sub(self.deleted.read().unwrap().count)
+    }
+
+    /// Map absolute batch positions to their indices in the mask-filtered
+    /// view. Callers only map rows they matched through the view, so every
+    /// position names a live row.
+    pub fn visible_positions(&self, positions: &[u32]) -> Vec<u32> {
+        let deleted = self.deleted.read().unwrap();
+        if deleted.is_empty() {
+            return positions.to_vec();
+        }
+        positions
+            .iter()
+            .map(|&position| deleted.visible_position(position))
+            .collect()
+    }
+
+    fn clear_deleted_rows(&self) {
+        let mut deleted = self.deleted.write().unwrap();
+        if deleted.count == 0 {
+            return;
+        }
+        *deleted = DeletedRows::default();
+        *self.filtered_view.write().unwrap() = None;
     }
 
     pub fn is_spilled(&self) -> bool {
@@ -431,6 +662,12 @@ impl MemTable {
     /// memtable is no longer pending or has no resident rows.
     pub fn spill_to_tail(&self, tail_path: PathBuf) -> bool {
         if self.state() != MemTableState::Pending {
+            return false;
+        }
+        // A logically deleted row only lives in the resident batch; the raw
+        // tail still holds it. Spilling would strand the mask against a
+        // re-materialized (unmasked) batch.
+        if self.has_deleted_rows() {
             return false;
         }
         let mut batch_guard = self.batch.write().unwrap();
@@ -542,6 +779,8 @@ impl MemTable {
         *backing_guard = MemTableBacking::Resident;
         self.row_count.store(rows, Ordering::Release);
         self.content_version.fetch_add(1, Ordering::Release);
+        *self.deleted.write().unwrap() = DeletedRows::default();
+        *self.filtered_view.write().unwrap() = None;
     }
 
     pub fn id(&self) -> Uuid {
@@ -572,6 +811,8 @@ impl MemTable {
             visibility: RwLock::new(TxnVisibility::Committed),
             content_version: AtomicU64::new(0),
             needs_segment_flush: AtomicBool::new(false),
+            deleted: RwLock::new(DeletedRows::default()),
+            filtered_view: RwLock::new(None),
         }
     }
 
@@ -605,6 +846,8 @@ impl MemTable {
             visibility: RwLock::new(TxnVisibility::Committed),
             content_version: AtomicU64::new(0),
             needs_segment_flush: AtomicBool::new(false),
+            deleted: RwLock::new(DeletedRows::default()),
+            filtered_view: RwLock::new(None),
         }
     }
 
@@ -628,6 +871,11 @@ impl MemTable {
         *guard = Some(batch);
         self.row_count.store(rows, Ordering::Release);
         self.content_version.fetch_add(1, Ordering::Release);
+        drop(guard);
+        // The replacement batch is a materialized view (callers build it from
+        // the mask-filtered snapshot), so the mask no longer applies.
+        *self.deleted.write().unwrap() = DeletedRows::default();
+        *self.filtered_view.write().unwrap() = None;
         true
     }
 
@@ -1184,59 +1432,15 @@ impl MemTableManager {
         }
         matched.sort_unstable();
         matched.dedup();
+        // Rows already logically deleted are not live conflicts; the callers
+        // plan physical removal from the returned positions.
+        if memtable.has_deleted_rows() {
+            let deleted = memtable.deleted_rows_snapshot();
+            matched.retain(|position| !deleted.is_deleted(*position));
+        }
         matched
     }
 
-    /// Compact index positions after REPLACE conflict filtering removed
-    /// `removed_positions` (ascending) from a batch of `old_row_count` rows.
-    /// Verifies the memtable's post-filter state; drops the cached entry on
-    /// any mismatch so the next probe rebuilds it.
-    pub fn compact_replace_key_index(
-        &self,
-        memtable: &MemTable,
-        removed_positions: &[u32],
-        old_row_count: usize,
-    ) {
-        let mut indexes = self.replace_key_indexes.write().unwrap();
-        let Some(entry) = indexes.get_mut(&memtable.id()) else {
-            return;
-        };
-        let expected_rows = (old_row_count - removed_positions.len()) as u64;
-        if entry.content_version.wrapping_add(1) != memtable.content_version()
-            || memtable.row_count() != expected_rows
-        {
-            indexes.remove(&memtable.id());
-            return;
-        }
-        let mut new_position = vec![u32::MAX; old_row_count];
-        let mut removed_so_far = 0u32;
-        let mut removed_iter = removed_positions.iter().copied();
-        let mut next_removed = removed_iter.next();
-        for (pos, slot) in new_position.iter_mut().enumerate() {
-            if next_removed == Some(pos as u32) {
-                removed_so_far += 1;
-                next_removed = removed_iter.next();
-            } else {
-                *slot = pos as u32 - removed_so_far;
-            }
-        }
-        for map in &mut entry.per_constraint {
-            for positions in map.values_mut() {
-                positions.retain_mut(|pos| {
-                    let shifted = new_position[*pos as usize];
-                    if shifted == u32::MAX {
-                        false
-                    } else {
-                        *pos = shifted;
-                        true
-                    }
-                });
-            }
-            map.retain(|_, positions| !positions.is_empty());
-        }
-        entry.content_version += 1;
-        entry.rows_indexed = expected_rows;
-    }
 
     /// Drop REPLACE key indexes whose memtables are no longer registered.
     fn prune_replace_key_indexes(&self) {
@@ -1289,7 +1493,7 @@ impl MemTableManager {
             }
             *rows_by_key
                 .entry(mt.partition_key().to_string())
-                .or_insert(0) += mt.row_count();
+                .or_insert(0) += mt.live_row_count();
         }
         rows_by_key.into_iter().collect()
     }
@@ -1451,7 +1655,7 @@ impl MemTableManager {
         let mut retired_keys: Vec<WritableTableKey> = Vec::new();
         memtables.retain(|mt| {
             if mt.db() == db && mt.table() == table {
-                cleared += mt.row_count();
+                cleared += mt.live_row_count();
                 retired_keys.push((
                     mt.db().to_string(),
                     mt.table().to_string(),
@@ -1481,7 +1685,7 @@ impl MemTableManager {
         let mut retired_keys: Vec<WritableTableKey> = Vec::new();
         memtables.retain(|mt| {
             if mt.db() == db && mt.table() == table && mt.partition_key() == partition_key {
-                cleared += mt.row_count();
+                cleared += mt.live_row_count();
                 retired_keys.push((
                     mt.db().to_string(),
                     mt.table().to_string(),
@@ -1573,7 +1777,7 @@ impl MemTableManager {
                     mt.txn_id(),
                 ));
                 mt.mark_aborted();
-                rolled_back += mt.row_count();
+                rolled_back += mt.live_row_count();
                 removed_any = true;
                 false
             } else {
@@ -1618,7 +1822,7 @@ impl MemTableManager {
         // them makes the touched partitions unprovable for the resident fast
         // path until the store is rebuilt (invalidate / warmup).
         for mt in &committed {
-            self.note_hot_unfed_rows(mt.db(), mt.table(), mt.partition_key(), mt.row_count());
+            self.note_hot_unfed_rows(mt.db(), mt.table(), mt.partition_key(), mt.live_row_count());
         }
         for mt in &committed {
             mt.mark_committed();

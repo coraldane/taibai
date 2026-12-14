@@ -260,7 +260,7 @@ impl SegmentManager {
         let total_start = std::time::Instant::now();
         let table_dir = self.data_dir.join(db).join(req.table_name);
         std::fs::create_dir_all(&table_dir)?;
-        self.set_table_compression_level(db, req.table_name, table_meta.compression_level);
+        self.set_table_write_hints(db, req.table_name, table_meta);
         let compression_level = crate::storage::segment_manager::config::resolve_compression_level(
             table_meta.compression_level,
         );
@@ -390,6 +390,7 @@ impl SegmentManager {
         if let Some(error) = first_seal_error {
             return Err(error);
         }
+        self.shadow_sync_sealed(&table_dir);
         Ok(written)
     }
 

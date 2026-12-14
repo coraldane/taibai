@@ -236,7 +236,7 @@ impl Engine {
             {
                 return HotResidentMark::None;
             }
-            if Self::table_has_any_segment(&table_dir) {
+            if self.table_has_any_segment(&table_dir) {
                 hot_tables_with_segments()
                     .lock()
                     .unwrap()
@@ -263,7 +263,7 @@ impl Engine {
                     if known.contains(partition.as_str()) {
                         return false;
                     }
-                    if Self::partition_has_segment(&table_dir, partition) {
+                    if self.partition_has_segment(&table_dir, partition) {
                         known.insert(partition.clone());
                         return false;
                     }
@@ -410,28 +410,24 @@ impl Engine {
             .remove(&table_dir);
     }
 
-    pub(crate) fn table_has_any_segment(table_dir: &std::path::Path) -> bool {
-        SegmentManager::discover_segments(table_dir)
+    pub(crate) fn table_has_any_segment(&self, table_dir: &std::path::Path) -> bool {
+        self.segment_mgr
+            .discover_visible_segments(table_dir)
             .map(|segments| !segments.is_empty())
             .unwrap_or(true)
     }
 
-    fn partition_has_segment(table_dir: &std::path::Path, partition_key: &str) -> bool {
-        if !table_dir.exists() {
-            return false;
+    fn partition_has_segment(&self, table_dir: &std::path::Path, partition_key: &str) -> bool {
+        match self.segment_mgr.discover_visible_segments(table_dir) {
+            Ok(segments) => segments.iter().any(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(parse_partition_key)
+                    .as_deref()
+                    == Some(partition_key)
+            }),
+            Err(_) => true,
         }
-        let Ok(entries) = std::fs::read_dir(table_dir) else {
-            return true;
-        };
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if parse_partition_key(&name).as_deref() == Some(partition_key) {
-                return true;
-            }
-        }
-        false
     }
 
     /// Reclaim resident memory under hot-store backpressure (design 鎼?.1 hard
@@ -889,6 +885,20 @@ impl Engine {
             "close-of-day: resident state evicted before optimization"
         );
         let compactor = Compactor::new(Arc::clone(&self.segment_mgr), self.data_dir.clone());
+        // Location indexes must know the real segment locations of every
+        // flushed row before this rewrite retires yesterday's inputs.
+        super::refresh_location_indexes_before_compaction(
+            &self.index_manager,
+            db,
+            table,
+            &table_meta,
+        );
+        // Visible segments right before the rewrite; anything that disappears
+        // gets marked dead in the location indexes afterwards.
+        let visible_before = self
+            .segment_mgr
+            .discover_visible_segments(&self.segment_mgr.table_dir(db, table))
+            .unwrap_or_default();
         let mut stats = crate::storage::core::compactor::CompactStats::default();
         if table_meta.is_partitioned() {
             for partition_key in &dirty_partitions {
@@ -917,44 +927,16 @@ impl Engine {
             );
             stats = result?;
         }
-        if stats.segments_written > 0 {
-            // Compaction freed segment path numbers that later writers can
-            // reuse; drop this table's cached SUM metadata (see drop table).
-            crate::sql::execution::scan::aggregate_meta::invalidate_segment_sum_cache_under(
-                &self.data_dir.join(db).join(table),
-            );
-        }
         if stats.segments_written > 0 || stats.rows_dropped > 0 {
-            let schema = Schema::new(table_meta.columns.clone());
-            let rebuilt =
-                crate::sql::execution::dml_insert::rebuild_table_location_indexes_two_phase(
-                    &self.index_manager,
-                    &self.segment_mgr,
-                    self.memtable_manager(),
-                    &self.data_dir,
-                    db,
-                    table,
-                    &table_meta,
-                    &schema,
-                );
-            if let Err(error) = rebuilt {
-                tracing::warn!(
-                    db,
-                    table,
-                    error = %error,
-                    "close-of-day index auto-rebuild failed; falling back to snapshot invalidation"
-                );
-                let unique_index_names = table_meta
-                    .unique_indexes
-                    .iter()
-                    .map(|index| index.name.clone())
-                    .collect::<Vec<_>>();
-                self.index_manager.invalidate_table_unique_index_snapshots(
-                    db,
-                    table,
-                    &unique_index_names,
-                );
-            }
+            super::handle_compaction_index_impact(
+                &self.index_manager,
+                &self.segment_mgr,
+                &self.data_dir,
+                db,
+                table,
+                &table_meta,
+                &visible_before,
+            );
         }
         let now = chrono::Local::now();
         let today = now.date_naive().to_string();
@@ -963,9 +945,10 @@ impl Engine {
         // archived maximum can only come from post-close writes, which the
         // insert path mirrors; any later bypass re-closes the gate through
         // `hot_partition_mirrored`.
-        let covers_from = match SegmentManager::discover_segments(
-            &self.segment_mgr.table_dir(db, table),
-        ) {
+        let covers_from = match self
+            .segment_mgr
+            .discover_visible_segments(&self.segment_mgr.table_dir(db, table))
+        {
             // An empty table legitimately yields i64::MIN (nothing archived,
             // every future row is post-close). A discovery FAILURE must not:
             // the mirror is empty here, so claiming full coverage would hide
@@ -1083,7 +1066,7 @@ impl Engine {
                 if !table_dir.exists() {
                     continue;
                 }
-                let segments = match SegmentManager::discover_segments(&table_dir) {
+                let segments = match self.segment_mgr.discover_visible_segments(&table_dir) {
                     Ok(s) => s,
                     Err(e) => {
                         tracing::warn!(db, table, error = %e, "warmup: discover segments failed");

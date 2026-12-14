@@ -160,6 +160,9 @@ impl SegmentManager {
         pending_seals: Vec<PendingSeal>,
         log_stage: Option<&str>,
     ) -> Result<u64> {
+        let table_dir = pending_seals
+            .first()
+            .and_then(|pending| pending.writer.path.parent().map(|dir| dir.to_path_buf()));
         let mut sealed_rows = 0u64;
         for mut pending in pending_seals {
             let partition = pending.partition.clone();
@@ -184,9 +187,17 @@ impl SegmentManager {
                     );
                 }
                 sealed_rows += rows;
+                // 读路径翻到清单后，段必须在离开「封存中」集合之前就进清单，
+                // 否则读会有一小段既不在活动/封存中、也不在清单的空窗。
+                if let Some(dir) = pending.writer.path.parent() {
+                    self.shadow_add_sealed_path(dir, &pending.writer.path);
+                }
             }
             drop(pending.token);
             result?;
+        }
+        if let Some(table_dir) = table_dir {
+            self.shadow_sync_sealed(&table_dir);
         }
         Ok(sealed_rows)
     }

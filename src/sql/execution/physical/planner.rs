@@ -689,7 +689,6 @@ fn ordered_cluster_scan_is_safe(
     schema: &Schema,
     leading_cluster_column: &str,
 ) -> bool {
-    use crate::storage::segment_manager::SegmentManager;
     let Some(col_idx) = schema
         .columns
         .iter()
@@ -702,7 +701,11 @@ fn ordered_cluster_scan_is_safe(
         .data_dir()
         .join(&meta.database)
         .join(&meta.name);
-    let Ok(segments) = SegmentManager::discover_segments(&table_dir) else {
+    let Ok(segments) = ctx
+        .scan_runtime
+        .segment_mgr()
+        .discover_visible_segments(&table_dir)
+    else {
         return false;
     };
     if segments.len() > 1 {

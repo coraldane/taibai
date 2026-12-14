@@ -187,9 +187,8 @@ impl SegmentManager {
         let round = state.next_catalog_round();
         let reconcile = force_reconcile || round % CATALOG_RECONCILE_ROUNDS == 0;
         let disk_snapshot = if reconcile {
-            Some(crate::storage::segment::snapshot::snapshot_segments(
-                table_dir,
-            )?)
+            // 清单可用时按可见段集合收敛目录缓存；不可用则退回目录发现。
+            Some(self.snapshot_visible_segments(table_dir)?)
         } else {
             None
         };

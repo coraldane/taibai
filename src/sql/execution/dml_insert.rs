@@ -88,6 +88,14 @@ pub(crate) fn force_next_replace_insert_failure() {
     FORCE_REPLACE_INSERT_FAILURE.with(|force| force.set(true));
 }
 
+/// Number of full-table location-index rebuild scans this process has run.
+/// Test-only observation point: incremental index maintenance must leave it
+/// untouched across compaction and DDL maintenance.
+#[doc(hidden)]
+pub fn location_rebuild_count() -> u64 {
+    write::LOCATION_REBUILDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 struct FastInsertPlan {
     schema_signature: String,
     col_indices: Vec<usize>,
@@ -104,6 +112,7 @@ struct MaterializedInsert {
 
 mod constraints;
 mod fast;
+mod overwrite;
 mod replace;
 mod replace_profile;
 mod write;
@@ -114,12 +123,15 @@ pub use constraints::{
 };
 pub(crate) use constraints::{primary_key_indices, primary_keys_for_batch, unique_constraints};
 pub use fast::{set_fast_insert_disabled_for_tests, try_exec_fast_insert_sql};
+pub use overwrite::exec_insert_overwrite;
 pub(crate) use write::{
     append_unique_index_entries_after_insert, build_unique_index_entries_for_batch,
     exec_insert_select_batch, primary_location_entries_for_batch,
-    rebuild_single_location_index_two_phase, rebuild_table_location_indexes_two_phase,
-    resolve_insert_select_plan, write_batch_by_partition,
+    rebuild_single_location_index_two_phase, resolve_insert_select_plan,
+    write_batch_by_partition,
 };
+#[cfg(test)]
+pub(crate) use write::rebuild_table_location_indexes_two_phase;
 pub use write::{exec_insert, exec_replace};
 
 #[cfg(test)]

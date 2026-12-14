@@ -1,3 +1,4 @@
+use crate::common::error::Result;
 use crate::types::batch::RecordBatch;
 use crate::types::scalar::ScalarValue;
 
@@ -56,6 +57,38 @@ pub fn scalar_lt(a: &ScalarValue, b: &ScalarValue) -> bool {
         return false;
     }
     compare_scalars_for_sort(a, b) == std::cmp::Ordering::Less
+}
+
+/// Stable cluster-key sort over row indices: equal keys keep their original
+/// relative order, which keeps the physical "later row shadows earlier row"
+/// duplicate-resolution order intact. Shared by the INSERT path and the
+/// memtable flush (which sorts a merged multi-memtable batch).
+pub fn sort_batch_by_key(batch: &RecordBatch, inserter: &SortKeyInserter) -> Result<RecordBatch> {
+    let num_rows = batch.num_rows();
+    if num_rows <= 1 {
+        return Ok(batch.clone());
+    }
+    let mut rows = (0..num_rows as u32).collect::<Vec<_>>();
+    rows.sort_by(|left, right| {
+        for (ki, &col_idx) in inserter.key_indices.iter().enumerate() {
+            let cmp = batch.columns[col_idx].compare_at(*left as usize, *right as usize);
+            let cmp = if inserter.desc.get(ki).copied().unwrap_or(false) {
+                cmp.reverse()
+            } else {
+                cmp
+            };
+            if cmp != std::cmp::Ordering::Equal {
+                return cmp;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+    let columns = batch
+        .columns
+        .iter()
+        .map(|column| column.take(&rows))
+        .collect();
+    RecordBatch::try_new(batch.schema.clone(), columns)
 }
 
 #[cfg(test)]

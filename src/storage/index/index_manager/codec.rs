@@ -304,6 +304,52 @@ pub(super) fn append_prepared_unique_index_delta(
     Ok(())
 }
 
+/// Append one `PlaceholderRetire` + `Entry` pair per refreshed row. The
+/// incremental refresh materializes a flushed row's real segment location,
+/// which supersedes the empty-path placeholder recorded at INSERT time.
+/// Placeholders cannot be invalidated by segment retirement (they name no
+/// segment), so they must be retired here; real locations of the same key
+/// (e.g. pre-existing duplicate rows) stay untouched and remain individually
+/// checkable through tombstone/retirement liveness.
+pub(super) fn append_unique_index_replacement_delta(
+    path: &Path,
+    entries: &[PreparedUniqueIndexEntry],
+) -> Result<()> {
+    let is_new = !path.exists() || std::fs::metadata(path)?.len() == 0;
+    let raw = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let mut file = std::io::BufWriter::with_capacity(1 << 20, raw);
+    if is_new {
+        file.write_all(UNIQUE_INDEX_DELTA_MAGIC_V2)?;
+    }
+    for addition in entries {
+        let entry = &addition.entry;
+        let mut retired = Vec::new();
+        retired.push(5);
+        put_bytes(&mut retired, &addition.encoded_key);
+        write_u32(&mut file, retired.len() as u32)?;
+        file.write_all(&retired)?;
+        let mut record = Vec::new();
+        record.push(1);
+        put_bytes(&mut record, &addition.encoded_key);
+        put_u32(&mut record, entry.key.len() as u32);
+        for value in &entry.key {
+            encode_scalar_value(&mut record, value)?;
+        }
+        put_string(&mut record, &entry.location.segment_path);
+        put_u64(&mut record, entry.location.row_id);
+        write_u32(&mut file, record.len() as u32)?;
+        file.write_all(&record)?;
+    }
+    let file = file
+        .into_inner()
+        .map_err(|e| TaibaiError::Storage(format!("unique index delta flush failed: {}", e)))?;
+    file.sync_all()?;
+    Ok(())
+}
+
 /// Append prepared entries and flush the buffered writes WITHOUT fsyncing;
 /// returns the still-open file so the caller can issue one sync after a
 /// whole batch of index delta files has been written under a shared lock
@@ -352,14 +398,21 @@ pub(super) fn append_unique_index_tombstone_delta(
     path: &Path,
     tombstones: &[UniqueRowLocation],
 ) -> Result<()> {
-    append_unique_index_delta_records(path, &[], tombstones, &[])
+    append_unique_index_delta_records(path, &[], tombstones, &[], &[])
 }
 
 pub(super) fn append_unique_index_removed_key_delta(
     path: &Path,
     removed_keys: &[Vec<u8>],
 ) -> Result<()> {
-    append_unique_index_delta_records(path, &[], &[], removed_keys)
+    append_unique_index_delta_records(path, &[], &[], removed_keys, &[])
+}
+
+pub(super) fn append_unique_index_retired_path_delta(
+    path: &Path,
+    retired_paths: &[String],
+) -> Result<()> {
+    append_unique_index_delta_records(path, &[], &[], &[], retired_paths)
 }
 
 pub(super) fn append_unique_index_delta_records(
@@ -367,6 +420,7 @@ pub(super) fn append_unique_index_delta_records(
     entries: &[UniqueIndexEntry],
     tombstones: &[UniqueRowLocation],
     removed_keys: &[Vec<u8>],
+    retired_paths: &[String],
 ) -> Result<()> {
     let is_new = !path.exists() || std::fs::metadata(path)?.len() == 0;
     let mut file = std::fs::OpenOptions::new()
@@ -404,6 +458,13 @@ pub(super) fn append_unique_index_delta_records(
         write_u32(&mut file, record.len() as u32)?;
         file.write_all(&record)?;
     }
+    for retired_path in retired_paths {
+        let mut record = Vec::new();
+        record.push(4);
+        put_string(&mut record, retired_path);
+        write_u32(&mut file, record.len() as u32)?;
+        file.write_all(&record)?;
+    }
     file.sync_all()?;
     Ok(())
 }
@@ -412,6 +473,13 @@ pub(super) enum UniqueIndexDeltaRecord {
     Entry(PreparedUniqueIndexEntry),
     Tombstone(UniqueRowLocation),
     RemovedKey(Vec<u8>),
+    /// Segment path retired by compaction/TTL: every location naming it is
+    /// dead from commit time on, even while the file itself still exists.
+    RetiredPath(String),
+    /// The key's empty-path placeholder (INSERT-time existence marker) is
+    /// superseded by a materialized segment location recorded right after
+    /// it. Real locations of the same key are untouched.
+    PlaceholderRetire(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -425,6 +493,13 @@ impl UniqueIndexDelta {
         for record in self.records {
             match record {
                 UniqueIndexDeltaRecord::Entry(addition) => {
+                    // A fresh memtable placeholder resurrects the key's
+                    // existence marker; without this a DELETE followed by a
+                    // re-INSERT before compaction would lose the marker and
+                    // admit duplicates.
+                    if addition.entry.location.segment_path.is_empty() {
+                        state.placeholder_retired.remove(&addition.encoded_key);
+                    }
                     state
                         .key_locations
                         .entry(addition.encoded_key.clone())
@@ -441,6 +516,23 @@ impl UniqueIndexDelta {
                             state.entry_count.saturating_sub(locations.len() as u64);
                     }
                     state.removed_keys.insert(encoded);
+                }
+                UniqueIndexDeltaRecord::RetiredPath(path) => {
+                    state
+                        .retired_paths
+                        .insert(super::state_ops::normalize_unique_segment_path(&path));
+                }
+                UniqueIndexDeltaRecord::PlaceholderRetire(encoded) => {
+                    if let Some(locations) = state.key_locations.get_mut(&encoded) {
+                        let before = locations.len();
+                        locations.retain(|location| !location.segment_path.is_empty());
+                        let removed = before - locations.len();
+                        state.entry_count = state.entry_count.saturating_sub(removed as u64);
+                        if locations.is_empty() {
+                            state.key_locations.remove(&encoded);
+                        }
+                    }
+                    state.placeholder_retired.insert(encoded);
                 }
             }
         }
@@ -562,6 +654,18 @@ pub(super) fn decode_unique_index_delta_records(
                 delta
                     .records
                     .push(UniqueIndexDeltaRecord::RemovedKey(encoded_key));
+            }
+            4 => {
+                let segment_path = read_string(&mut record_cursor)?;
+                delta
+                    .records
+                    .push(UniqueIndexDeltaRecord::RetiredPath(segment_path));
+            }
+            5 => {
+                let encoded_key = read_bytes(&mut record_cursor)?;
+                delta
+                    .records
+                    .push(UniqueIndexDeltaRecord::PlaceholderRetire(encoded_key));
             }
             other => {
                 return Err(TaibaiError::Storage(format!(

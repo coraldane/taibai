@@ -46,6 +46,15 @@ replication:
 - `CatalogSnapshot`：DDL 后整库 catalog JSON 快照（空载荷 = DROP DATABASE）。
   备机原子替换并重载内存 catalog——**主库建表后备机立即可查询**。
 - `AuthSnapshot`：用户/角色/授权语句后的 auth.json 快照。
+- `ManifestCommit`：主库每次清单提交（封存、压缩替换/退役、删除数变化）镜像
+  一条，载荷是整条 `ManifestRecord` 加 `db`/`table`。备机按表维护清单版本：
+  只接受连号，旧版本幂等忽略，同版本不同内容报分叉错误，跳号要求重新
+  bootstrap。版本持久化在 `<data>/wal/replication_manifest_versions`。每条
+  新应用的提交还会与本机文件对账：已存在段的段头 ID 必须与提交一致，删除数
+  提交的目标值必须与本地删除向量（footer ∪ 向量）一致；不一致打 ERROR 并
+  拒绝推进 applied seq（`standby::divergence_count()` 供测试观测）。这是
+  「复制改走提交日志」的影子阶段：结构数据仍走上面的事件，镜像用于证明两端
+  的提交序列与物理状态一致。
 
 seq 高水位持久化在 `<data>/wal/replication_seq`（主）与
 `<data>/wal/replication_applied`（备），崩溃/重启后从持久化位点续传。
@@ -97,4 +106,6 @@ REPL_HELLO 要求登录会话与 hello 用户一致，且用户持有 `REPLICATI
 | flush/seal 发射点 | `src/storage/core/batch_writer.rs`、`src/storage/segment_manager/lifecycle.rs`、`buffered_write.rs` |
 | 主库会话（鉴权、历史续传、段拉取） | `src/net/handler.rs`（`handle_repl_*`） |
 | 备机 applier | `src/storage/replication/standby.rs` |
+| 备机清单版本镜像 | `src/storage/replication/manifest_mirror.rs` |
+| 备机清单对账（段 ID、删除数） | `src/storage/replication/standby.rs`（`verify_manifest_effects`） |
 | 端到端测试 | `tests/replication_test.rs` |

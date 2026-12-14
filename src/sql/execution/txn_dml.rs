@@ -411,7 +411,7 @@ pub(crate) fn exec_delete_in_txn(
         // this transaction so `mark_deleted` counts only new hits.
         let mut segment_files = if table_dir.exists() {
             prune_segments_by_partition(
-                crate::storage::segment_manager::SegmentManager::discover_segments(&table_dir)?,
+                mgr.discover_visible_segments(&table_dir)?,
                 resolved_where_clause,
                 table_schema,
                 table_meta,
@@ -499,7 +499,7 @@ pub(crate) fn exec_delete_in_txn(
         }
         let own_view_bytes = own_plans
             .iter()
-            .map(|plan| plan.filtered.mutation_allocation_bytes(&plan.original) as u64)
+            .map(|plan| (plan.removed_positions.len() * 4) as u64)
             .sum::<u64>();
         // Apply the staged registrations. The budget pre-check makes the
         // charges non-failing; any other failure (corruption class)
@@ -572,9 +572,9 @@ pub(crate) fn exec_delete_in_txn(
                 .release_insert_bytes(reader_txn_id, own_view_bytes);
             return Err(error);
         }
-        // No fallible operation follows these private, pending-only swaps.
+        // No fallible operation follows these private, pending-only masks.
         for plan in own_plans {
-            assert!(plan.memtable.replace_pending_batch(plan.filtered));
+            assert!(plan.memtable.mark_rows_deleted(&plan.removed_positions));
         }
 
         Ok(statement_deleted)
@@ -717,7 +717,7 @@ pub(crate) fn exec_update_in_txn(
 
         let mut segment_files = if table_dir.exists() {
             super::dml_delete::prune_segments_by_partition(
-                crate::storage::segment_manager::SegmentManager::discover_segments(&table_dir)?,
+                mgr.discover_visible_segments(&table_dir)?,
                 resolved_where_clause,
                 table_schema,
                 table_meta,
@@ -1173,40 +1173,83 @@ fn materialize_memtable(
     positions: &BTreeSet<u32>,
     watermark: &[crate::storage::deletion_vector::ImageDurabilityCheck],
 ) -> Result<()> {
-    let Some(snapshot) = memtable.read_snapshot_arc() else {
-        return Err(TaibaiError::Internal(
-            "deferred-DELETE memtable lost its batch before COMMIT".to_string(),
-        ));
-    };
-    let filtered = filter_batch_excluding_positions(&snapshot, positions)?;
-    let table_dir = engine.data_dir().join(memtable.db()).join(memtable.table());
-    // Durable delete BEFORE the in-memory swap (this runs under the table's
-    // mutation lock). A GUARDED sidecar, not a whole-tail persist: recovery
-    // can drop a guarded sidecar while the transaction's images are not yet
-    // durable — restoring the pre-statement rows — while a persist rewrite
-    // would keep the delete even when the crash lost the images, silently
-    // deleting committed-then-rolled-back rows.
     let position_slice: Vec<u32> = positions.iter().copied().collect();
-    match crate::storage::core::durable_tail::delete_rows_guarded(
-        &table_dir,
-        memtable.id(),
-        &position_slice,
-        watermark,
-    ) {
-        Ok(true) => {}
-        Ok(false) => {
-            // No live tail: the memtable's rows were never durable, so
-            // recovery cannot resurrect them and nothing needs guarding.
-            crate::storage::core::durable_tail::persist(
-                &table_dir,
-                memtable.id(),
-                memtable.partition_key(),
-                &filtered,
-            )?;
-        }
-        Err(error) => return Err(error),
+    // COMMIT retries re-run materialization over the same plans; positions
+    // masked by an earlier attempt are already durable and in-memory.
+    let pending: Vec<u32> = if memtable.has_deleted_rows() {
+        let deleted = memtable.deleted_rows_snapshot();
+        position_slice
+            .iter()
+            .copied()
+            .filter(|position| !deleted.is_deleted(*position))
+            .collect()
+    } else {
+        position_slice
+    };
+    if pending.is_empty() {
+        return Ok(());
     }
-    if !memtable.replace_pending_batch(Arc::new(filtered.clone())) {
+    let position_slice = pending;
+    if memtable.state() != crate::storage::core::memtable::MemTableState::Pending {
+        return Err(TaibaiError::Internal(
+            "deferred-DELETE memtable left pending state before COMMIT (a flush raced the transaction)"
+                .to_string(),
+        ));
+    }
+    let table_dir = engine.data_dir().join(memtable.db()).join(memtable.table());
+    if !memtable.is_transactional() {
+        // Registry positions are PHYSICAL; the durable tail (and its
+        // sidecars) speak the mask-filtered view, so the sidecar must name
+        // view coordinates.
+        let visible = memtable.visible_positions(&position_slice);
+        // Durable delete BEFORE the in-memory mask (this runs under the
+        // table's mutation lock). A GUARDED sidecar, not a whole-tail
+        // persist: recovery can drop a guarded sidecar while the
+        // transaction's images are not yet durable — restoring the
+        // pre-statement rows — while a persist rewrite would keep the
+        // delete even when the crash lost the images, silently deleting
+        // committed-then-rolled-back rows.
+        match crate::storage::core::durable_tail::delete_rows_guarded(
+            &table_dir,
+            memtable.id(),
+            &visible,
+            watermark,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                // No live tail generation: persist the post-delete view as
+                // the memtable's first durable state. Rows masked by
+                // earlier statements stay excluded so their deletes remain
+                // effective.
+                let Some(view) = memtable.read_snapshot_arc() else {
+                    return Err(TaibaiError::Internal(
+                        "deferred-DELETE memtable lost its batch before COMMIT".to_string(),
+                    ));
+                };
+                let visible: BTreeSet<u32> = visible.into_iter().collect();
+                let filtered = filter_batch_excluding_positions(&view, &visible)?;
+                if filtered.num_rows() == 0 {
+                    crate::storage::core::durable_tail::clear(&table_dir, memtable.id())?;
+                } else {
+                    crate::storage::core::durable_tail::persist(
+                        &table_dir,
+                        memtable.id(),
+                        memtable.partition_key(),
+                        &filtered,
+                    )?;
+                }
+                if !memtable.replace_pending_batch(Arc::new(filtered)) {
+                    return Err(TaibaiError::Internal(
+                        "deferred-DELETE memtable left pending state before COMMIT (a flush raced the transaction)"
+                            .to_string(),
+                    ));
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if !memtable.mark_rows_deleted(&position_slice) {
         return Err(TaibaiError::Internal(
             "deferred-DELETE memtable left pending state before COMMIT (a flush raced the transaction)"
                 .to_string(),

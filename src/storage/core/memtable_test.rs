@@ -93,52 +93,6 @@ fn rollback_txn_prunes_replace_key_indexes() {
 }
 
 #[test]
-fn compact_replace_key_index_shifts_and_verifies() {
-    let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
-    let manager = MemTableManager::new(10_000, 60, 2, 3600);
-    let memtable = manager.get_or_create("main", "t", "", &schema);
-    let original = batch(&schema, &[1, 2, 3, 4, 5]);
-    memtable.append(&original).unwrap();
-    assert_eq!(
-        manager.replace_key_conflicts(&memtable, &key_set(&[1]), &original),
-        vec![0]
-    );
-
-    // Remove rows 0 and 3 (keys 1 and 4): filtered batch is [2, 3, 5].
-    assert!(memtable.replace_pending_batch(Arc::new(batch(&schema, &[2, 3, 5]))));
-    manager.compact_replace_key_index(&memtable, &[0, 3], 5);
-
-    let filtered = memtable.read().unwrap();
-    assert_eq!(
-        manager.replace_key_conflicts(&memtable, &key_set(&[2, 5, 1]), &filtered),
-        vec![0, 2]
-    );
-}
-
-#[test]
-fn compact_replace_key_index_drops_entry_on_state_mismatch() {
-    let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
-    let manager = MemTableManager::new(10_000, 60, 2, 3600);
-    let memtable = manager.get_or_create("main", "t", "", &schema);
-    memtable.append(&batch(&schema, &[1, 2])).unwrap();
-    assert_eq!(
-        manager.replace_key_conflicts(&memtable, &key_set(&[1]), memtable.read().as_ref().unwrap()),
-        vec![0]
-    );
-
-    // A second replacement (rollback restore) bumps the version again, so
-    // the compaction guard must refuse to shift positions.
-    assert!(memtable.replace_pending_batch(Arc::new(batch(&schema, &[1, 2, 9]))));
-    assert!(memtable.replace_pending_batch(Arc::new(batch(&schema, &[1, 2]))));
-    manager.compact_replace_key_index(&memtable, &[0], 3);
-
-    assert_eq!(
-        manager.replace_key_conflicts(&memtable, &key_set(&[2]), memtable.read().as_ref().unwrap()),
-        vec![1]
-    );
-}
-
-#[test]
 fn get_flushable_by_table_excludes_transactional_and_pinned_memtables() {
     let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
     let manager = MemTableManager::new(10_000, 0, 2, 3600);
@@ -312,4 +266,110 @@ fn retract_hot_mirror_coverage_stands_down_both_claims() {
     manager.clear_hot_unfed("main", "t");
     assert!(manager.hot_partition_mirrored("main", "t", ""));
     assert!(manager.hot_table_fully_mirrored("main", "t"));
+}
+
+fn ids(batch: &RecordBatch) -> Vec<i64> {
+    (0..batch.num_rows())
+        .map(|row| match batch.column(0).unwrap().scalar(row) {
+            ScalarValue::Int64(Some(value)) => value,
+            other => panic!("unexpected scalar {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn logical_mask_hides_rows_from_reads_and_keeps_physical_positions() {
+    let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
+    let manager = MemTableManager::new(10_000, 60, 2, 3600);
+    let memtable = manager.get_or_create("main", "t", "", &schema);
+    memtable.append(&batch(&schema, &[1, 2, 3, 4])).unwrap();
+
+    assert!(memtable.mark_rows_deleted(&[1, 3]));
+    assert_eq!(memtable.row_count(), 4);
+    assert_eq!(memtable.live_row_count(), 2);
+    assert!(memtable.has_deleted_rows());
+
+    let view = memtable.read_snapshot_arc().unwrap();
+    assert_eq!(ids(&view), vec![1, 3]);
+    // The mutation snapshot stays physical for position-based planners.
+    let physical = memtable.read_mutation_snapshot().unwrap().unwrap();
+    assert_eq!(ids(&physical), vec![1, 2, 3, 4]);
+    // Positions of surviving rows map into the view.
+    assert_eq!(memtable.visible_positions(&[0, 2]), vec![0, 1]);
+    assert_eq!(memtable.visible_positions(&[3]), vec![2]);
+}
+
+#[test]
+fn masked_rows_disappear_from_replace_conflict_probes() {
+    let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
+    let manager = MemTableManager::new(10_000, 60, 2, 3600);
+    let memtable = manager.get_or_create("main", "t", "", &schema);
+    memtable.append(&batch(&schema, &[1, 2, 3, 4])).unwrap();
+    assert!(memtable.mark_rows_deleted(&[2]));
+
+    let physical = memtable.read_mutation_snapshot().unwrap().unwrap();
+    assert_eq!(
+        manager.replace_key_conflicts(&memtable, &key_set(&[3]), &physical),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        manager.replace_key_conflicts(&memtable, &key_set(&[1]), &physical),
+        vec![0]
+    );
+}
+
+#[test]
+fn unmark_restores_rows_and_refreshes_the_cached_view() {
+    let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
+    let manager = MemTableManager::new(10_000, 60, 2, 3600);
+    let memtable = manager.get_or_create("main", "t", "", &schema);
+    memtable.append(&batch(&schema, &[1, 2, 3])).unwrap();
+
+    assert!(memtable.mark_rows_deleted(&[0]));
+    assert_eq!(ids(&memtable.read_snapshot_arc().unwrap()), vec![2, 3]);
+    memtable.unmark_rows_deleted(&[0]);
+    assert!(!memtable.has_deleted_rows());
+    assert_eq!(ids(&memtable.read_snapshot_arc().unwrap()), vec![1, 2, 3]);
+}
+
+#[test]
+fn taking_or_replacing_a_batch_clears_the_mask() {
+    let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
+    let manager = MemTableManager::new(10_000, 60, 2, 3600);
+    let memtable = manager.get_or_create("main", "t", "", &schema);
+    memtable.append(&batch(&schema, &[1, 2, 3])).unwrap();
+    assert!(memtable.mark_rows_deleted(&[1]));
+
+    let taken = memtable.take_batch().unwrap();
+    assert_eq!(ids(&taken), vec![1, 3]);
+    assert!(!memtable.has_deleted_rows());
+
+    memtable.append(&batch(&schema, &[1, 2, 3, 4])).unwrap();
+    assert!(memtable.mark_rows_deleted(&[0]));
+    assert!(memtable.replace_pending_batch(Arc::new(batch(&schema, &[7, 8]))));
+    assert!(!memtable.has_deleted_rows());
+    assert_eq!(ids(&memtable.read_snapshot_arc().unwrap()), vec![7, 8]);
+}
+
+#[test]
+fn masking_is_idempotent_and_spill_refuses_masked_memtables() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
+    let manager = MemTableManager::new(10_000, 0, 2, 3600);
+    let memtable = manager.get_or_create("main", "t", "2026", &schema);
+    let rows = batch(&schema, &[1, 2]);
+    memtable.append(&rows).unwrap();
+
+    crate::storage::core::durable_tail::persist(temp.path(), memtable.id(), "2026", &rows).unwrap();
+    let tail_path = crate::storage::core::durable_tail::live_tail_path(temp.path(), memtable.id())
+        .unwrap()
+        .expect("tail should exist");
+
+    assert!(memtable.mark_rows_deleted(&[0]));
+    assert!(memtable.mark_rows_deleted(&[0]));
+    assert_eq!(memtable.live_row_count(), 1);
+
+    // The raw tail still carries the deleted row: spilling it again would
+    // strand the mask, so the spill must refuse.
+    assert!(!memtable.spill_to_tail(tail_path));
 }

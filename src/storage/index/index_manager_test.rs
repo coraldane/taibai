@@ -92,6 +92,64 @@ fn removed_key_hides_base_placeholder_entries_until_reinsert() -> Result<()> {
 }
 
 #[test]
+fn placeholder_reinsert_after_retirement_survives_decode_and_replay() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let key = vec![ScalarValue::Int64(Some(1))];
+    let encoded = encode_unique_key(&key)?;
+    let seg_path = "/tmp/taibai-test/seg_00001.dat".to_string();
+    let delta_path = dir.path().join("uk.delta.tbi");
+
+    // 刷新先退役占位、再写入真实段位置。
+    append_unique_index_replacement_delta(
+        &delta_path,
+        &[PreparedUniqueIndexEntry {
+            encoded_key: encoded.clone(),
+            entry: UniqueIndexEntry {
+                key: key.clone(),
+                location: UniqueRowLocation {
+                    segment_path: seg_path.clone(),
+                    row_id: 0,
+                },
+            },
+        }],
+    )?;
+    // DELETE 之后重新 INSERT 进 memtable：新占位记录晚于退役记录。
+    append_prepared_unique_index_delta(
+        &delta_path,
+        &[PreparedUniqueIndexEntry {
+            encoded_key: encoded.clone(),
+            entry: entry(1, 1),
+        }],
+    )?;
+
+    let bytes = std::fs::read(&delta_path)?;
+    let state = decode_unique_index_delta(&bytes)?.into_state()?;
+    assert!(
+        !state.placeholder_retired.contains(&encoded),
+        "a later placeholder must supersede the retirement mark"
+    );
+    let locations = state.key_locations.get(&encoded).expect("key present");
+    assert!(locations.iter().any(|location| location.segment_path.is_empty()));
+    assert!(locations.iter().any(|location| location.segment_path == seg_path));
+
+    // 流式合并的增量重放必须与内存中的最终状态一致：新占位不能被
+    // 退役标记吞掉，否则 DELETE→重插 的键会失去存在标记而允许重复。
+    let replayed = replay_unique_index_delta(
+        &bytes,
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+    )?;
+    assert!(!replayed.placeholder_retired.contains(&encoded));
+    assert!(replayed
+        .additions
+        .get(&encoded)
+        .is_some_and(|locations| locations.iter().any(|location| location.segment_path.is_empty())));
+    Ok(())
+}
+
+#[test]
 fn flush_epoch_mismatch_refreshes_snapshot_incrementally() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let segment_mgr = Arc::new(SegmentManager::new(dir.path())?);
@@ -183,6 +241,8 @@ fn stream_merge_drops_tombstones_and_dedups_placeholders() -> Result<()> {
             segment_path: seg_path.clone(),
             row_id: 1,
         }]),
+        retired_paths: HashSet::new(),
+        placeholder_retired: HashSet::new(),
     };
 
     let out_path = dir.path().join("uk.keys.tbi.merged");

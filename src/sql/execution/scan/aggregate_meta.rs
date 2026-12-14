@@ -238,7 +238,7 @@ pub fn compute_folded_aggregate(
         Vec::new()
     } else {
         partition::prune_segments_by_partition(
-            SegmentManager::discover_segments(table_dir)?,
+            segment_mgr.discover_visible_segments(table_dir)?,
             &spec,
             Some(table_meta),
         )
@@ -771,7 +771,7 @@ pub fn compute_distinct_column(
         Vec::new()
     } else {
         partition::prune_segments_by_partition(
-            SegmentManager::discover_segments(table_dir)?,
+            segment_mgr.discover_visible_segments(table_dir)?,
             spec,
             Some(table_meta),
         )

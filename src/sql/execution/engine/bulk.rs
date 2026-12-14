@@ -407,12 +407,11 @@ impl Engine {
         batch: RecordBatch,
         force_deferred: bool,
     ) -> Result<u64> {
-        self.segment_mgr
-            .set_table_compression_level(db, table, table_meta.compression_level);
+        self.segment_mgr.set_table_write_hints(db, table, table_meta);
         self.validate_batch_unique_constraints(db, table, &batch)?;
         let mut coverage = self.begin_hot_bulk_write(db, table, table_meta);
         let had_segments_before = coverage.active()
-            && !Self::table_has_any_segment(&self.segment_mgr.table_dir(db, table));
+            && !self.table_has_any_segment(&self.segment_mgr.table_dir(db, table));
         // Load-bearing copy: the segment writers consume the batch by value
         // (append_batch_owned moves columns into row-group buffers), and the
         // hot mirror must only be fed AFTER the write commits — feeding first
@@ -631,7 +630,7 @@ impl Engine {
             None
         };
         let had_segments_before = hot_payload_should_feed
-            && !Self::table_has_any_segment(&self.segment_mgr.table_dir(db, &table_name));
+            && !self.table_has_any_segment(&self.segment_mgr.table_dir(db, &table_name));
         let write_start = std::time::Instant::now();
         let result = match self.segment_mgr.bulk_insert_payload_with_catalog(
             db,
@@ -724,6 +723,51 @@ impl Engine {
 
         log_direct_bulk_profile("total", result as usize, total_start.elapsed());
         Ok(result)
+    }
+
+    /// Tokenized bulk insert with idempotent replay: the first request runs
+    /// normally and its row count is remembered under `(db, token)`; a retry
+    /// carrying the same token and payload returns that row count without
+    /// writing again. The same token with a different payload is rejected so
+    /// a client bug cannot silently reuse someone else's result.
+    pub fn exec_bulk_insert_payload_token(
+        &self,
+        db: &str,
+        token: u64,
+        payload: &[u8],
+        bulk_import_mode: bool,
+        username: Option<&str>,
+    ) -> Result<(u64, bool)> {
+        use super::bulk_tokens::{payload_fingerprint, TokenLookup};
+
+        // Held across execution: two concurrent requests with one token must
+        // not both observe "new" and both write.
+        let _gate = self
+            .bulk_token_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fingerprint = payload_fingerprint(payload);
+        let lookup = self
+            .bulk_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lookup(db, token, fingerprint);
+        match lookup {
+            TokenLookup::Replay { rows } => Ok((rows, true)),
+            TokenLookup::Conflict => Err(TaibaiError::Protocol(format!(
+                "bulk insert token {} was already used with a different payload",
+                token
+            ))),
+            TokenLookup::New => {
+                let rows =
+                    self.exec_bulk_insert_payload_as(db, payload, bulk_import_mode, username)?;
+                self.bulk_tokens
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .record(db, token, fingerprint, rows);
+                Ok((rows, false))
+            }
+        }
     }
 
     fn begin_hot_bulk_write(

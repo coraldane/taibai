@@ -69,11 +69,90 @@ pub fn partition_segment_filename(partition_key: &str, seq: u32) -> String {
 }
 
 pub fn next_segment_path_by_scan(table_dir: &Path, partition_key: Option<&str>) -> Result<PathBuf> {
-    let next_seq = max_segment_seq_by_scan(table_dir, partition_key)? + 1;
+    let next_seq = max_segment_seq_by_scan(table_dir, partition_key)?
+        .max(segment_seq_hwm(table_dir, partition_key))
+        + 1;
+    bump_segment_seq_hwm(table_dir, partition_key, next_seq)?;
     Ok(match partition_key {
         Some(key) => table_dir.join(partition_segment_filename(key, next_seq)),
         None => table_dir.join(regular_segment_filename(next_seq)),
     })
+}
+
+/// Highest segment sequence ever allocated in `table_dir`, kept across the
+/// deletion of the files that used it. A segment path is the identity of
+/// every unique-index location that names it, so a sequence freed by
+/// compaction (an all-dropped cleanup, a rewrite that retires its inputs)
+/// must never be handed out again: reusing `seg_00007.dat` would make stale
+/// index entries pass liveness checks against an unrelated incarnation.
+/// The directory scan only sees live names; this marker also remembers the
+/// ones whose files are gone. Each namespace (regular segments and every
+/// partition) keeps its own marker so partition sequences stay independent.
+const SEQ_HWM_FILE: &str = ".segment-seq.hwm";
+
+static SEQ_HWM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Marker path for one namespace. Partition keys are user strings; encode
+/// them byte-wise (percent-style) so the marker name is always a safe,
+/// stable file name. Very long keys are truncated with an FNV-1a suffix;
+/// even a theoretical collision only makes an allocator skip sequences,
+/// which is safe.
+fn segment_seq_hwm_path(table_dir: &Path, partition_key: Option<&str>) -> PathBuf {
+    let Some(key) = partition_key else {
+        return table_dir.join(SEQ_HWM_FILE);
+    };
+    let mut encoded = String::new();
+    for byte in key.as_bytes() {
+        if byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-' {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    if encoded.len() > 96 {
+        encoded.truncate(96);
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in key.as_bytes() {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        encoded.push_str(&format!("-{:016x}", hash));
+    }
+    table_dir.join(format!("{}.{}", SEQ_HWM_FILE, encoded))
+}
+
+pub(crate) fn segment_seq_hwm(table_dir: &Path, partition_key: Option<&str>) -> u32 {
+    std::fs::read_to_string(segment_seq_hwm_path(table_dir, partition_key))
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// Raise the high-water mark to `seq`. The marker is only ever raised: two
+/// allocators can race, and a stale read must not lower it. Losing the write
+/// to a crash is harmless — any segment that outlives the crash is still on
+/// disk and covered by the directory scan.
+pub(crate) fn bump_segment_seq_hwm(
+    table_dir: &Path,
+    partition_key: Option<&str>,
+    seq: u32,
+) -> Result<()> {
+    let _guard = SEQ_HWM_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if seq <= segment_seq_hwm(table_dir, partition_key) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(table_dir)?;
+    let path = segment_seq_hwm_path(table_dir, partition_key);
+    let tmp = table_dir.join(format!(
+        "{}.{}.tmp",
+        SEQ_HWM_FILE,
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&tmp, seq.to_string())?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// Highest segment sequence currently present in `table_dir` for the given

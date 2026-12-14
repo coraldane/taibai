@@ -194,6 +194,9 @@ pub enum Statement {
         table: ObjectName,
         columns: Vec<String>,
         values: Vec<Vec<Expr>>,
+        /// `INSERT OVERWRITE`: the statement atomically replaces every row of
+        /// the partitions the incoming rows belong to.
+        overwrite: bool,
     },
     Replace {
         table: ObjectName,
@@ -211,6 +214,8 @@ pub enum Statement {
         table: ObjectName,
         columns: Vec<String>,
         query: Box<Statement>,
+        /// `INSERT OVERWRITE`: see [`Statement::Insert`].
+        overwrite: bool,
     },
     Update {
         table: ObjectName,

@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::common::error::{Result, TaibaiError};
 
 pub mod standby;
+mod manifest_mirror;
 
 /// R1 event kinds. Binary layout is self-describing (tag + length-prefixed
 /// fields) so newer primaries cannot silently desync older standbys: an
@@ -113,6 +114,30 @@ pub enum ReplicationEvent {
     CatalogSnapshot { db: String, json: Vec<u8> },
     /// Full auth store snapshot (user/role/GRANT statements).
     AuthSnapshot { json: Vec<u8> },
+    /// One of the primary's manifest commits for a table (step 6 migration
+    /// shadow phase). Structural data still flows through the R1 events;
+    /// this event mirrors the primary's per-table manifest version so the
+    /// standby can prove it applied the same commit sequence. The pair
+    /// `(version, record)` is carried whole: a standby that already holds
+    /// this version treats the event as an idempotent replay, and the same
+    /// version with different contents is a hard error.
+    ManifestCommit {
+        db: String,
+        table: String,
+        record: crate::storage::manifest::ManifestRecord,
+    },
+}
+
+/// One added segment inside a [`ReplicationEvent::ManifestCommit`]: a
+/// wire-friendly copy of the manifest entry (`path` is the file name
+/// relative to the table directory).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestCommitSegment {
+    pub id: Uuid,
+    pub path: String,
+    pub partition: String,
+    pub rows: u64,
+    pub deleted: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +173,7 @@ const TAG_SEGMENTS_REMOVED: u16 = 5;
 const TAG_CATALOG_SNAPSHOT: u16 = 6;
 const TAG_AUTH_SNAPSHOT: u16 = 7;
 const TAG_TAIL_MUTATION: u16 = 8;
+const TAG_MANIFEST_COMMIT: u16 = 9;
 
 impl ReplicationEvent {
     pub fn encode(&self) -> Vec<u8> {
@@ -262,6 +288,12 @@ impl ReplicationEvent {
                 buf.extend_from_slice(&TAG_AUTH_SNAPSHOT.to_le_bytes());
                 buf.extend_from_slice(&(json.len() as u32).to_le_bytes());
                 buf.extend_from_slice(json);
+            }
+            Self::ManifestCommit { db, table, record } => {
+                buf.extend_from_slice(&TAG_MANIFEST_COMMIT.to_le_bytes());
+                put_str(&mut buf, db);
+                put_str(&mut buf, table);
+                crate::storage::manifest::log::encode_into(&mut buf, record);
             }
         }
         buf
@@ -380,6 +412,13 @@ impl ReplicationEvent {
                 let json = decoder.take(json_len, "auth json")?.to_vec();
                 Ok(Self::AuthSnapshot { json })
             }
+            TAG_MANIFEST_COMMIT => {
+                let db = decoder.read_str("db")?;
+                let table = decoder.read_str("table")?;
+                let remaining = &decoder.bytes[decoder.cursor..];
+                let record = crate::storage::manifest::log::decode_from(remaining)?;
+                Ok(Self::ManifestCommit { db, table, record })
+            }
             tag => Err(TaibaiError::Storage(format!(
                 "unknown replication event tag {tag}"
             ))),
@@ -395,6 +434,7 @@ impl ReplicationEvent {
             | Self::DeleteFooterRewrite { db, table, .. }
             | Self::SegmentsReplaced { db, table, .. }
             | Self::SegmentsRemoved { db, table, .. } => Some((db, table)),
+            Self::ManifestCommit { db, table, .. } => Some((db, table)),
             Self::CatalogSnapshot { .. } | Self::AuthSnapshot { .. } => None,
         }
     }
@@ -528,6 +568,9 @@ fn estimated_event_bytes(event: &ReplicationEvent) -> u64 {
         }
         ReplicationEvent::CatalogSnapshot { db, json } => WORDS + (db.len() + json.len()) as u64,
         ReplicationEvent::AuthSnapshot { json } => WORDS + json.len() as u64,
+        ReplicationEvent::ManifestCommit { db, table, record } => {
+            WORDS + (db.len() + table.len()) as u64 + crate::storage::manifest::log::encoded_len(record)
+        }
     }
 }
 
@@ -845,6 +888,18 @@ impl RepLog {
 fn read_seq_file(path: &Path) -> Option<u64> {
     let raw = std::fs::read_to_string(path).ok()?;
     raw.trim().parse::<u64>().ok()
+}
+
+/// Standby-side mirrored manifest version for `(db, table)` (test surface).
+#[doc(hidden)]
+pub fn mirrored_manifest_version(db: &str, table: &str) -> Option<u64> {
+    manifest_mirror::version(db, table)
+}
+
+/// Drop the in-process mirror state (test surface; the file on disk stays).
+#[doc(hidden)]
+pub fn reset_manifest_mirror() {
+    manifest_mirror::reset();
 }
 
 /// Read the durable replication seq for a data directory (used by the backup

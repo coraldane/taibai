@@ -2,6 +2,12 @@ use super::constraints::*;
 use super::fast::*;
 use super::*;
 
+/// Full-table location-index rebuild scans run in this process. Test-only
+/// observation point: compaction, TTL-free rewrites and DDL maintenance are
+/// maintained incrementally and must not bump it.
+pub(super) static LOCATION_REBUILDS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// The single condition under which an INSERT's rows are mirrored into the
 /// hot store at statement time: auto-commit regular-path writes only.
 /// Transactional rows are mirrored at COMMIT (or accounted as unfed), and
@@ -511,7 +517,7 @@ pub(crate) fn resolve_insert_select_plan(
         .clone();
     engine
         .segment_mgr()
-        .set_table_compression_level(db, table, table_meta.compression_level);
+        .set_table_write_hints(db, table, &table_meta);
     let schema = Schema::new(table_meta.columns.clone());
     let col_indices = if columns.is_empty() {
         if source_num_cols != schema.columns.len() {
@@ -652,7 +658,7 @@ pub(crate) fn exec_insert_select_batch(
     )
 }
 
-fn materialize_insert_values(
+pub(super) fn materialize_insert_values(
     engine: &Engine,
     db: &str,
     table: &str,
@@ -672,11 +678,12 @@ fn materialize_insert_values(
         .ok_or_else(|| TaibaiError::Sql(format!("table '{}.{}' does not exist", db, table)))?
         .clone();
 
-    // Keep the storage-side per-table zstd level override in sync with the
-    // catalog before any append/flush can create a writer.
+    // Keep the storage-side per-table writer hints (zstd level, cluster
+    // key) in sync with the catalog before any append/flush can create a
+    // writer.
     engine
         .segment_mgr()
-        .set_table_compression_level(db, table, table_meta.compression_level);
+        .set_table_write_hints(db, table, &table_meta);
 
     let schema = Schema::new(table_meta.columns.clone());
 
@@ -1412,11 +1419,12 @@ fn rebuild_location_indexes_two_phase(
     if indexes.is_empty() {
         return Ok(());
     }
+    LOCATION_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let epoch_before = segment_mgr.memtable_flush_epoch(db, table);
     let memtables = memtable_manager.get_by_table(db, table);
     let memtable_prints = memtable_fingerprints(&memtables);
     let table_dir = data_dir.join(db).join(table);
-    let segments = SegmentManager::discover_segments(&table_dir)?;
+    let segments = segment_mgr.discover_visible_segments(&table_dir)?;
     let mut builds = Vec::with_capacity(indexes.len());
     for (index_name, columns, indices) in indexes {
         let mut build = index_manager.unique_index_stream_begin(db, table, index_name)?;
@@ -1614,7 +1622,7 @@ fn replace_key_sets(
         .collect()
 }
 
-fn rollback_replace_under_table_lock(
+pub(super) fn rollback_replace_under_table_lock(
     engine: &Engine,
     db: &str,
     table: &str,
@@ -1648,7 +1656,7 @@ fn rollback_replace_under_table_lock(
         Ok(())
     } else {
         Err(TaibaiError::Internal(format!(
-            "REPLACE rollback failed: {}",
+            "staged row-rewrite rollback failed: {}",
             errors.join("; ")
         )))
     }
@@ -2040,7 +2048,7 @@ fn slice_batch_fast(batch: &RecordBatch, start: usize, end: usize) -> Result<Rec
     RecordBatch::try_new(batch.schema.clone(), columns)
 }
 
-fn partition_row_indices(
+pub(super) fn partition_row_indices(
     table_meta: &crate::storage::catalog::schema::TableMeta,
     batch: &RecordBatch,
 ) -> Vec<(String, Vec<u32>)> {

@@ -1,5 +1,4 @@
 use crate::common::error::{Result, TaibaiError};
-use crate::storage::segment_manager::SegmentManager;
 use crate::types::array::ColumnArray;
 use crate::types::batch::RecordBatch;
 use crate::types::batch::Schema;
@@ -97,7 +96,7 @@ pub(crate) fn exec_update_with_timezone(
 
     let table_dir = engine.data_dir().join(db).join(table);
     let mgr = engine.segment_mgr();
-    mgr.set_table_compression_level(db, table, table_meta.compression_level);
+    mgr.set_table_write_hints(db, table, table_meta);
 
     let resolved_assignments =
         super::txn_dml::plan_update_assignments(engine, db, assignments, table_meta)?;
@@ -177,7 +176,7 @@ pub(crate) fn exec_update_with_timezone(
 
         let segment_files = if table_dir.exists() {
             super::dml_delete::prune_segments_by_partition(
-                SegmentManager::discover_segments(&table_dir)?,
+                mgr.discover_visible_segments(&table_dir)?,
                 where_clause,
                 table_schema,
                 table_meta,
@@ -1086,7 +1085,7 @@ fn for_each_surviving_key_row_group(
         validation_schema_columns.push(table_schema.columns[idx].clone());
     }
     let validation_schema = Schema::new(validation_schema_columns);
-    for seg_path in crate::storage::segment_manager::SegmentManager::discover_segments(table_dir)? {
+    for seg_path in mgr.discover_visible_segments(table_dir)? {
         let reader = mgr.open_reader_cached(&seg_path)?;
         let planned = planned_tombstones.get(&seg_path);
         for rg_idx in 0..reader.num_row_groups() {

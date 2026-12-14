@@ -5,6 +5,7 @@ pub mod column_encoding;
 pub mod core;
 pub mod deletion_vector;
 pub mod index;
+pub mod manifest;
 pub mod partition;
 pub mod replication;
 pub mod segment;

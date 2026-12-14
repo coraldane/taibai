@@ -529,6 +529,111 @@ fn cleanup_fully_deleted_segments_removes_inactive_segment() -> Result<()> {
 }
 
 #[test]
+fn delete_cleanup_retires_fully_dead_segment_without_reading_it() -> Result<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let table_dir = tmp.path().join("default").join("t");
+    std::fs::create_dir_all(&table_dir)?;
+
+    let schema = test_schema();
+    let dirty = table_dir.join("seg_00001.dat");
+    let dead = table_dir.join("seg_00002.dat");
+    write_segment(&dirty, &schema, &[(1, "a"), (2, "b"), (3, "c")])?;
+    write_segment(&dead, &schema, &[(4, "d"), (5, "e")])?;
+
+    let segment_mgr = Arc::new(SegmentManager::new(tmp.path())?);
+    segment_mgr.publish_deletes(
+        &[
+            crate::storage::segment_manager::DeleteTarget {
+                path: dirty.clone(),
+                bitmap: [0b0000_0010].to_vec(),
+            },
+            crate::storage::segment_manager::DeleteTarget {
+                path: dead.clone(),
+                bitmap: [0b0000_0011].to_vec(),
+            },
+        ],
+        &crate::storage::deletion_vector::StatementKind::Final,
+    )?;
+
+    let compactor = Compactor::new(Arc::clone(&segment_mgr), tmp.path().to_path_buf());
+    let stats = compactor.compact_table_for_delete_cleanup("default", "t", &test_meta(&schema))?;
+
+    // Only the dirty-but-live segment is decoded; the fully dead one retires
+    // with the same commit and never contributes a read.
+    assert_eq!(stats.segments_read, 1);
+    assert_eq!(stats.segments_written, 1);
+    assert_eq!(stats.rows_written, 2);
+    assert!(!dead.exists(), "fully dead segment must be retired");
+    let segments = SegmentManager::discover_segments(&table_dir)?;
+    assert_eq!(segments.len(), 1);
+    assert_eq!(read_ids(&segments[0])?, vec![1, 3]);
+    Ok(())
+}
+
+#[test]
+fn delete_cleanup_with_only_fully_dead_segments_writes_nothing() -> Result<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let table_dir = tmp.path().join("default").join("t");
+    std::fs::create_dir_all(&table_dir)?;
+
+    let schema = test_schema();
+    let dead = table_dir.join("seg_00001.dat");
+    write_segment(&dead, &schema, &[(1, "a"), (2, "b")])?;
+
+    let segment_mgr = Arc::new(SegmentManager::new(tmp.path())?);
+    segment_mgr.publish_deletes(
+        &[crate::storage::segment_manager::DeleteTarget {
+            path: dead.clone(),
+            bitmap: [0b0000_0011].to_vec(),
+        }],
+        &crate::storage::deletion_vector::StatementKind::Final,
+    )?;
+
+    let compactor = Compactor::new(Arc::clone(&segment_mgr), tmp.path().to_path_buf());
+    let stats = compactor.compact_table_for_delete_cleanup("default", "t", &test_meta(&schema))?;
+
+    assert_eq!(stats.segments_read, 0);
+    assert_eq!(stats.segments_written, 0);
+    assert!(!dead.exists());
+    assert!(SegmentManager::discover_segments(&table_dir)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn optimize_retires_fully_dead_segment_without_decoding_it() -> Result<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let table_dir = tmp.path().join("default").join("t");
+    std::fs::create_dir_all(&table_dir)?;
+
+    let schema = test_schema();
+    let live = table_dir.join("seg_00001.dat");
+    let dead = table_dir.join("seg_00002.dat");
+    write_segment(&live, &schema, &[(2, "b"), (1, "a")])?;
+    write_segment(&dead, &schema, &[(4, "d"), (3, "c")])?;
+
+    let segment_mgr = Arc::new(SegmentManager::new(tmp.path())?);
+    segment_mgr.publish_deletes(
+        &[crate::storage::segment_manager::DeleteTarget {
+            path: dead.clone(),
+            bitmap: [0b0000_0011].to_vec(),
+        }],
+        &crate::storage::deletion_vector::StatementKind::Final,
+    )?;
+
+    let compactor = Compactor::new(Arc::clone(&segment_mgr), tmp.path().to_path_buf());
+    let stats = compactor.optimize_table("default", "t", &test_meta(&schema))?;
+
+    assert_eq!(stats.segments_read, 1);
+    assert_eq!(stats.segments_written, 1);
+    assert_eq!(stats.rows_written, 2);
+    assert!(!dead.exists(), "fully dead segment must be retired");
+    let segments = SegmentManager::discover_segments(&table_dir)?;
+    assert_eq!(segments.len(), 1);
+    assert_eq!(read_ids(&segments[0])?, vec![1, 2]);
+    Ok(())
+}
+
+#[test]
 fn compaction_materializes_value_sets_in_rewritten_segment() -> Result<()> {
     let tmp = tempfile::tempdir().unwrap();
     let table_dir = tmp.path().join("default").join("t");
@@ -686,7 +791,7 @@ fn noncluster_compaction_keeps_lone_small_clean_segment() -> Result<()> {
 }
 
 #[test]
-fn delete_cleanup_on_clustered_table_still_merges_full_partition() -> Result<()> {
+fn delete_cleanup_on_clustered_table_rewrites_dirty_segment_only() -> Result<()> {
     let tmp = tempfile::tempdir().unwrap();
     let table_dir = tmp.path().join("default").join("t");
     std::fs::create_dir_all(&table_dir)?;
@@ -711,20 +816,27 @@ fn delete_cleanup_on_clustered_table_still_merges_full_partition() -> Result<()>
     let compactor = Compactor::new(Arc::clone(&segment_mgr), tmp.path().to_path_buf());
     let stats = compactor.compact_table_for_delete_cleanup("default", "t", &test_meta(&schema))?;
 
-    // Clustered tables keep the full-partition merge (global cluster order
-    // is an invariant): the clean segments join the rewrite too, and the
-    // dirtiness gate (30%/8192) already justified the IO.
-    assert_eq!(stats.segments_read, 3);
+    // Background cleanup rewrites only the dirty segment: clean full-size
+    // segments are never rewritten, so a year partition no longer pays a
+    // whole-partition rewrite for a few tombstones.
+    assert_eq!(stats.segments_read, 1);
     assert_eq!(stats.segments_written, 1);
-    assert_eq!(stats.rows_written, 6);
+    assert_eq!(stats.rows_written, 2);
     assert_eq!(stats.rows_dropped, 1);
 
-    let segments = SegmentManager::discover_segments(&table_dir)?;
-    assert_eq!(segments.len(), 1);
-    // Source order preserved across the whole partition (delete cleanup does
-    // not re-sort).
-    assert_eq!(read_ids(&segments[0])?, vec![1, 2, 3, 4, 5, 7]);
-    let reader = SegmentReader::open(&segments[0])?;
+    let mut segments = SegmentManager::discover_segments(&table_dir)?;
+    segments.sort();
+    assert_eq!(segments.len(), 3);
+    assert!(segments.contains(&clean1));
+    assert!(segments.contains(&clean2));
+    assert!(!dirty.exists());
+    let replacement = segments
+        .iter()
+        .find(|path| **path != clean1 && **path != clean2)
+        .expect("replacement segment");
+    // Source order preserved inside the rewritten dirty segment.
+    assert_eq!(read_ids(replacement)?, vec![5, 7]);
+    let reader = SegmentReader::open(replacement)?;
     assert_eq!(reader.deleted_row_count(), 0);
     Ok(())
 }

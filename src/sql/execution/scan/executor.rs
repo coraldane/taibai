@@ -527,9 +527,11 @@ impl<'a> ScanExecutor<'a> {
         // the snapshot defers physical deletion of these files by concurrent
         // compaction until the scan finishes.
         let segment_snapshot = if table_dir.exists() {
-            Some(crate::storage::segment::snapshot::snapshot_segments(
-                &table_dir,
-            )?)
+            Some(
+                self.runtime
+                    .segment_mgr()
+                    .snapshot_visible_segments(&table_dir)?,
+            )
         } else {
             None
         };

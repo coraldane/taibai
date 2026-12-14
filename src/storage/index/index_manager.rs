@@ -624,7 +624,7 @@ impl IndexManager {
             .unique_index_dir(db, table)
             .join(format!("{}.delta.tbi", sanitize_file_component(index_name)));
         let delta_t = std::time::Instant::now();
-        append_prepared_unique_index_delta(&delta_path, &prepared_additions)?;
+        append_unique_index_replacement_delta(&delta_path, &prepared_additions)?;
         log_index_profile(
             "stale_delta_append",
             prepared_additions.len(),
@@ -633,16 +633,36 @@ impl IndexManager {
         let delta_count = {
             let mut delta = state.delta.write().unwrap();
             for addition in prepared_additions {
+                // The flushed row's real location supersedes the key's
+                // empty-path placeholder (recorded at INSERT time); real
+                // locations of the same key stay untouched, matching the
+                // PlaceholderRetire+Entry pair written above.
+                let (removed, became_empty) = match delta.key_locations.get_mut(&addition.encoded_key)
+                {
+                    Some(locations) => {
+                        let before = locations.len();
+                        locations.retain(|location| !location.segment_path.is_empty());
+                        (before - locations.len(), locations.is_empty())
+                    }
+                    None => (0, false),
+                };
+                delta.entry_count = delta.entry_count.saturating_sub(removed as u64);
+                if became_empty {
+                    delta.key_locations.remove(&addition.encoded_key);
+                }
+                let encoded = addition.encoded_key.clone();
+                delta.placeholder_retired.insert(encoded.clone());
                 delta
                     .key_locations
-                    .entry(addition.encoded_key.clone())
+                    .entry(encoded)
                     .or_default()
-                    .push(addition.entry.location.clone());
+                    .push(addition.entry.location);
                 delta.entry_count += 1;
             }
             delta
                 .entry_count
                 .saturating_add(delta.tombstones.len() as u64)
+                .saturating_add(delta.retired_paths.len() as u64)
         };
         let needs_compaction =
             unique_index_delta_needs_compaction(delta_count, state.base.entry_count);
@@ -746,12 +766,19 @@ impl IndexManager {
                             .filter(|location| {
                                 !location.segment_path.is_empty()
                                     && !tombstone_index.contains(location)
+                                    && !is_retired_path(
+                                        &delta.retired_paths,
+                                        &location.segment_path,
+                                    )
                             })
                             .cloned(),
                     );
                 }
                 for location in state.base.find_locations(encoded)? {
-                    if !location.segment_path.is_empty() && !tombstone_index.contains(&location) {
+                    if !location.segment_path.is_empty()
+                        && !tombstone_index.contains(&location)
+                        && !is_retired_path(&delta.retired_paths, &location.segment_path)
+                    {
                         locations.push(location);
                     }
                 }
@@ -764,28 +791,32 @@ impl IndexManager {
                 .then(left.row_id.cmp(&right.row_id))
         });
         locations.dedup();
+        // Retired segments (compaction inputs) may still be named by base
+        // entries; their rows are dead, not a reason to fall back to a
+        // full-table rebuild. Segment paths are never reused (sequence
+        // high-water mark), so a missing file is unambiguously a dead entry.
+        let mut live = Vec::with_capacity(locations.len());
         let mut start = 0;
         while start < locations.len() {
-            let path = Path::new(&locations[start].segment_path);
-            if !path.exists() {
-                return Ok(None);
-            }
-            let reader = self.segment_mgr.open_reader_cached(path)?;
+            let group_path = locations[start].segment_path.clone();
             let mut end = start + 1;
-            while end < locations.len()
-                && locations[end].segment_path == locations[start].segment_path
-            {
+            while end < locations.len() && locations[end].segment_path == group_path {
                 end += 1;
             }
-            if locations[start..end]
-                .iter()
-                .any(|location| location.row_id >= reader.row_count())
-            {
-                return Ok(None);
+            let path = Path::new(&group_path);
+            if path.exists() {
+                let reader = self.segment_mgr.open_reader_cached(path)?;
+                if locations[start..end]
+                    .iter()
+                    .any(|location| location.row_id >= reader.row_count())
+                {
+                    return Ok(None);
+                }
+                live.extend_from_slice(&locations[start..end]);
             }
             start = end;
         }
-        Ok(Some(locations))
+        Ok(Some(live))
     }
 
     /// Generic for the same reason as `unique_key_locations`.
@@ -900,6 +931,11 @@ impl IndexManager {
             {
                 let mut delta = state.delta.write().unwrap();
                 for addition in entries {
+                    // A placeholder resurrects the key's existence marker
+                    // after a DELETE, matching the replay semantics.
+                    if addition.entry.location.segment_path.is_empty() {
+                        delta.placeholder_retired.remove(&addition.encoded_key);
+                    }
                     delta
                         .key_locations
                         .entry(addition.encoded_key.clone())
@@ -913,6 +949,7 @@ impl IndexManager {
                 delta
                     .entry_count
                     .saturating_add(delta.tombstones.len() as u64)
+                    .saturating_add(delta.retired_paths.len() as u64)
             };
             unique_index_delta_needs_compaction(delta_count, state.base.entry_count)
         };
@@ -1019,6 +1056,9 @@ impl IndexManager {
             let needs_compaction = {
                 let mut delta = state.delta.write().unwrap();
                 for addition in entries {
+                    if addition.entry.location.segment_path.is_empty() {
+                        delta.placeholder_retired.remove(&addition.encoded_key);
+                    }
                     delta
                         .key_locations
                         .entry(addition.encoded_key.clone())
@@ -1028,7 +1068,8 @@ impl IndexManager {
                 }
                 let delta_count = delta
                     .entry_count
-                    .saturating_add(delta.tombstones.len() as u64);
+                    .saturating_add(delta.tombstones.len() as u64)
+                    .saturating_add(delta.retired_paths.len() as u64);
                 unique_index_delta_needs_compaction(delta_count, state.base.entry_count)
             };
             if needs_compaction {
@@ -1105,7 +1146,11 @@ impl IndexManager {
             let delta_count = {
                 let mut delta = state.delta.write().unwrap();
                 delta.tombstones.extend(tombstones);
-                (delta.entry_count, delta.tombstones.len() as u64)
+                (
+                    delta.entry_count,
+                    (delta.tombstones.len() as u64)
+                        .saturating_add(delta.retired_paths.len() as u64),
+                )
             };
             unique_index_delta_needs_compaction(
                 delta_count.0.saturating_add(delta_count.1),
@@ -1177,6 +1222,7 @@ impl IndexManager {
                 delta
                     .entry_count
                     .saturating_add(delta.tombstones.len() as u64)
+                    .saturating_add(delta.retired_paths.len() as u64)
             };
             unique_index_delta_needs_compaction(delta_count, state.base.entry_count)
         };
@@ -1184,6 +1230,79 @@ impl IndexManager {
             self.try_dispatch_unique_index_compaction(db, table, index_name, &state);
         }
         Ok(true)
+    }
+
+    /// Marks compaction inputs as dead in every location index of the table
+    /// (the primary-key location index plus each unique index). Persisted as
+    /// ordered delta records so restarts filter them before any physical
+    /// removal, and the next base rewrite drops their entries entirely.
+    /// Segment paths are never reused (sequence high-water mark), so retiring
+    /// one is permanent and idempotent.
+    pub fn retire_segment_paths(
+        &self,
+        db: &str,
+        table: &str,
+        index_names: &[String],
+        retired_paths: &[String],
+    ) -> Result<()> {
+        if retired_paths.is_empty() {
+            return Ok(());
+        }
+        for index_name in index_names {
+            self.retire_single_index_paths(db, table, index_name, retired_paths)?;
+        }
+        Ok(())
+    }
+
+    fn retire_single_index_paths(
+        &self,
+        db: &str,
+        table: &str,
+        index_name: &str,
+        retired_paths: &[String],
+    ) -> Result<()> {
+        let Some(state) = self.load_unique_index_state(db, table, index_name)? else {
+            return Ok(());
+        };
+        let needs_compaction = {
+            let _mutation_guard = state.mutation_lock.lock().unwrap();
+            let cache_key = unique_index_key(db, table, index_name);
+            let is_current = self
+                .unique_indexes
+                .read()
+                .unwrap()
+                .get(&cache_key)
+                .is_some_and(|current| Arc::ptr_eq(current, &state));
+            if !is_current {
+                drop(_mutation_guard);
+                return self.retire_single_index_paths(db, table, index_name, retired_paths);
+            }
+            let dir = self.unique_index_dir(db, table);
+            let base = sanitize_file_component(index_name);
+            if !dir.join(format!("{}.keys.tbi", base)).exists() {
+                return Ok(());
+            }
+            std::fs::create_dir_all(&dir)?;
+            let delta_path = dir.join(format!("{}.delta.tbi", base));
+            append_unique_index_retired_path_delta(&delta_path, retired_paths)?;
+            let delta_count = {
+                let mut delta = state.delta.write().unwrap();
+                for path in retired_paths {
+                    delta
+                        .retired_paths
+                        .insert(normalize_unique_segment_path(path));
+                }
+                delta
+                    .entry_count
+                    .saturating_add(delta.tombstones.len() as u64)
+                    .saturating_add(delta.retired_paths.len() as u64)
+            };
+            unique_index_delta_needs_compaction(delta_count, state.base.entry_count)
+        };
+        if needs_compaction {
+            self.try_dispatch_unique_index_compaction(db, table, index_name, &state);
+        }
+        Ok(())
     }
 
     pub fn invalidate_unique_index_snapshot_if_present(

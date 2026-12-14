@@ -107,18 +107,13 @@ impl Engine {
         let segment_mgr = Arc::new(SegmentManager::with_config(data_dir, segment_config)?);
         SegmentManager::start_flush_thread(&segment_mgr);
 
-        // Seed per-table zstd level overrides before any recovery pass can
-        // create writers, so flushed tails and recovered active segments use
-        // the table's COMPRESSION_LEVEL instead of the global default.
+        // Seed per-table writer hints (zstd level overrides, cluster keys)
+        // before any recovery pass can create writers, so flushed tails and
+        // recovered active segments use the table's COMPRESSION_LEVEL and
+        // land cluster-sorted row groups.
         for (db_name, catalog) in &catalogs {
             for table_meta in catalog.tables.values() {
-                if table_meta.compression_level.is_some() {
-                    segment_mgr.set_table_compression_level(
-                        db_name,
-                        &table_meta.name,
-                        table_meta.compression_level,
-                    );
-                }
+                segment_mgr.set_table_write_hints(db_name, &table_meta.name, table_meta);
             }
         }
 
@@ -185,6 +180,9 @@ impl Engine {
             // the durable-tail module; the standby's identical frame
             // history makes the same bytes apply to the same rows.
             crate::storage::core::durable_tail::set_rep_log(Arc::clone(&log));
+            // 清单提交也必须镜像：备机按清单版本号对账（步 6 影子阶段）。
+            // 设置后清单一律开启、提交 fsync。
+            crate::storage::manifest::shadow::set_replication_sink(Arc::clone(&log));
             Some(log)
         } else {
             None
@@ -232,7 +230,6 @@ impl Engine {
             data_dir.to_path_buf(),
             Arc::clone(&catalogs),
             Arc::clone(&index_manager),
-            Arc::clone(batch_writer.memtable_manager()),
             auto_compact_config,
         );
 
@@ -250,6 +247,8 @@ impl Engine {
             pubsub_manager,
             bulk_mode_sessions: AtomicUsize::new(0),
             bulk_dirty_tables: Mutex::new(HashSet::new()),
+            bulk_token_gate: Mutex::new(()),
+            bulk_tokens: Mutex::new(super::bulk_tokens::BulkTokenCache::default()),
             in_flight_operations: AtomicUsize::new(0),
             auth_manager,
             auto_increment_mgr,
@@ -477,17 +476,24 @@ impl Engine {
             return Ok(ExecResult::Ok { rows_affected: 0 });
         }
 
-        let (table, columns, values_template, is_replace) = match &prepared.stmt {
+        let (table, columns, values_template, is_replace, overwrite) = match &prepared.stmt {
             Statement::Insert {
                 table,
                 columns,
                 values,
-            } => (table.clone(), columns.clone(), values.clone(), false),
+                overwrite,
+            } => (
+                table.clone(),
+                columns.clone(),
+                values.clone(),
+                false,
+                *overwrite,
+            ),
             Statement::Replace {
                 table,
                 columns,
                 values,
-            } => (table.clone(), columns.clone(), values.clone(), true),
+            } => (table.clone(), columns.clone(), values.clone(), true, false),
             _ => {
                 return Err(TaibaiError::Sql(
                     "prepared batch fast path only supports INSERT and REPLACE".into(),
@@ -525,6 +531,7 @@ impl Engine {
                     table: crate::sql::parser::ast::ObjectName::bare(String::new()),
                     columns: Vec::new(),
                     values: values_template.clone(),
+                    overwrite: false,
                 }
             };
             crate::sql::execution::prepared::bind_params(&mut bound, params).map_err(|error| {
@@ -558,6 +565,7 @@ impl Engine {
                 table,
                 columns,
                 values,
+                overwrite,
             }
         };
         self.ensure_permissions(session, &stmt)?;
@@ -800,7 +808,14 @@ impl Engine {
                 table,
                 columns,
                 values,
-            } => self.exec_insert_stmt(session, table, columns, values),
+                overwrite,
+            } => {
+                if *overwrite {
+                    self.exec_insert_overwrite_stmt(session, table, columns, values)
+                } else {
+                    self.exec_insert_stmt(session, table, columns, values)
+                }
+            }
             Statement::Replace {
                 table,
                 columns,
@@ -815,7 +830,14 @@ impl Engine {
                 table,
                 columns,
                 query,
-            } => self.exec_insert_select_stmt(session, table, columns, query),
+                overwrite,
+            } => {
+                if *overwrite {
+                    self.exec_insert_overwrite_select_stmt(session, table, columns, query)
+                } else {
+                    self.exec_insert_select_stmt(session, table, columns, query)
+                }
+            }
             Statement::Update {
                 table,
                 assignments,
@@ -1123,6 +1145,81 @@ impl Engine {
         })
     }
 
+    /// `INSERT OVERWRITE ... VALUES`: replace every row of the partitions the
+    /// incoming rows belong to. Refused inside an explicit transaction.
+    fn exec_insert_overwrite_stmt(
+        &self,
+        session: &mut Session,
+        table: &crate::sql::parser::ast::ObjectName,
+        columns: &[String],
+        values: &[Vec<crate::sql::parser::ast::Expr>],
+    ) -> Result<ExecResult> {
+        crate::sql::execution::dml_insert::exec_insert_overwrite(
+            self,
+            table.effective_database(&session.database),
+            &table.name,
+            columns,
+            values,
+            session.timezone_offset_hours,
+            session.active_txn_id(),
+        )
+    }
+
+    /// `INSERT OVERWRITE ... SELECT`: materializes the source rows as literals
+    /// and routes them through the values-form overwrite path.
+    fn exec_insert_overwrite_select_stmt(
+        &self,
+        session: &mut Session,
+        table: &crate::sql::parser::ast::ObjectName,
+        columns: &[String],
+        query: &Statement,
+    ) -> Result<ExecResult> {
+        let txn_id = session.active_txn_id();
+        if txn_id > 0 {
+            return Err(TaibaiError::Sql(
+                "INSERT OVERWRITE is not supported inside an explicit transaction".to_string(),
+            ));
+        }
+        let query_result = crate::sql::execution::query::exec_select_with_txn(
+            self,
+            &session.database,
+            query,
+            txn_id,
+        )?;
+        let ExecResult::Query { batches, .. } = query_result else {
+            return Err(TaibaiError::Internal(
+                "INSERT OVERWRITE SELECT source did not return rows".to_string(),
+            ));
+        };
+        let mut values = Vec::new();
+        for batch in batches {
+            for row_idx in 0..batch.num_rows() {
+                let mut row = Vec::with_capacity(batch.num_columns());
+                for col_idx in 0..batch.num_columns() {
+                    let value = batch.scalar(row_idx, col_idx).ok_or_else(|| {
+                        TaibaiError::Internal(
+                            "INSERT OVERWRITE SELECT result column is missing".to_string(),
+                        )
+                    })?;
+                    row.push(crate::sql::parser::ast::Expr::Literal(value));
+                }
+                values.push(row);
+            }
+        }
+        if values.is_empty() {
+            return Ok(ExecResult::Ok { rows_affected: 0 });
+        }
+        crate::sql::execution::dml_insert::exec_insert_overwrite(
+            self,
+            table.effective_database(&session.database),
+            &table.name,
+            columns,
+            &values,
+            session.timezone_offset_hours,
+            txn_id,
+        )
+    }
+
     /// UPDATE. The table alias only qualifies SET targets and WHERE columns;
     /// both resolve by bare column name, so the alias needs no
     /// execution-time handling.
@@ -1277,6 +1374,15 @@ impl Engine {
                     table.effective_database(&session.database),
                     &table.name,
                 )?;
+                if matches!(stmt, Statement::Insert { overwrite: true, .. }) {
+                    // Overwrite removes the partitions' old rows.
+                    self.require_table_permission(
+                        session,
+                        PermissionType::Delete,
+                        table.effective_database(&session.database),
+                        &table.name,
+                    )?;
+                }
                 self.require_read_table_permissions(session, stmt)
             }
             Statement::Replace { table, .. } => {
@@ -1309,13 +1415,26 @@ impl Engine {
                 )?;
                 self.ensure_permissions(session, query)
             }
-            Statement::InsertSelect { table, query, .. } => {
+            Statement::InsertSelect {
+                table,
+                query,
+                overwrite,
+                ..
+            } => {
                 self.require_table_permission(
                     session,
                     PermissionType::Insert,
                     table.effective_database(&session.database),
                     &table.name,
                 )?;
+                if *overwrite {
+                    self.require_table_permission(
+                        session,
+                        PermissionType::Delete,
+                        table.effective_database(&session.database),
+                        &table.name,
+                    )?;
+                }
                 self.ensure_permissions(session, query)
             }
             Statement::Update { table, .. } => {

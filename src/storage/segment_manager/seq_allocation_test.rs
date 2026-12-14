@@ -91,3 +91,29 @@ fn active_allocator_self_heals_past_directory_artifacts() {
     assert_eq!(seq_of(&next), 8);
     assert!(!next.exists());
 }
+
+/// Segment paths are the identity of unique-index locations. A sequence freed
+/// by compaction (all-dropped cleanup deletes the file without writing a
+/// replacement) must never be reissued, not even after a restart when the
+/// directory scan no longer sees the deleted name.
+#[test]
+fn deleted_segment_sequences_are_never_reissued_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_dir = table_dir(dir.path());
+    {
+        let manager = SegmentManager::new(dir.path()).unwrap();
+        let first = manager.next_segment_path(&table_dir, "").unwrap();
+        assert_eq!(seq_of(&first), 1);
+        std::fs::File::create(&first).unwrap();
+        std::fs::remove_file(&first).unwrap();
+        manager.shutdown();
+    }
+
+    let manager = SegmentManager::new(dir.path()).unwrap();
+    let next = manager.next_segment_path(&table_dir, "").unwrap();
+    assert_eq!(
+        seq_of(&next),
+        2,
+        "a deleted segment's path must never be handed out again"
+    );
+}

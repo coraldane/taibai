@@ -682,7 +682,10 @@ impl ScanCursor {
             .join(&self.db)
             .join(&self.spec.table_name);
         self.segments = if table_dir.exists() {
-            let snapshot = crate::storage::segment::snapshot::snapshot_segments(&table_dir)?;
+            let snapshot = self
+                .runtime
+                .segment_mgr()
+                .snapshot_visible_segments(&table_dir)?;
             let all_segments = snapshot.paths.clone();
             self.segment_row_group_bounds = all_segments
                 .iter()

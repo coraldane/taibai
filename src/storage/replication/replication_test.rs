@@ -46,6 +46,27 @@ fn event_codec_round_trips() {
             kind: SegmentUpdateKind::Final,
             memtable_ids: Vec::new(),
         },
+        ReplicationEvent::ManifestCommit {
+            db: "main".into(),
+            table: "t".into(),
+            record: crate::storage::manifest::ManifestRecord::Commit {
+                version: 7,
+                added: vec![crate::storage::manifest::SegmentAddition {
+                    entry: crate::storage::manifest::SegmentEntry {
+                        id: Uuid::new_v4(),
+                        path: std::path::PathBuf::from("seg_00007.dat"),
+                        partition: "p2026".into(),
+                        rows: 100,
+                        deleted: 3,
+                    },
+                }],
+                retired: vec![Uuid::new_v4()],
+                deleted: vec![crate::storage::manifest::SegmentDeletion {
+                    id: Uuid::new_v4(),
+                    deleted: 9,
+                }],
+            },
+        },
     ] {
         let decoded = ReplicationEvent::decode(&event.encode()).unwrap();
         assert_eq!(decoded, event);

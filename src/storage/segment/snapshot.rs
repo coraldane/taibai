@@ -71,6 +71,15 @@ pub fn snapshot_segments(path: &Path) -> Result<Arc<SegmentSnapshot>> {
     Ok(Arc::new(SegmentSnapshot { directory, paths }))
 }
 
+/// 同一把目录租约，但段列表由调用方给定（清单驱动的读路径用）。
+pub fn snapshot_with_paths(path: &Path, paths: Vec<PathBuf>) -> Result<Arc<SegmentSnapshot>> {
+    let directory = directory(path);
+    let mut state = directory.lock().unwrap();
+    state.readers += 1;
+    drop(state);
+    Ok(Arc::new(SegmentSnapshot { directory, paths }))
+}
+
 /// Pin the directory before a caller performs its own discovery. This avoids
 /// an extra directory walk for metadata aggregates and hot-store-only scans.
 pub(crate) fn pin_directory(path: &Path) -> Arc<SegmentSnapshot> {

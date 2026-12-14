@@ -198,22 +198,19 @@ impl Compactor {
             return Ok(PreparedCompaction::Skipped);
         }
         let partition_label = partition_key.unwrap_or("<unpartitioned>");
-        // `bloom_column_indices` is always the table's cluster-key column set
-        // (both call sites pass `cluster_key_indices`), so it doubles as the
-        // "is this table clustered" signal for the input selection below.
-        let table_is_clustered = !bloom_column_indices.is_empty();
-        let identities = if sort_key_indices.is_empty() && !table_is_clustered {
-            // Non-clustered table: only dirty (or under-full, merge-worthy)
-            // segments enter the rewrite; clean full-size segments are never
-            // rewritten — rewriting them would be pure write amplification.
-            // The one exception is clean segments the zone maps prove fully
-            // TTL-expired (see `select_noncluster_compaction_inputs`): those
-            // must join the rewrite or their expired rows linger forever.
+        // Background rewrites (unsorted) touch only dirty or under-full
+        // segments, picked in bounded batches, so a year partition with a few
+        // dirty segments no longer rewrites wholesale. User-triggered
+        // OPTIMIZE (sorted) still merges the whole partition, because the
+        // global cluster order is its contract. In both paths a segment whose
+        // every row is already deleted is retired with the same atomic commit
+        // and never decoded — its rows cannot appear in any output.
+        let (rewrite_inputs, retire_only) = if sort_key_indices.is_empty() {
             let now_us = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_micros() as i64;
-            match self.select_noncluster_compaction_inputs(
+            match self.select_compaction_inputs(
                 db,
                 table,
                 partition_key,
@@ -223,45 +220,33 @@ impl Compactor {
                 ttl,
                 now_us,
             )? {
-                Some(inputs) => inputs,
+                Some(selection) => (selection.rewrite, selection.retire_only),
                 None => return Ok(PreparedCompaction::Skipped),
             }
         } else {
-            // Clustered tables keep the full-partition merge on every path:
-            // global cluster order is an invariant, and leaving clean
-            // segments out of the merge to save IO would break it. The
-            // unsorted background delete-cleanup still preserves the whole
-            // partition's source order across the merged output. The only
-            // clean-input optimization kept here is the single-segment skip:
-            // with one segment there is no cross-file order to preserve, so a
-            // clean compact one is left alone. A segment can contain
-            // thousands of tiny row groups after many small flushes; this
-            // check keeps OPTIMIZE able to repair the main source of read
-            // amplification.
-            if sort_key_indices.is_empty() && segment_inputs.len() == 1 {
-                let meta = &segment_inputs[0].meta;
-                let compact_row_groups =
-                    meta.row_count.div_ceil(output_row_group_rows as u64) as usize;
-                let needs_row_group_compaction =
-                    meta.row_group_rows.len() > compact_row_groups.max(1);
-                if meta.deleted_row_count == 0 && !needs_row_group_compaction {
-                    tracing::info!(
-                        db,
-                        table,
-                        partition_key = partition_key.unwrap_or("<none>"),
-                        segment = %segment_inputs[0].path.display(),
-                        "skipping clean single-segment optimization"
-                    );
-                    return Ok(PreparedCompaction::Skipped);
-                }
-            }
-            segment_inputs
+            let (dead, live): (Vec<_>, Vec<_>) = segment_inputs.into_iter().partition(|segment| {
+                segment.meta.row_count > 0
+                    && segment.meta.deleted_row_count >= segment.meta.row_count
+            });
+            (live, dead)
         };
-        let segment_files = identities
+        if rewrite_inputs.is_empty() && retire_only.is_empty() {
+            return Ok(PreparedCompaction::Skipped);
+        }
+        let rewrite_files = rewrite_inputs
             .iter()
             .map(|segment| segment.path.clone())
             .collect::<Vec<PathBuf>>();
-        let segments_read = segment_files.len();
+        let segment_files = rewrite_inputs
+            .iter()
+            .chain(retire_only.iter())
+            .map(|segment| segment.path.clone())
+            .collect::<Vec<PathBuf>>();
+        let segments_read = rewrite_files.len();
+        let identities = rewrite_inputs
+            .into_iter()
+            .chain(retire_only)
+            .collect::<Vec<super::PlannedSegment>>();
 
         tracing::info!(
             db,
@@ -269,6 +254,8 @@ impl Compactor {
             table_full_name = %format!("{}.{}", db, table),
             partition_key = partition_label,
             segments = segment_files.len(),
+            rewrite_inputs = rewrite_files.len(),
+            retire_only = segment_files.len() - rewrite_files.len(),
             "compact partition started"
         );
 
@@ -281,6 +268,17 @@ impl Compactor {
         // (row-group,row) reference and rebuilding a source map for every
         // output chunk.
         if sort_key_indices.is_empty() {
+            if rewrite_files.is_empty() {
+                // Every selected input is fully dead; retiring them needs no
+                // rewrite and no replacement segment.
+                return Ok(PreparedCompaction::AllDropped {
+                    segment_files,
+                    identities,
+                    segments_read: 0,
+                    rows_dropped: 0,
+                    rows_dropped_ttl: 0,
+                });
+            }
             // Unsorted rewrite: refs are streamed to the replacement writer
             // under the compaction memory budget (see
             // `rewrite_unsorted_partition`), so this path owns its tmp path
@@ -298,7 +296,7 @@ impl Compactor {
                 &tmp_path,
                 schema,
                 bloom_column_indices,
-                &segment_files,
+                &rewrite_files,
                 ttl,
                 output_row_group_rows,
                 compression_level,
@@ -331,7 +329,7 @@ impl Compactor {
         }
 
         let decode_started = Instant::now();
-        let (sources, global_row_base) = self.collect_clustered_sources(&segment_files)?;
+        let (sources, global_row_base) = self.collect_clustered_sources(&rewrite_files)?;
         let source_row_group_count = sources.len();
 
         let estimated_width = estimated_row_width_bytes(schema);
@@ -369,7 +367,7 @@ impl Compactor {
                 schema,
                 sort_key_indices,
                 bloom_column_indices,
-                &segment_files,
+                &rewrite_files,
                 ttl,
                 output_row_group_rows,
                 compression_level,
@@ -507,27 +505,31 @@ impl Compactor {
         })
     }
 
-    /// Dirty-segment input selection for non-clustered tables: pick the
-    /// subset of a partition's discovered segments the rewrite may touch.
+    /// Input selection for background (unsorted) rewrites: pick the bounded
+    /// subset of a partition's discovered segments the rewrite actually
+    /// touches, plus the fully-dead segments that are only retired.
     ///
-    /// A segment joins the input set when it is dirty (footer tombstones or
-    /// row-group fragmentation — rewriting it alone already pays for itself)
-    /// or under-full (fewer rows than one target row group, the readable
-    /// proxy for "file below the segment seal size": the seal threshold
-    /// itself is private to `SegmentManager`). Under-full but otherwise clean
-    /// segments merge only in company with other inputs: a lone one would be
-    /// rewritten into the same lone small file. Clean segments that already
-    /// hold a full row group of compact live data are never rewritten — that
-    /// would be pure write amplification — except when the table has a TTL
-    /// and the segment's zone maps prove every row already expired: the
-    /// row-level TTL purge only runs inside a rewrite, so keeping such a
-    /// segment would strand its expired rows on disk (and in the catalog
-    /// row_count) forever; whole-partition TTL drops cannot cover it because
-    /// they only fire when the TTL column is the time partition column.
-    /// Returns `None` when nothing qualifies (the whole partition is
-    /// skipped).
+    /// A segment joins the rewrite when it is dirty (tombstones or row-group
+    /// fragmentation) or — only in the company of other inputs — under-full
+    /// (fewer rows than one target row group, the readable proxy for "file
+    /// below the segment seal size": the seal threshold itself is private to
+    /// `SegmentManager`). Clean segments that already hold a full row group
+    /// of compact live data are never rewritten — that would be pure write
+    /// amplification — except when the table has a TTL and the segment's
+    /// zone maps prove every row already expired: the row-level TTL purge
+    /// only runs inside a rewrite, so keeping such a segment would strand
+    /// its expired rows on disk (and in the catalog row_count) forever.
+    ///
+    /// A segment whose every row is already deleted joins neither set's
+    /// rewrite: its rows cannot appear in any output, so it is retired as-is
+    /// with the same atomic commit instead of being decoded and dropped.
+    ///
+    /// The rewrite batch is capped by segment count and input bytes
+    /// (dirtiest first), so a year partition with a few dirty segments
+    /// rewrites only those instead of the whole partition. Returns `None`
+    /// when nothing qualifies.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn select_noncluster_compaction_inputs(
+    pub(super) fn select_compaction_inputs(
         &self,
         db: &str,
         table: &str,
@@ -537,33 +539,34 @@ impl Compactor {
         output_row_group_rows: usize,
         ttl: Option<(usize, i64)>,
         now_us: i64,
-    ) -> Result<Option<Vec<super::PlannedSegment>>> {
-        #[derive(Clone, Copy, PartialEq)]
+    ) -> Result<Option<CompactionInputSelection>> {
+        #[derive(Clone, Copy)]
         enum InputClass {
-            /// Tombstoned or row-group fragmented: worth rewriting alone.
-            Rewrite,
-            /// Clean but under-full: only worth rewriting together with
-            /// other inputs.
+            /// Tombstoned or TTL-expired: worth rewriting alone.
+            MustRewrite,
+            /// Row-group fragmented: worth rewriting (alone or with company).
+            Fragmented,
+            /// Clean but under-full: only worth rewriting with company.
             MergeSmall,
+            /// Every row already deleted: retire, never decode.
+            FullyDead,
             /// Clean and full: must be kept as-is.
             Keep,
         }
 
-        let mut classes = Vec::with_capacity(segment_files.len());
-        let mut rewrite_count = 0usize;
-        let mut small_count = 0usize;
         let ttl_plan_column = ttl
             .and_then(|(ttl_col, _)| schema.columns.get(ttl_col))
             .map(|column| column.name.as_str());
+        let mut classes = Vec::with_capacity(segment_files.len());
+        let mut small_count = 0usize;
         for segment in segment_files {
             let meta = &segment.meta;
             let compact_row_groups = meta.row_count.div_ceil(output_row_group_rows as u64) as usize;
             let fragmented = meta.row_group_rows.len() > compact_row_groups.max(1);
-            let tombstoned = meta.deleted_row_count > 0;
-            let under_full = meta.row_count < output_row_group_rows as u64;
-            let class = if tombstoned || fragmented {
-                rewrite_count += 1;
-                InputClass::Rewrite
+            let class = if meta.row_count > 0 && meta.deleted_row_count >= meta.row_count {
+                InputClass::FullyDead
+            } else if meta.deleted_row_count > 0 {
+                InputClass::MustRewrite
             } else if ttl.is_some_and(|(_, secs)| {
                 plan_ttl_fully_expired(
                     meta,
@@ -574,9 +577,10 @@ impl Compactor {
             }) {
                 // Clean and full, but provably past the TTL horizon: the
                 // only way these rows ever leave the disk is a rewrite.
-                rewrite_count += 1;
-                InputClass::Rewrite
-            } else if under_full {
+                InputClass::MustRewrite
+            } else if fragmented {
+                InputClass::Fragmented
+            } else if meta.row_count < output_row_group_rows as u64 {
                 small_count += 1;
                 InputClass::MergeSmall
             } else {
@@ -585,35 +589,95 @@ impl Compactor {
             classes.push(class);
         }
 
-        let merge_smalls = rewrite_count > 0 || small_count > 1;
-        let selected = segment_files
+        let has_company = classes
             .iter()
-            .zip(classes.iter())
-            .filter(|(_, &class)| match class {
-                InputClass::Rewrite => true,
-                InputClass::MergeSmall => merge_smalls,
-                InputClass::Keep => false,
-            })
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        if selected.is_empty() {
+            .any(|class| matches!(class, InputClass::MustRewrite | InputClass::Fragmented));
+        let merge_smalls = has_company || small_count > 1;
+
+        let mut retire_only = Vec::new();
+        let mut candidates = Vec::new();
+        for (segment, class) in segment_files.iter().zip(classes) {
+            match class {
+                InputClass::FullyDead => retire_only.push(segment.clone()),
+                InputClass::MergeSmall if !merge_smalls => {}
+                InputClass::Keep => {}
+                _ => candidates.push((segment.clone(), class)),
+            }
+        }
+
+        // Dirtiest first, then smallest, then path: deterministic priority for
+        // the bounded batch.
+        candidates.sort_by(|left, right| {
+            let rank = |class: InputClass| match class {
+                InputClass::MustRewrite => 0u8,
+                InputClass::Fragmented => 1,
+                InputClass::MergeSmall | InputClass::FullyDead | InputClass::Keep => 2,
+            };
+            rank(left.1)
+                .cmp(&rank(right.1))
+                .then(
+                    right
+                        .0
+                        .meta
+                        .deleted_row_count
+                        .cmp(&left.0.meta.deleted_row_count),
+                )
+                .then(left.0.file_len.cmp(&right.0.file_len))
+                .then(left.0.path.cmp(&right.0.path))
+        });
+        let mut selected_bytes = 0u64;
+        let mut rewrite = Vec::new();
+        for (segment, _) in candidates {
+            let over_count = rewrite.len() >= BOUNDED_COMPACTION_MAX_SEGMENTS;
+            let over_bytes = !rewrite.is_empty()
+                && selected_bytes.saturating_add(segment.file_len)
+                    > BOUNDED_COMPACTION_MAX_BYTES;
+            if over_count || over_bytes {
+                continue;
+            }
+            selected_bytes = selected_bytes.saturating_add(segment.file_len);
+            rewrite.push(segment);
+        }
+
+        if rewrite.is_empty() && retire_only.is_empty() {
             tracing::info!(
                 db,
                 table,
                 partition_key = partition_key.unwrap_or("<none>"),
                 segments = segment_files.len(),
-                "all segments clean and full; skipping non-clustered compaction"
+                "all segments clean and full; skipping background compaction"
             );
             return Ok(None);
         }
+        // Restore path order: the unsorted rewrite preserves its inputs'
+        // source order in the output.
+        rewrite.sort_by(|left, right| left.path.cmp(&right.path));
+        retire_only.sort_by(|left, right| left.path.cmp(&right.path));
         tracing::info!(
             db,
             table,
             partition_key = partition_key.unwrap_or("<none>"),
-            rewrite_inputs = selected.len(),
-            clean_kept = segment_files.len() - selected.len(),
-            "non-clustered compaction selected dirty/under-full segments only"
+            rewrite_inputs = rewrite.len(),
+            retire_only = retire_only.len(),
+            clean_kept = segment_files.len() - rewrite.len() - retire_only.len(),
+            input_bytes = selected_bytes,
+            "background compaction selected bounded dirty/under-full inputs"
         );
-        Ok(Some(selected))
+        Ok(Some(CompactionInputSelection {
+            rewrite,
+            retire_only,
+        }))
     }
 }
+
+/// Segments selected for one background rewrite: the inputs to decode and
+/// the fully-dead inputs retired with the same commit.
+pub(super) struct CompactionInputSelection {
+    pub(super) rewrite: Vec<super::PlannedSegment>,
+    pub(super) retire_only: Vec<super::PlannedSegment>,
+}
+
+/// One background rewrite consumes at most this many input segments and this
+/// many input bytes; everything else waits for the next round.
+const BOUNDED_COMPACTION_MAX_SEGMENTS: usize = 64;
+const BOUNDED_COMPACTION_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;

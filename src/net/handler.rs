@@ -337,6 +337,7 @@ impl Handler {
                 | MSG_TYPE_ROLLBACK_TXN
                 | MSG_TYPE_FLUSH
                 | MSG_TYPE_BULK_INSERT_COLUMNAR
+                | MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN
         ) {
             context.enter_phase(crate::common::query_cancel::QueryPhase::Committing);
         } else if context.phase() == crate::common::query_cancel::QueryPhase::Planning {
@@ -352,6 +353,7 @@ impl Handler {
             }
             MSG_TYPE_QUERY => self.handle_query(&msg.payload),
             MSG_TYPE_BULK_INSERT_COLUMNAR => self.handle_bulk_insert(&msg.payload),
+            MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN => self.handle_bulk_insert_token(&msg.payload),
             MSG_TYPE_FLUSH => self.handle_flush(),
             MSG_TYPE_REPL_HELLO => self.handle_repl_hello(&msg.payload),
             MSG_TYPE_REPL_SEGMENT_FETCH => self.handle_repl_segment_fetch(&msg.payload),
@@ -800,6 +802,22 @@ impl Handler {
     }
 
     fn handle_bulk_insert(&mut self, payload: &[u8]) -> Result<Vec<Message>> {
+        self.run_bulk_insert(payload, None)
+    }
+
+    /// Payload: `[u64 token LE][inner columnar payload]`. The engine replays
+    /// the stored row count when the token and payload match an earlier
+    /// execution, which makes a client retry after a lost reply safe.
+    fn handle_bulk_insert_token(&mut self, payload: &[u8]) -> Result<Vec<Message>> {
+        if payload.len() < 8 {
+            return Ok(vec![build_error("tokenized bulk payload too short")]);
+        }
+        let (token_bytes, inner) = payload.split_at(8);
+        let token = u64::from_le_bytes(token_bytes.try_into().expect("8 bytes"));
+        self.run_bulk_insert(inner, Some(token))
+    }
+
+    fn run_bulk_insert(&mut self, payload: &[u8], token: Option<u64>) -> Result<Vec<Message>> {
         let db = match &self.session {
             Some(s) => s.database.clone(),
             None => return Ok(vec![build_error("not logged in")]),
@@ -815,15 +833,21 @@ impl Handler {
         // (e.g. zstd at a high table COMPRESSION_LEVEL) surfaces here.
         const SLOW_BULK_INSERT_REQUEST_WARN: Duration = Duration::from_secs(10);
         let started = Instant::now();
-        let outcome = self.engine.exec_bulk_insert_payload_as(
-            &db,
-            payload,
-            self.session
-                .as_ref()
-                .map(|s| s.bulk_import_mode)
-                .unwrap_or(false),
-            self.session.as_ref().map(|s| s.username.as_str()),
-        );
+        let bulk_import_mode = self
+            .session
+            .as_ref()
+            .map(|s| s.bulk_import_mode)
+            .unwrap_or(false);
+        let username = self.session.as_ref().map(|s| s.username.as_str());
+        let outcome = match token {
+            Some(token) => self
+                .engine
+                .exec_bulk_insert_payload_token(&db, token, payload, bulk_import_mode, username)
+                .map(|(rows, _replayed)| rows),
+            None => self
+                .engine
+                .exec_bulk_insert_payload_as(&db, payload, bulk_import_mode, username),
+        };
         let elapsed = started.elapsed();
         if elapsed >= SLOW_BULK_INSERT_REQUEST_WARN {
             tracing::warn!(
@@ -1710,6 +1734,7 @@ pub(crate) fn is_heavy_request(msg_type: u8) -> bool {
         msg_type,
         MSG_TYPE_QUERY
             | MSG_TYPE_BULK_INSERT_COLUMNAR
+            | MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN
             | MSG_TYPE_FLUSH
             | MSG_TYPE_EXECUTE
             | MSG_TYPE_BATCH_EXECUTE

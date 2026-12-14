@@ -1939,6 +1939,7 @@ impl BatchWriter {
         }
 
         let merged = Self::concat_flush_group_batches(frozen)?;
+        let merged = Self::sort_flush_batch_for_cluster_key(segment_mgr, &db, &table, merged)?;
         if all_tailed {
             return Self::flush_durable_memtable_group(
                 segment_mgr,
@@ -2021,6 +2022,44 @@ impl BatchWriter {
             "memtable group flushed to active segment as one row group"
         );
         Ok(())
+    }
+
+    /// Sort a merged flush group by the table's cluster key when the
+    /// concatenation broke the per-memtable sorted order (every INSERT batch
+    /// is already cluster-sorted). Sorted flush output keeps each row group's
+    /// zone maps tight, so cluster pruning stays effective as segments grow.
+    fn sort_flush_batch_for_cluster_key(
+        segment_mgr: &SegmentManager,
+        db: &str,
+        table: &str,
+        batch: Arc<RecordBatch>,
+    ) -> Result<Arc<RecordBatch>> {
+        if batch.num_rows() <= 1 {
+            return Ok(batch);
+        }
+        let cluster_key = segment_mgr.table_cluster_key(db, table);
+        if cluster_key.is_empty() {
+            return Ok(batch);
+        }
+        let mut key_indices = Vec::with_capacity(cluster_key.len());
+        for name in &cluster_key {
+            match batch.schema.index_of(name) {
+                Some(index) => key_indices.push(index),
+                // The registered key does not resolve against this batch's
+                // schema (rename in flight): keep the concatenation order
+                // rather than guessing a mapping.
+                None => return Ok(batch),
+            }
+        }
+        let inserter = crate::storage::index::sort_key::SortKeyInserter::new(
+            key_indices,
+            vec![false; cluster_key.len()],
+        );
+        if inserter.is_sorted(&batch) {
+            return Ok(batch);
+        }
+        let sorted = crate::storage::index::sort_key::sort_batch_by_key(&batch, &inserter)?;
+        Ok(Arc::new(sorted))
     }
 
     fn concat_flush_group_batches(
@@ -2273,6 +2312,9 @@ impl BatchWriter {
             std::fs::rename(&tmp_path, &final_path)?;
             let _ = remove_sidecar_meta(&tmp_path);
             segment_mgr.open_reader(&final_path)?;
+            // 这些行马上要从 memtable 可见域转成段可见域；清单读路径要求
+            // 段先入清单再放手 memtable，避免读出现空窗。
+            segment_mgr.shadow_add_sealed_path(table_dir, &final_path);
             crate::storage::segment_manager::SegmentManager::sleep_flush_transition_delay();
             Self::mark_flushed(locked.iter().map(|(mt, _)| mt));
             Ok::<(), TaibaiError>(())
@@ -2282,6 +2324,7 @@ impl BatchWriter {
             let _ = remove_sidecar_meta(&tmp_path);
             return Err(error);
         }
+        segment_mgr.shadow_sync_sealed(table_dir);
         if let Err(error) =
             crate::storage::core::durable_tail::finish_flush_batch(table_dir, guard.take_intents())
         {

@@ -630,6 +630,41 @@ impl Client {
         }
     }
 
+    /// Tokenized variant of [`Self::bulk_insert_columnar`]. The server
+    /// executes a token once and replays the stored row count for retries
+    /// that carry the same token and payload, so a lost reply can be
+    /// retried without duplicating rows. Reusing the token with a different
+    /// payload is a server-side error.
+    pub async fn bulk_insert_columnar_token(
+        &mut self,
+        token: u64,
+        payload: Bytes,
+    ) -> Result<u64> {
+        let mut framed = Vec::with_capacity(8 + payload.len());
+        framed.extend_from_slice(&token.to_le_bytes());
+        framed.extend_from_slice(&payload);
+        self.send(Message::new(
+            MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN,
+            Bytes::from(framed),
+        ))
+        .await?;
+        let resp = self.recv().await?;
+        match resp.msg_type {
+            MSG_TYPE_OK => {
+                if resp.payload.len() < 8 {
+                    return Err(TaibaiError::Protocol("OK payload too short".into()));
+                }
+                Ok(u64::from_le_bytes(resp.payload[..8].try_into().unwrap()))
+            }
+            MSG_TYPE_ERROR => Err(TaibaiError::Storage(
+                String::from_utf8_lossy(&resp.payload).to_string(),
+            )),
+            other => Err(TaibaiError::Protocol(format!(
+                "unexpected tokenized bulk insert response type: {other:#04X}"
+            ))),
+        }
+    }
+
     pub async fn flush(&mut self) -> Result<u64> {
         self.send(Message::empty(MSG_TYPE_FLUSH)).await?;
         let resp = self.recv().await?;

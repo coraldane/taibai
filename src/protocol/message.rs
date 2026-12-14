@@ -16,6 +16,13 @@ pub const MSG_TYPE_AUTH_OK: u8 = 0x0A;
 pub const MSG_TYPE_AUTH_FAIL: u8 = 0x0B;
 
 pub const MSG_TYPE_BULK_INSERT_COLUMNAR: u8 = 0x23;
+/// Tokenized columnar bulk insert (client -> server). Payload:
+/// `[u64 token][inner MSG_TYPE_BULK_INSERT_COLUMNAR payload]`. A retry that
+/// reuses the token with the identical payload answers the original row
+/// count without writing again; reusing a token with a different payload is
+/// an explicit error. The OK reply carries the row count like the plain
+/// message.
+pub const MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN: u8 = 0x2C;
 pub const MSG_TYPE_BINARY_QUERY_RESULT: u8 = 0x24;
 pub const MSG_TYPE_FLUSH: u8 = 0x25;
 pub const MSG_TYPE_RESULT_CHUNK: u8 = 0x26;

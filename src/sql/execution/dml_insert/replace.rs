@@ -39,17 +39,24 @@ pub(super) fn select_replace_checkpoint_memtables(
             continue;
         }
         // Surface a spill load error instead of treating it as no conflict.
-        let batch = mt.read_snapshot_arc().ok_or_else(|| {
-            TaibaiError::Storage(format!(
-                "cannot read memtable {} for REPLACE checkpoint",
-                mt.id()
-            ))
-        })?;
+        // Probe the PHYSICAL snapshot: the conflict index stores absolute
+        // positions, and masked (logically deleted) rows are filtered by the
+        // probe itself.
+        let batch = mt
+            .read_mutation_snapshot()
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                TaibaiError::Storage(format!(
+                    "cannot read memtable {} for REPLACE checkpoint",
+                    mt.id()
+                ))
+            })?;
         let conflicts = engine
             .memtable_manager()
             .replace_key_conflicts(mt, key_sets, &batch);
         if !conflicts.is_empty()
-            && (conflicts.len() as u64).saturating_mul(4) < batch.num_rows() as u64
+            && (conflicts.len() as u64).saturating_mul(4) < mt.live_row_count()
         {
             selected.insert(mt.id());
         }
@@ -139,7 +146,7 @@ pub(crate) fn delete_replace_conflicts_under_table_lock(
     let segment_paths = if fallback_key_sets.is_empty() {
         direct_rows.keys().map(PathBuf::from).collect::<Vec<_>>()
     } else {
-        SegmentManager::discover_segments(&table_dir)?
+        mgr.discover_visible_segments(&table_dir)?
     };
     // Direct index locations are trusted only after verifying the physical row
     // still carries a conflicting key: a stale or misaligned location must

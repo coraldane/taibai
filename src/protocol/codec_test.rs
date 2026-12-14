@@ -117,3 +117,52 @@ fn test_change_event_notifications_are_not_recompressed() {
         assert_eq!(decoded.payload, Bytes::from(inner));
     }
 }
+
+#[test]
+fn test_tokenized_bulk_payload_not_sniffed_as_zlib() {
+    // The frame starts with the little-endian token; a token whose low byte
+    // is 0x78 must not be mistaken for a zlib header.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&0x78u64.to_le_bytes());
+    payload.extend_from_slice(b"[u16 table_len][table][rows...]");
+    let header = MessageHeader {
+        msg_type: MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN,
+        payload_len: payload.len() as u32,
+    };
+    let mut buf = BytesMut::new();
+    buf.extend_from_slice(&header.encode());
+    buf.extend_from_slice(&payload);
+    let mut codec = MessageCodec::new(1024 * 1024);
+    let decoded = codec.decode(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded.msg_type, MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN);
+    assert_eq!(&decoded.payload[..], &payload[..]);
+}
+
+#[test]
+fn test_tokenized_bulk_is_not_recompressed() {
+    let mut codec = MessageCodec::new(1024 * 1024).with_compression(8);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&7u64.to_le_bytes());
+    payload.extend(std::iter::repeat_n(9u8, 4096));
+    let msg = Message::new(MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN, Bytes::from(payload.clone()));
+    let mut buf = BytesMut::new();
+    codec.encode(msg, &mut buf).unwrap();
+    assert_eq!(buf.len(), HEADER_SIZE + payload.len());
+    assert_eq!(&buf[HEADER_SIZE..HEADER_SIZE + 8], &7u64.to_le_bytes());
+}
+
+#[test]
+fn test_tokenized_bulk_uses_bulk_size_ceiling() {
+    let mut codec = MessageCodec::new(64).with_bulk_max_message_size(1024);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1u64.to_le_bytes());
+    payload.extend(std::iter::repeat_n(0u8, 512));
+    let header = MessageHeader {
+        msg_type: MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN,
+        payload_len: payload.len() as u32,
+    };
+    let mut buf = BytesMut::new();
+    buf.extend_from_slice(&header.encode());
+    buf.extend_from_slice(&payload);
+    assert!(codec.decode(&mut buf).unwrap().is_some());
+}

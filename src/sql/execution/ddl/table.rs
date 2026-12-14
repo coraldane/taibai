@@ -160,6 +160,11 @@ pub fn exec_create_table(
     engine
         .segment_mgr()
         .set_table_compression_level(db, name, *compression_level);
+    if let Some(meta) = catalog.get_table(name) {
+        engine
+            .segment_mgr()
+            .set_table_cluster_key(db, name, &meta.cluster_key);
+    }
 
     Ok(ExecResult::Ok { rows_affected: 0 })
 }
@@ -775,13 +780,19 @@ fn exec_rename_table(engine: &Engine, db: &str, name: &str, new_name: &str) -> R
     drop(catalogs);
 
     // The renamed table's storage state was removed with the old name; carry
-    // the compression-level override over to the new table's state.
-    let compression_level = catalog_before
-        .get_table(name)
-        .and_then(|meta| meta.compression_level);
+    // the compression-level override and cluster key over to the new table's
+    // state.
+    let old_meta = catalog_before.get_table(name);
+    let compression_level = old_meta.and_then(|meta| meta.compression_level);
+    let cluster_key = old_meta
+        .map(|meta| meta.cluster_key.clone())
+        .unwrap_or_default();
     engine
         .segment_mgr()
         .set_table_compression_level(db, new_name, compression_level);
+    engine
+        .segment_mgr()
+        .set_table_cluster_key(db, new_name, &cluster_key);
 
     engine
         .auto_increment_manager()
@@ -1352,10 +1363,8 @@ fn alter_column_catalog_only(
     let meta_dir = engine.data_dir().join("meta");
     catalog.save(&meta_dir)?;
 
-    if let [AlterOperation::SetCompressionLevel { level }] = operations {
-        engine
-            .segment_mgr()
-            .set_table_compression_level(db, name, *level);
+    if let Some(meta) = catalog.get_table(name) {
+        engine.segment_mgr().set_table_write_hints(db, name, meta);
     }
 
     Ok(ExecResult::Ok { rows_affected: 0 })

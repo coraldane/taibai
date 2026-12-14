@@ -432,11 +432,12 @@ fn oversized_row_group_fails_without_changing_inputs_or_leaking_runs() -> Result
     ));
     assert_eq!(SegmentManager::discover_segments(&dir)?, vec![input]);
     // segment_catalog is a persistent capture artifact, not a leaked merge run.
+    // Hidden markers (segment sequence high-water files) are not segments.
     assert_eq!(
         std::fs::read_dir(&dir)?
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| !name.starts_with("segment_catalog"))
+            .filter(|name| !name.starts_with("segment_catalog") && !name.starts_with('.'))
             .count(),
         1
     );

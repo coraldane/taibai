@@ -477,34 +477,5 @@ pub fn sort_batch_by_key(
     batch: &RecordBatch,
     inserter: &crate::storage::index::sort_key::SortKeyInserter,
 ) -> Result<RecordBatch> {
-    let num_rows = batch.num_rows();
-    if num_rows <= 1 {
-        return Ok(batch.clone());
-    }
-
-    // Sort lightweight row indices against the typed column buffers. The old
-    // implementation materialized every key as ScalarValue and then rebuilt
-    // all cells one by one, which dominated multi-value INSERT workloads.
-    let mut rows = (0..num_rows as u32).collect::<Vec<_>>();
-    rows.sort_by(|left, right| {
-        for (ki, &col_idx) in inserter.key_indices.iter().enumerate() {
-            let cmp = batch.columns[col_idx].compare_at(*left as usize, *right as usize);
-            let cmp = if inserter.desc.get(ki).copied().unwrap_or(false) {
-                cmp.reverse()
-            } else {
-                cmp
-            };
-            if cmp != std::cmp::Ordering::Equal {
-                return cmp;
-            }
-        }
-        std::cmp::Ordering::Equal
-    });
-
-    let columns = batch
-        .columns
-        .iter()
-        .map(|column| column.take(&rows))
-        .collect();
-    RecordBatch::try_new(batch.schema.clone(), columns)
+    crate::storage::index::sort_key::sort_batch_by_key(batch, inserter)
 }

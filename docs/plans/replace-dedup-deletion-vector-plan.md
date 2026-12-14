@@ -202,6 +202,98 @@
 | 变更后与逐行推算对账 | 一致 | 一致 | **多 1 行**（5 次里 2 次） | 一致（5 次） |
 | 重启后核对 | 未跑到 | 全部还在 | 未跑到 | 全部还在 |
 
+### 已完成：步 1 提交日志 + 表清单（影子 → 读/写/压缩决策 → 重启只重放）
+
+清单已覆盖读路径、写校验、压缩与查询规划的段枚举；打开 `TAIBAI_MANIFEST_READS=1` 后提交持久化，重启只重放不再 bootstrap 目录。默认关闭，`TAIBAI_MANIFEST_SHADOW=1` 只记影子、读仍走目录。
+
+- **模块**：新增 `src/storage/manifest/`（`types` / `log` / `reconcile` / `shadow`），并在 `storage/mod.rs` 注册。
+- **身份**：清单按段 ID 定址，不按路径。段头从创建那刻就写随机 ID（`encode_segment_header`），压缩换名、DDL 搬迁不改它，路径只是此刻的物理位置。
+- **记录**：`Commit { version, added, retired, deleted }` 一次提交的段变化原子可见；`Snapshot` 全量取代之前的记录。版本单调、更旧的 `Commit` 忽略（不复活已退役段）、`Snapshot` 无条件覆盖。
+- **日志**：`<表目录>/manifest/commit.log`，沿用删除向量日志的帧格式（`长度 u32 | CRC32 u32 | 载荷`）；撕裂尾截断，已发布记录坏 CRC 直接报错，检查点用临时文件 + fsync + 原子改名。
+- **影子记录（`shadow`）**：两个入口，都追加到同一条提交日志。
+  - `sync`：结构变化后按「当前已封存段身份」与清单求差，目录有清单无的记 `added`（连同该段此刻的物理行数与删除数）、清单有目录无的记 `retired`，一条提交覆盖一次变化。差异由目录反推，漏掉某个发布点的通知也能在下一次对账补齐。已接入四类发布点：运行时封存、压缩替换/退役、直接段写入、持久化尾段落盘。
+  - `record_deleted`：每条删除语句发布删除向量后，把变化段的最新删除数并入一条提交（只记已在清单里的已封存段，活动段跳过）。
+- **行数作参考、删除数可对账**：这个引擎会把低于阈值的已封存段重新打开继续追加（实测同段从 5 行涨到 9 行），行数不是不变量。新增段时打开段读一次真实行数/删除数为种子（常态只打开新封存的那几个，首次对账是重启后的一次性代价）；此后清单不再比行数。删除数只经删除向量发布变化，是可对齐的不变量，因此对账口径为「身份 + 路径 + 删除数」。
+- **删除数为什么不跟封存一起补**：删除是语句级的，两次封存之间可能夹着成百上千条 `DELETE`；等下次封存才记会让删除数长期落后。活动段上的删除不进清单，但活动段封存时 `sync` 用 footer 的当前删除数为种子，累积删除不丢。重启后本进程第一次 `sync` 会把全部已封存段的删除数校正一遍，补上崩溃窗口里非持久提交可能丢掉的尾。
+- **对账**：`reconcile_deleted` 比段集合、路径与删除数（不比行数），是 `manifest_reconcile` 的现用口径。被重新打开追加的活动段、正处封存中的段会短暂离开「已封存集合」但磁盘上仍在，对账把它们算作存在、不比删除数，只把磁盘上彻底没有的段报为丢失。
+- **长跑零漂移**：`tests/manifest_drift_test.rs` 关掉后台自动压缩，混跑 8 轮「插入→落盘→删除→更新→替换」并在每个检查点对账，再重启后继续删除/替换，全部零漂移（连跑多次稳定）。全流程 3 秒。
+- **测试**：22 个单测覆盖编解码往返、重放语义、撕裂尾、坏 CRC、检查点覆盖、影子求差与重启重放、删除数合并提交、对账忽略行数漂移但报删除数漂移、临时活动段不算丢失；`tests/manifest_shadow_test.rs` 用真实段验证封存、压缩替换、以及一次 `publish_deletes` 后删除数并入提交且对账一致。全库 985 个单测通过（4 个 ignored）。
+- **读路径翻转（`TAIBAI_MANIFEST_READS=1`，隐含影子记录）**：扫描快照的段列表改为「清单里的已封存段 ∪ 内存里的活动/封存中段」，存在性过滤、排序、去重后交给目录租约，读到一半的替换/删除仍靠租约保证文件不被删。目录发现仍保留为 bootstrap 来源：
+  - 每表首次扫描做一次全目录发现，有任一旧段（无段 ID）或段头读失败就为该表退回目录发现；此后任何提交失败、段头读失败也自动退回，读路径不会因清单不可用而报错或缺段。
+  - 两次封存/替换之间的两个发布窗口用显式提交关掉：封存线程在段离开活动集合前、持久化尾段改名后都在落盘前把该段记入清单（`add_sealed`），读路径不会看到「内存已放手、清单还没记」的缝。
+  - 压缩替换在旧段可被物理删除之前，用一条提交原子完成「加新段、退旧段」（`replace_sealed`），并发扫描只会看到替换前或替换后的完整状态。清单读路径下若遇到无法定址的旧段，`sync` 直接报错并退回目录，绝不把它当退役段漏掉。
+  - 回归：`tests/manifest_reads_test.rs` 跑插入→落盘→删除→更新→替换→再落盘→重启→继续删除，全表扫描与目录发现一致，并断言替换后清单读路径只剩新段。
+- **写入与压缩决策也走清单**：`SegmentManager::visible_segment_paths` 统一给出「清单已封存段 ∪ 内存活动/封存中段」，`discover_visible_segments` 在其可用时直接返回该集合、不可用时退回目录发现。接入三类决策：
+  - 写入校验：唯一约束/主键冲突回退扫描（`dml_insert/constraints`、`replace` 的冲突腿）、索引增量构建、DELETE/UPDATE/事务 DML 的段枚举，不再每语句扫一遍目录。
+  - 压缩与维护：维护快照的周期性对账源改为可见段集合，压缩规划消费的段列表因此与读路径同源。
+  - 查询规划/统计：点读资格判断、聚合元数据折叠、ANALYZE 统计用的段快照，同样按清单枚举。
+  - 段名分配仍扫目录：`max_segment_seq_by_scan` 必须看到所有已占用文件名（含已退役未删）才不会重名，这是分配语义不是可见性决策。
+  - 回归：`manifest_reads_test` 增加压缩（多段 + 删除向量后 `OPTIMIZE` 仍零漂移）与唯一约束（封存段、压缩后、重启后的重复键都被拒）两条用例。
+- **清单持久化，重启只重放**（步 1 收尾）：打开清单读路径后，每次提交在追加记录前落 `<表目录>/manifest/durable` 标记并 fsync，记录本身也 fsync；重启时 `replay_ready` 见到标记就直接信任重放结果（`trust_replayed`），不再扫描目录做 bootstrap。没有标记、日志损坏或读失败时退回目录 bootstrap，并用 `DIRECTORY_BOOTSTRAPS` 计数器可观测。回归：`tests/manifest_replay_test.rs` 断言重启后可见段完全来自重放，且 bootstrap 计数器在扫描前后都不增加。
+- **主键索引权威化，压缩/DDL 后不再全表重建**（步 1 收尾）：
+  - 段路径即索引位置的身份。新增持久化序号高水位 `<表目录>/.segment-seq.hwm[.<分区键>]`（按命名空间，分区键字节转义；超长加 FNV-1a 后缀），已删除段的序号永不再分配——否则陈旧索引条目会对着同名的另一世段通过活性检查。`next_segment_path` / `next_partition_segment_path` / `next_segment_path_by_scan` 先抬高水位再交出路径。
+  - 压缩退役输入段并递增内容纪元后，探测端的 `refresh_stale_unique_index_state` 只扫新段补条目；指向退役路径的旧条目由活性检查判死。自动压缩、日终压缩、`OPTIMIZE TABLE`（全表）与 `REPLACE` 冲突定位改走这条增量路径，不再调 `rebuild_table_location_indexes_two_phase`。
+  - TTL 物理删行同样不再重建：压缩/DDL 触发前先把位置索引追平到段尾，再追加 `RetiredPath`（记录 4）退役被删段的每个位置，探到即判死。追平时每行先写 `PlaceholderRetire`（记录 5）再写真实位置条目——写入时落下的"空路径占位条目"没有段可退役，必须由落盘后的真实位置取代，同键的其它真实位置（历史重复行）保持不变。
+  - 唯一索引位置查询遇到已退役段时过滤该组条目，而不是退回全表重建（段路径不复用后，「文件不存在」就是死条目）。
+  - 占位退役的次序语义：`PlaceholderRetire` 只抹掉此前写入的空路径占位；若同键在退役记录之后又追加了新占位（DELETE 后重插进 memtable），新占位必须让该键的退役标记失效，否则增量合并会把这个新占位一并吞掉，键短暂失去存在标记、允许重复。重放与内存两路都按「新占位覆盖旧退役」处理；单测 `placeholder_reinsert_after_retirement_survives_decode_and_replay` 钉住解码与流式合并两条路径。
+  - 回归：`tests/index_maintenance_test.rs` 用删除向量逼出真实重写，断言 `OPTIMIZE`、`REPLACE`、删除后重插、重启后校验全过程的全表重建计数不变，同时约束与扫描结果正确；TTL 用例（整段过期 + 存活段）断言整段物理删除后键立即可重插、存活键仍被拒、重启后同样成立且零重建；`seq_allocation_test` 断言删除段文件后重启也不会重发同一序号。
+  - 收尾验证：`cargo test` 全量 1389 通过、0 失败。
+
+### 已完成：步 4 之一 `INSERT OVERWRITE`（写路径）
+
+- **语义**：`INSERT OVERWRITE INTO t [列] VALUES ...` 与 `INSERT OVERWRITE INTO t [列] SELECT ...`（`Hive`/`Hive`-SQL 形状）。按源数据所覆盖的分区整体替换：被覆盖分区里的旧行全删、新行全插，未覆盖分区原样保留。整表无分区的表就是整表替换。空源数据是空操作。
+- **复用 REPLACE 的原子影像协议**：`src/sql/execution/dml_insert/overwrite.rs` 与 REPLACE 同一条流水线——取约束条带锁 → 先在不显形的内部事务里把新行写进 memtable（收集持久化水位）→ 被覆盖段的全删按**一条** `Provisional(watermark)` 语句发布（位图是「footer 现态 ∪ 删除向量」的完整终态）→ 新行落到 memtable 的逻辑掩码按视图坐标遮蔽 → 提交内部事务 → 释放锁后才能结算删除。读者在整条语句执行中要么看到全旧、要么看到全新。
+- **分区判定与 writer 同源**：被覆盖分区由 `partition_row_indices(table_meta, batch)` 按行算出，段侧用 `parse_partition_key(文件名)` 得分区键（普通段回退为 `""`，与写入端的分区桶一致）；分区的活跃 writer 缓冲行在读 `open_reader_cached` 时先落盘，不会漏行。
+- **删除位图**：每段构造全 1 位图，尾部多余位按 `row_count` 掩掉。读比较与计数都按 `row_count` 截断，带掩尾的全 1 位图是正确的。
+- **作用域限制**：分区表要求主键/唯一键**都包含分区列**，否则一个键可能跨分区冲突、覆盖无法保持分区语义，直接拒绝并给出列名。无键明细表不在此列。
+- **索引维护**：被整段删掉的段按路径退役（`retire_segment_paths`，O(#段)）；被覆盖到的 memtable 键按索引逐个 `remove_unique_index_keys`（空路径占位条目没有段可退役，只能按键删）；主键缓存失效；新键的存在条目**最后**发布，避免同键标记被自己刚发的新条目挤掉。任一步失败降级为整表索引快照失效，宁慢不错。
+- **事务限制**：显式事务内执行直接拒绝（该语句本身要原子替换一整个分区，不适合再包一层）。表被事务 pin 住时也拒绝，与自动提交 DML 的既有规则一致。
+- **入口**：`engine/core.rs` 新增 `exec_insert_overwrite_stmt`（VALUES）与 `exec_insert_overwrite_select_stmt`（SELECT 批转字面量行后走同一条路径）；权限沿用 DELETE 权限（覆盖含删除语义）。
+- **测试**：`tests/insert_overwrite_test.rs` 7 条——非分区整表替换、二次覆盖无残留、分区覆盖保留其它分区且旧主键可复用、`INSERT OVERWRITE ... SELECT`、主键不含分区列被拒且表为空、唯一键旧值解禁而新值仍被占、显式事务内被拒、空源为空操作。全绿；库单测 989 通过，约束/删除/可见性/索引/事务/更新各套件全绿。
+
+### 已完成：步 5 落盘排序 + 有界分层压缩
+
+- **落盘按排序键写**：每张表的 `CLUSTER BY` 列在 `TableSegmentState` 上登记（与 `COMPRESSION_LEVEL` 覆盖同生命周期：建表、改表、改名、启动播种、各写入入口都经 `set_table_write_hints` 一次设好）。memtable 冻结落盘时，把合并后的批按排序键做一次稳定排序再写段（`batch_writer::sort_flush_batch_for_cluster_key`）；已有序的批不动，键在批 schema 里解析不到时安全跳过。稳定排序保留「后写入的行遮蔽先写入的重复键」这一既有顺序语义。排序后每个 row group 的 zone map 收紧，`COUNT/MIN/MAX` 折叠和行组跳过都受益。
+- **有界压缩（验收 4）**：后台压缩不再整分区重写。`rewrite.rs::select_compaction_inputs` 给每个段分类：`MustRewrite`（带墓碑或整段 TTL 过期）、`Fragmented`（碎片多）、`MergeSmall`（偏小，且要有伴：同组有 `MustRewrite`/`Fragmented` 或至少两个小段）、`FullyDead`（只退役）、`Keep`。按（类别、删除行数降序、文件大小升序）取脏的先处理，单次上限 `BOUNDED_COMPACTION_MAX_SEGMENTS = 64` / `BOUNDED_COMPACTION_MAX_BYTES = 2 GiB`，选完再按路径序还原给输出。年分区上删几行只重写脏段。`OPTIMIZE TABLE` 仍按契约做整分区合并（排序输出），不走有界选择。
+- **整段死亡零解码退役（验收 5）**：两条路径都把 `deleted_row_count >= row_count` 的段从解码输入里剔除，只随替换提交原子退役（`replace_segments_with_tmp` 一条提交加新段、退全部输入）；只剩死段时走 `AllDropped` 直接退役。排序路径原先「单干净段跳过」与 `table_is_clustered` 门槛一并去掉，冷表 `OPTIMIZE` 也能退役死段。
+- **测试**：`compactor_test` 41 条全绿，其中改写/新增——`delete_cleanup_on_clustered_table_rewrites_dirty_segment_only`（只读 1 段、写 1 段、干净段原样保留）、`delete_cleanup_retires_fully_dead_segment_without_reading_it`、`delete_cleanup_with_only_fully_dead_segments_writes_nothing`、`optimize_retires_fully_dead_segment_without_decoding_it`；`batch_writer_test` 新增 `flush_sorts_unsorted_memtable_by_cluster_key` 与 `flush_without_cluster_key_preserves_insert_order`（14 条全绿）。原 `delete_cleanup_on_clustered_table_still_merges_full_partition` 钉住的是本轮特意去掉的整分区重写不变量，按验收 4 改写为「只重写脏段」。
+
+### 已完成：步 4 写入令牌（幂等重放）
+
+- **协议**：新增 `MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN = 0x2C`，载荷 `[u64 token LE][内层 0x23 载荷]`。编解码器把它和普通列式批量同列为 bulk：解码不做 zlib 嗅探（帧首字节是令牌，低字节撞 0x78 也不会被误当压缩头），编码不二次压缩，消息大小走 `max_bulk_message_size` 上限。短于 8 字节的帧直接回错误帧。
+- **服务端**：`handler::run_bulk_insert` 抽出公共尾巴（日志、慢请求 WARN、OK/ERROR 封装），普通与令牌两条入口共用；令牌路径解出 token 后调 `Engine::exec_bulk_insert_payload_token`。
+- **引擎**：`bulk_tokens::BulkTokenCache` 记 `(库, token) -> (载荷指纹, 行数)`，TTL 600 秒、上限 4096 条（超限逐出最旧）。相同令牌 + 相同载荷 → 直接返回上次行数，不重复写；相同令牌 + 不同载荷 → 显式协议错误（「already used with a different payload」），不会被静默当成重放。令牌请求由 `bulk_token_gate` 串行化，两个并发重试不会都观察到「新令牌」而各写一遍。
+- **客户端**：`Client::bulk_insert_columnar_token(token, payload)`；`pipeline_bulk_insert_columnar` 保持无令牌、不自动重试写入。
+- **测试**：缓存单测 4 条（重放、冲突、按库隔离、容量逐出）；编解码 3 条（令牌首字节 0x78 不被嗅探、不二次压缩、走 bulk 大小上限）；handler 1 条（重放同回行数、换载荷报错、短帧报错）；`tests/direct_bulk_multi_session_test.rs` 2 条（重试后 `COUNT(*)` 仍为首次行数；同令牌换载荷报错且表里只有首次数据）。全库单测 1002 通过（4 ignored）。
+
+### 已完成：步 6 之一 清单提交镜像（主备版本对账，影子阶段）
+
+- **事件**：新增 `ManifestCommit`（tag 9），载荷直接复用清单日志的记录编码（`manifest::log::encode_into` / `decode_from`），带 `db`、`table` 与整条 `ManifestRecord`。「版本 + 记录」一起走线：备机已经持有该版本时视为幂等重放，同版本不同内容按分叉硬错误处理。
+- **主库出口**：清单的四个提交点（`sync`、`record_deleted`、`add_sealed`、`replace_sealed`）在落盘并应用后各镜像一条事件。复制主库启动时注册清单出口（`manifest::shadow::set_replication_sink`），此后影子清单强制开启，且提交一律 fsync——备机按版本号对账的前提是主库不能丢掉已发出的提交。
+- **备机镜像**：`replication::manifest_mirror` 按 `(db, table)` 维护一份 `TableManifest`：只接受连号（收到 = 当前 + 1），更旧版本幂等忽略，同版本不同内容报「manifest conflict」，跳号报「manifest gap，需重新 bootstrap」。版本持久化在 `<data>/wal/replication_manifest_versions`（每提交 fsync + `atomic_replace`），备机重启后从已持久水位续号，不会把在途提交误判成断档。
+- **测试**：事件编解码往返并入 `event_codec_round_trips`；镜像单测覆盖连号、幂等重放、同版本冲突、重启后从磁盘续号、按表隔离；`tests/replication_test.rs::standby_manifest_versions_align_with_primary` 端到端断言「备机镜像版本 == 主库清单日志重放出的版本」。全库单测 1003 通过（4 ignored），复制相关集成测试全绿。
+- **这一片仍是影子**：结构数据继续走 R1 事件（`SegmentUpdate` / `SegmentsReplaced` / `SegmentsRemoved` / `DeleteFooterRewrite`），镜像只证明两端的提交序列一致；切换结构事件是步 6 的下一步。
+
+### 已完成：验收 1–3 实测（`examples/stage2_acceptance_bench.rs`，release）
+
+单机、临时数据目录、`cargo run --release --example stage2_acceptance_bench`，每项独立建表造数。
+
+- **验收 1：REPLACE 线性**。20 万行主键表逐股替换：1 行 63.1 ms（几乎全是单语句固定成本：锁 + 清单提交 fsync），1 万行 94.1 ms（9.3 µs/行），10 万行 799.6 ms（7.9 µs/行）。增量成本随批大小线性、约 8 µs/行；小批从不回退到整表重建。
+- **验收 2：主键表 vs 无键表全扫**。各 100 万行、同形状、`WHERE v % 7 = 0`（不可折叠，必须真解码）：主键表 32.979 ms，无键表 31.819 ms，比值 **1.036**，目标 ≤5% 达标。主键索引只作用于写入定位，扫描路径零额外开销。
+- **验收 3：100 万条未回收删除**。年分区表 `t_del` 两个分区各 100 万行，删掉 `day=20270101` 隔行 100 万条（118.0 ms），表上保留未回收删除：干净行组扫描 21.842 ms、脏分区扫描 21.527 ms（持平，删除向量按行组过滤，不放大读放大）；对照表 24.323 ms。`OPTIMIZE` 回收 100 万删除向量耗 231.6 ms，回收后同分区扫描降到 4.585 ms——删除成本只在回收时按量结算，不在每次读时支付。
+
+### 已完成：步 6 之二 清单提交对账（备机物理状态校验）
+
+- **提交断言 → 本机对账**：`manifest_mirror::apply_record` 在应用新提交时返回它断言的事实——新增段的稳定 ID 与镜像里的相对路径、每条删除数变化的目标值与镜像已知的段路径；旧版本幂等重放返回 `applied: false`、不带效果。备机 applier 在每条新提交后调 `standby::verify_manifest_effects`：本地已存在的段，段头 ID 必须等于提交里的 ID；删除数提交的目标值必须等于本地删除向量报出的删除行数（`open_reader_cached().deleted_row_count()`，即 footer ∪ 向量）。文件尚未送达（R1 段事件在流中居后）或镜像从未登记该段（bootstrap 播种）时跳过，不算失败。
+- **分歧的处理**：累计到 `standby::divergence_count()`、打 ERROR，并拒绝推进 applied seq——applier 按既有策略断开重连，不会把一次已证明不一致的提交带进崩溃恢复水位。
+- **为什么现在做**：影子阶段只证明「两端提交序列一致」；这一步把提交日志变成删除计数的权威来源，备机每收到一条提交都必须用本机物理状态认账，后续结构事件切换才有可依赖的对照面。
+- **测试**：镜像单测扩展为断言 effects（新增段 ID/路径、删除数变化携带镜像路径、重放无效果）；新增 `standby::tests::manifest_cross_check_flags_id_and_delete_count_divergence`（错 ID、错删除数报错；缺失文件与未知镜像路径跳过）；`tests/replication_test.rs` 两条端到端（DELETE / UPDATE / OPTIMIZE / DDL 全流程 + 版本对齐）全绿，证明正常流不产生误报。
+
+### 没开始
+
+- 步 4 剩余：memtable 逻辑掩码已覆盖 DELETE 与事务内 UPDATE，但 REPLACE 的 memtable 冲突仍是物理裁剪 + undo（位置会移动），需迁移到掩码；REPLACE 仍是表级宽锁，主键含分区列时分区的锁粒度还没切；批切片已按连续分区段落地（`slice_batch_fast`）。
+- 步 6 剩余：结构事件改为清单提交驱动（段字节搬运与 memtable 退休信息仍在 R1 事件里）；删除向量字节的交付（提交只带计数，位图仍走 `DeleteFooterRewrite`）；在线 bootstrap 与断档自动重建；验收 7 的 `kill -9` 窗口实测。
+
 ### 并发扫描下的逐行变更
 
 上面的基准是单线程顺序跑的，测不到「别的线程正在扫表时删行」。另写了一个程序 `examples/delete_race_stress.rs`（`cargo run --release --example delete_race_stress [行数] [轮数] [forced]`）：一个线程不停地扫同一张表，主线程每轮删一行、改一行、替换一行，每条语句返回之后立刻查这一行。50 万行的单段表，300 轮共 900 条单行语句。
@@ -222,7 +314,7 @@
 2. **重启后第一条写入语句卡 1.4–2.1 秒**（1000 万行的表）。主键索引是「排序基座 + 追加增量」的派生结构，导入 1000 万行后增量文件涨到 146 MB，第一次用到时整体解码。
 3. **导入时每条 INSERT 随表变大而变慢**：每 5000 行一条的 INSERT，表在 50 万行时 5 ms，到 1000 万行时 180–200 ms。另有周期性 1.3 秒左右的卡顿（落在 REPLACE / UPDATE / DELETE 的最大值上）。
 
-前三条的根因都在主键索引：它靠「落盘纪元 + 行数水位」判断自己旧没旧，旧了就在下一条写入语句里扫段尾补齐，压缩或 DDL 之后直接整表重建。这是步 3 的内容。
+前三条的根因都在主键索引：它靠「落盘纪元 + 行数水位」判断自己旧没旧，旧了就在下一条写入语句里扫段尾补齐。压缩/DDL/TTL 触发的整表重建已在本轮的步 1 收尾里全部去掉；第 2 条里 146 MB 增量文件首次整体解码的问题仍在，属于步 4 写路径的索引增量文件改造。
 
 ### 顺带查到、本步已经解决的两个问题
 
@@ -236,7 +328,7 @@
 
 ### 没开始
 
-- 步 1 里除段 ID、删除日志之外的部分：表清单（先与目录发现并存、影子对账、一致后切换）。
+- 步 1 的收尾：影子记录与对账已接到段发布点，删除数已并入提交，长跑对账零漂移；读、写入校验、压缩与查询规划的段枚举都已走清单可见集合，不可用时退回目录（见上）。还差——清单持久化后不再依赖启动时的目录 bootstrap，并以此去掉对目录权威的依赖（这一步与步 3 交汇）。
 - 步 3–6。
 
 ## 参考

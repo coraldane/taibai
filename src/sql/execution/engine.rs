@@ -86,6 +86,11 @@ pub struct Engine {
     pubsub_manager: Arc<crate::storage::core::pubsub::PubSubManager>,
     bulk_mode_sessions: AtomicUsize,
     bulk_dirty_tables: Mutex<HashSet<(String, String)>>,
+    /// Serializes tokenized bulk requests so racing retries of one token can
+    /// never both write; only retry traffic uses this path.
+    bulk_token_gate: Mutex<()>,
+    /// Idempotent-replay memory for tokenized bulk requests.
+    bulk_tokens: Mutex<bulk_tokens::BulkTokenCache>,
     in_flight_operations: AtomicUsize,
     auth_manager: Arc<AuthManager>,
     auto_increment_mgr: Arc<AutoIncrementManager>,
@@ -269,48 +274,91 @@ fn table_physical_health(
     health
 }
 
-fn rebuild_compacted_location_indexes(
+/// Catch every location index of the table up to the current segment tails
+/// before a compaction may drop segments. Flushed rows must have real
+/// segment locations recorded (superseding their INSERT-time placeholders)
+/// before their segments disappear; otherwise a TTL drop would leave the
+/// key occupied by a placeholder that no retired path can invalidate.
+pub(crate) fn refresh_location_indexes_before_compaction(
     index_manager: &IndexManager,
-    segment_mgr: &SegmentManager,
-    memtable_manager: &MemTableManager,
-    data_dir: &Path,
     db: &str,
     table: &str,
     table_meta: &crate::storage::catalog::schema::TableMeta,
 ) {
-    let schema = Schema::new(table_meta.columns.clone());
-    // Compaction frees segment path numbers the next writer may reuse; the
-    // (path, column, rows, deleted) sum-cache key cannot tell incarnations
-    // apart, so clear the table's entries up front.
-    crate::sql::execution::scan::aggregate_meta::invalidate_segment_sum_cache_under(
-        &data_dir.join(db).join(table),
+    let mut index_names = vec![
+        crate::storage::index::index_manager::PRIMARY_LOCATION_INDEX_NAME.to_string(),
+    ];
+    index_names.extend(
+        table_meta
+            .unique_indexes
+            .iter()
+            .map(|index| index.name.clone()),
     );
-    let result = super::dml_insert::rebuild_table_location_indexes_two_phase(
-        index_manager,
-        segment_mgr,
-        memtable_manager,
-        data_dir,
-        db,
-        table,
-        table_meta,
-        &schema,
-    );
-    match result {
-        Ok(()) => {}
-        Err(error) => {
+    for index_name in index_names {
+        if let Err(error) = index_manager.refresh_unique_index_state(db, table, &index_name) {
             tracing::warn!(
                 db,
                 table,
+                index = %index_name,
                 error = %error,
-                "auto-compact index auto-rebuild failed; falling back to snapshot invalidation"
+                "pre-compaction location index refresh failed"
             );
-            let index_names = table_meta
-                .unique_indexes
-                .iter()
-                .map(|index| index.name.clone())
-                .collect::<Vec<_>>();
-            index_manager.invalidate_table_unique_index_snapshots(db, table, &index_names);
         }
+    }
+}
+
+/// Post-compaction index maintenance. Compaction retires its input segments
+/// and bumps the memtable flush epoch, so the next probe refreshes the
+/// location indexes incrementally — only the new segments are scanned.
+/// The retired inputs are recorded in the index deltas immediately (not just
+/// left to fail an `exists()` liveness probe once the files are physically
+/// removed), which closes the window where a lease-held file would still
+/// answer unique probes and needs no rebuild even when TTL physically
+/// dropped rows.
+pub(crate) fn handle_compaction_index_impact(
+    index_manager: &IndexManager,
+    segment_mgr: &SegmentManager,
+    data_dir: &Path,
+    db: &str,
+    table: &str,
+    table_meta: &crate::storage::catalog::schema::TableMeta,
+    visible_before: &[PathBuf],
+) {
+    let table_dir = data_dir.join(db).join(table);
+    // Rewrites retire their inputs; drop the table's cached SUM metadata so
+    // the replacement's statistics are recomputed instead of being served
+    // under a retired path's key.
+    crate::sql::execution::scan::aggregate_meta::invalidate_segment_sum_cache_under(&table_dir);
+    let Ok(visible_after) = segment_mgr.discover_visible_segments(&table_dir) else {
+        // Discovery failure: probes still fall back to the exists() liveness
+        // check, so the index stays correct, merely without the early mark.
+        return;
+    };
+    let after: HashSet<&Path> = visible_after.iter().map(|path| path.as_path()).collect();
+    let retired: Vec<String> = visible_before
+        .iter()
+        .filter(|path| !after.contains(path.as_path()))
+        .map(|path| path.to_string_lossy().to_string())
+        .collect();
+    if retired.is_empty() {
+        return;
+    }
+    let mut index_names = vec![
+        crate::storage::index::index_manager::PRIMARY_LOCATION_INDEX_NAME.to_string(),
+    ];
+    index_names.extend(
+        table_meta
+            .unique_indexes
+            .iter()
+            .map(|index| index.name.clone()),
+    );
+    if let Err(error) = index_manager.retire_segment_paths(db, table, &index_names, &retired) {
+        tracing::warn!(
+            db,
+            table,
+            error = %error,
+            "failed to mark retired segment paths in the location indexes"
+        );
     }
 }
 
@@ -342,7 +390,6 @@ fn start_auto_compaction_thread(
     data_dir: PathBuf,
     catalogs: Arc<RwLock<HashMap<String, DatabaseCatalog>>>,
     index_manager: Arc<IndexManager>,
-    memtable_manager: Arc<MemTableManager>,
     config: AutoCompactConfig,
 ) -> Option<SupervisorHandle> {
     if !config.enabled && !config.fragmentation_enabled {
@@ -437,6 +484,13 @@ fn start_auto_compaction_thread(
                 target_row_group_rows,
                 collect_fragmentation,
             );
+            // Paths the compaction may retire: the snapshot's segments, taken
+            // before the snapshot moves into the compactor.
+            let visible_before: Vec<PathBuf> = maintenance_snapshot
+                .segments
+                .iter()
+                .map(|segment| segment.path.clone())
+                .collect();
             match health {
                 health if health.needs_delete_cleanup(&config) => {
                     // With a resident active segment, the no-seal cleanup
@@ -448,6 +502,12 @@ fn start_auto_compaction_thread(
                     // (the compactor's dirty-segment input selection);
                     // clean full-size segments are never rewritten.
                     let seal_active = !segment_mgr.active_partition_keys(&db, &table).is_empty();
+                    refresh_location_indexes_before_compaction(
+                        &index_manager,
+                        &db,
+                        &table,
+                        &table_meta,
+                    );
                     let compact_result = compactor.compact_table_for_auto_maintenance(
                         &db,
                         &table,
@@ -465,14 +525,14 @@ fn start_auto_compaction_thread(
                                 stats.rows_dropped_ttl,
                             );
                             if stats.rows_dropped > 0 || stats.segments_written > 0 {
-                                rebuild_compacted_location_indexes(
+                                handle_compaction_index_impact(
                                     &index_manager,
                                     &segment_mgr,
-                                    &memtable_manager,
                                     &data_dir,
                                     &db,
                                     &table,
                                     &table_meta,
+                                    &visible_before,
                                 );
                                 compacted += 1;
                                 tracing::info!(
@@ -506,6 +566,12 @@ fn start_auto_compaction_thread(
                             .get(&(db.clone(), table.clone()))
                             .is_none_or(|last| last.elapsed() >= config.fragmentation_cooldown) =>
                 {
+                    refresh_location_indexes_before_compaction(
+                        &index_manager,
+                        &db,
+                        &table,
+                        &table_meta,
+                    );
                     match compactor.compact_table_for_auto_maintenance(
                         &db,
                         &table,
@@ -521,16 +587,18 @@ fn start_auto_compaction_thread(
                                 &table,
                                 stats.rows_dropped_ttl,
                             );
-                            if stats.segments_written > 0 {
-                                rebuild_compacted_location_indexes(
+                            if stats.segments_written > 0 || stats.rows_dropped > 0 {
+                                handle_compaction_index_impact(
                                     &index_manager,
                                     &segment_mgr,
-                                    &memtable_manager,
                                     &data_dir,
                                     &db,
                                     &table,
                                     &table_meta,
+                                    &visible_before,
                                 );
+                            }
+                            if stats.segments_written > 0 {
                                 compacted += 1;
                                 fragmentation_last_run
                                     .lock()
@@ -602,6 +670,7 @@ fn start_auto_compaction_thread(
 }
 
 mod bulk;
+mod bulk_tokens;
 mod core;
 mod runtime;
 

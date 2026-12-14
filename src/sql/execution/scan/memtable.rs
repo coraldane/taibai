@@ -248,6 +248,22 @@ pub fn scan_memtables(
             memtable_mgr
                 .txn_mutations()
                 .and_then(|registry| registry.memtable_positions(spec.reader_txn_id, mt.id()))
+                .map(|positions| {
+                    if !mt.has_deleted_rows() {
+                        return positions;
+                    }
+                    // Registry positions are PHYSICAL, but the snapshot read
+                    // below is the mask-filtered view. Drop tombstones whose
+                    // rows are already logically deleted, then map the rest
+                    // into view coordinates.
+                    let deleted = mt.deleted_rows_snapshot();
+                    let kept: Vec<u32> = positions
+                        .iter()
+                        .copied()
+                        .filter(|position| !deleted.is_deleted(*position))
+                        .collect();
+                    std::sync::Arc::new(mt.visible_positions(&kept).into_iter().collect())
+                })
         } else {
             None
         };

@@ -41,6 +41,7 @@ impl IndexManager {
                 delta
                     .entry_count
                     .saturating_add(delta.tombstones.len() as u64)
+                    .saturating_add(delta.retired_paths.len() as u64)
             };
             if unique_index_delta_needs_compaction(delta_count, state.base.entry_count) {
                 self.dispatch_unique_index_compaction(&db, &table, &index_name, &state);
@@ -114,6 +115,8 @@ pub(super) struct UniqueIndexCompactionSnapshot {
     pub(super) delta_bytes: Vec<u8>,
     tombstones: HashSet<UniqueRowLocation>,
     removed_keys: HashSet<Vec<u8>>,
+    retired_paths: HashSet<String>,
+    placeholder_retired: HashSet<Vec<u8>>,
 }
 
 /// Single-flight background compaction of the delta back into the base
@@ -182,14 +185,21 @@ impl UniqueIndexCompactionJob {
         } else {
             Vec::new()
         };
-        let (tombstones, removed_keys) = {
+        let (tombstones, removed_keys, retired_paths, placeholder_retired) = {
             let delta = self.state.delta.read().unwrap();
-            (delta.tombstones.clone(), delta.removed_keys.clone())
+            (
+                delta.tombstones.clone(),
+                delta.removed_keys.clone(),
+                delta.retired_paths.clone(),
+                delta.placeholder_retired.clone(),
+            )
         };
         Ok(Some(UniqueIndexCompactionSnapshot {
             delta_bytes,
             tombstones,
             removed_keys,
+            retired_paths,
+            placeholder_retired,
         }))
     }
 
@@ -236,6 +246,8 @@ impl UniqueIndexCompactionJob {
             &snapshot.delta_bytes,
             snapshot.removed_keys.clone(),
             snapshot.tombstones.clone(),
+            snapshot.retired_paths.clone(),
+            snapshot.placeholder_retired.clone(),
         )?;
         // Embed the snapshot progress: the progress sidecar file may
         // advance during the merge and outranks this on restart.

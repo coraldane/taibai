@@ -183,7 +183,7 @@ pub(crate) fn visit_unique_index_entries_from(
     let started = std::time::Instant::now();
     let mut count = 0usize;
     if table_dir.exists() {
-        let segments = SegmentManager::discover_segments(table_dir)?;
+        let segments = segment_mgr.discover_visible_segments(table_dir)?;
         count += visit_unique_index_entries_in_segments(
             segment_mgr,
             &segments,

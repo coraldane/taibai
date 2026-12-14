@@ -616,6 +616,100 @@ async fn apply(
             engine.auth_manager().reload()?;
             applied.advance(seq, true)?;
         }
+        ReplicationEvent::ManifestCommit { db, table, record } => {
+            // Shadow phase (step 6): validate the commit sequence and, for a
+            // newly applied commit, cross-check the physical facts it asserts
+            // against this standby's own files (path -> segment id, per-segment
+            // delete counts). Structural bytes still arrive through the R1
+            // events; the commit log supplies the authoritative ordering the
+            // local state must agree with.
+            let effects = super::manifest_mirror::apply_record(
+                engine.data_dir(),
+                &db,
+                &table,
+                &record,
+            )?;
+            if effects.applied {
+                if let Err(error) = verify_manifest_effects(engine, &db, &table, &effects) {
+                    record_divergence();
+                    tracing::error!(
+                        seq,
+                        db = %db,
+                        table = %table,
+                        %error,
+                        "standby diverged from the primary manifest"
+                    );
+                    return Err(error);
+                }
+            }
+            applied.advance(seq, false)?;
+        }
+    }
+    Ok(())
+}
+
+/// Count of manifest cross-check failures since process start (tests assert on
+/// it; production only needs the loud error path).
+static DIVERGENCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn record_divergence() {
+    DIVERGENCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[doc(hidden)]
+pub fn divergence_count() -> u64 {
+    DIVERGENCES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Cross-check one applied manifest commit against the standby's own copy of
+/// the table. Only facts about files that already exist locally are checked:
+/// a segment the commit adds may not have been fetched yet (the R1
+/// SegmentUpdate that ships its bytes follows), and a delete change may target
+/// a segment seeded by bootstrap that this mirror never listed. Those are
+/// skipped, not failures; everything present must agree exactly.
+fn verify_manifest_effects(
+    engine: &crate::sql::execution::Engine,
+    db: &str,
+    table: &str,
+    effects: &super::manifest_mirror::CommitEffects,
+) -> Result<()> {
+    let table_dir = engine.data_dir().join(db).join(table);
+    for entry in &effects.added {
+        let path = table_dir.join(&entry.path);
+        if !path.exists() {
+            continue;
+        }
+        let local = crate::storage::manifest::shadow::read_segment_id(&path)?;
+        if !local.is_nil() && local != entry.id {
+            return Err(TaibaiError::Storage(format!(
+                "manifest divergence for {db}.{table}: commit adds segment {} at '{}', \
+                 but the local file carries segment id {local}",
+                entry.id,
+                entry.path.display()
+            )));
+        }
+    }
+    for change in &effects.deleted {
+        let Some(relative) = change.path.as_ref() else {
+            continue;
+        };
+        let path = table_dir.join(relative);
+        if !path.exists() {
+            continue;
+        }
+        let local = engine
+            .segment_mgr()
+            .open_reader_cached(&path)?
+            .deleted_row_count();
+        if local != change.deleted {
+            return Err(TaibaiError::Storage(format!(
+                "manifest divergence for {db}.{table}: commit says segment {} at '{}' has {} \
+                 deleted rows, the local deletion vector reports {local}",
+                change.id,
+                relative.display(),
+                change.deleted
+            )));
+        }
     }
     Ok(())
 }
@@ -772,4 +866,142 @@ fn put_str(buf: &mut Vec<u8>, value: &str) {
 #[allow(dead_code)]
 fn _assert_build_error_in_scope(_: fn(&str) -> Message) {
     let _ = build_error;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::types::DataType;
+    use crate::storage::manifest::SegmentEntry;
+    use crate::storage::segment::{SegmentReader, SegmentWriter};
+    use crate::types::batch::{ColumnDef, RecordBatch, Schema};
+    use crate::types::scalar::ScalarValue;
+
+    fn write_segment(path: &std::path::Path) {
+        let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
+        let mut batch = RecordBatch::new(schema.clone());
+        for value in [1i64, 2] {
+            batch
+                .column_mut(0)
+                .unwrap()
+                .push(&ScalarValue::Int64(Some(value)))
+                .unwrap();
+        }
+        let mut writer = SegmentWriter::create(path, schema, 8192, 3).unwrap();
+        writer.write_batch(&batch).unwrap();
+        writer.seal().unwrap();
+    }
+
+    fn entry(id: uuid::Uuid, path: &str) -> SegmentEntry {
+        SegmentEntry {
+            id,
+            path: std::path::PathBuf::from(path),
+            partition: String::new(),
+            rows: 2,
+            deleted: 0,
+        }
+    }
+
+    fn effects(
+        added: Vec<SegmentEntry>,
+        deleted: Vec<super::super::manifest_mirror::DeleteEffect>,
+    ) -> super::super::manifest_mirror::CommitEffects {
+        super::super::manifest_mirror::CommitEffects {
+            applied: true,
+            added,
+            deleted,
+        }
+    }
+
+    #[test]
+    fn manifest_cross_check_flags_id_and_delete_count_divergence() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::sql::execution::Engine::new(dir.path(), "main").unwrap();
+        let table_dir = dir.path().join("main").join("t_verify");
+        std::fs::create_dir_all(&table_dir).unwrap();
+        let path = table_dir.join("seg_00001.dat");
+        write_segment(&path);
+        let id = SegmentReader::open(&path).unwrap().segment_id();
+        assert!(!id.is_nil());
+
+        // Matching id and delete count pass.
+        verify_manifest_effects(
+            &engine,
+            "main",
+            "t_verify",
+            &effects(vec![entry(id, "seg_00001.dat")], Vec::new()),
+        )
+        .unwrap();
+        verify_manifest_effects(
+            &engine,
+            "main",
+            "t_verify",
+            &effects(
+                Vec::new(),
+                vec![super::super::manifest_mirror::DeleteEffect {
+                    id,
+                    deleted: 0,
+                    path: Some("seg_00001.dat".into()),
+                }],
+            ),
+        )
+        .unwrap();
+
+        // A commit claiming a different segment id for this path is divergence.
+        let error = verify_manifest_effects(
+            &engine,
+            "main",
+            "t_verify",
+            &effects(vec![entry(uuid::Uuid::new_v4(), "seg_00001.dat")], Vec::new()),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("segment id"),
+            "unexpected error: {error}"
+        );
+
+        // A commit delete count that the local deletion vector does not show
+        // is divergence too.
+        let error = verify_manifest_effects(
+            &engine,
+            "main",
+            "t_verify",
+            &effects(
+                Vec::new(),
+                vec![super::super::manifest_mirror::DeleteEffect {
+                    id,
+                    deleted: 1,
+                    path: Some("seg_00001.dat".into()),
+                }],
+            ),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("deleted rows"),
+            "unexpected error: {error}"
+        );
+
+        // A missing file or an unknown mirror path is skipped, not an error.
+        verify_manifest_effects(
+            &engine,
+            "main",
+            "t_verify",
+            &effects(vec![entry(uuid::Uuid::new_v4(), "seg_missing.dat")], Vec::new()),
+        )
+        .unwrap();
+        verify_manifest_effects(
+            &engine,
+            "main",
+            "t_verify",
+            &effects(
+                Vec::new(),
+                vec![super::super::manifest_mirror::DeleteEffect {
+                    id: uuid::Uuid::new_v4(),
+                    deleted: 9,
+                    path: None,
+                }],
+            ),
+        )
+        .unwrap();
+    }
 }

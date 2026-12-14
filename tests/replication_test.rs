@@ -428,3 +428,67 @@ async fn standby_converges_and_survives_restart() {
 
     let _ = primary.shutdown_tx.send(());
 }
+
+/// Step-6 shadow phase: every primary manifest commit is mirrored, and the
+/// standby's per-table manifest version converges to the primary's. The data
+/// path itself still runs through the R1 events; this pins the version
+/// alignment that a later switch of the structural stream will rely on.
+#[tokio::test(flavor = "multi_thread")]
+async fn standby_manifest_versions_align_with_primary() {
+    install_primary_role();
+    let primary_dir = TempDir::new().expect("primary dir");
+    let (primary, primary_engine) = start_primary(primary_dir.path()).await;
+    let standby_dir = TempDir::new().expect("standby dir");
+
+    {
+        let mut client = client(&primary.addr).await;
+        execute_ok(&mut client, "CREATE TABLE t_m (id INT32, v INT64)").await;
+        execute_ok(&mut client, "INSERT INTO t_m VALUES (1, 1), (2, 2), (3, 3)").await;
+        execute_ok(&mut client, "FLUSH").await;
+        execute_ok(&mut client, "DELETE FROM t_m WHERE id = 1").await;
+        execute_ok(&mut client, "FLUSH").await;
+    }
+
+    let primary_version = || {
+        let table_dir = primary_engine.data_dir().join("main").join("t_m");
+        let records = taibai::storage::manifest::log::read_all(&table_dir).unwrap_or_default();
+        taibai::storage::manifest::TableManifest::replay(&records).version()
+    };
+    assert!(
+        primary_version() > 0,
+        "primary must have recorded manifest commits"
+    );
+
+    let standby_engine =
+        Arc::new(Engine::new(std::path::Path::new(standby_dir.path()), "main").expect("standby"));
+    {
+        let mut bootstrap = taibai::net::session::Session::new("root".into(), "main".into());
+        standby_engine
+            .execute(&mut bootstrap, "CREATE TABLE t_m (id INT32, v INT64)")
+            .expect("bootstrap create");
+    }
+    standby_engine.set_read_only();
+    let applier = standby::spawn(
+        Arc::clone(&standby_engine),
+        StandbyConfig {
+            primary_addr: primary.addr.clone(),
+            user: "root".to_string(),
+            password: "taibai".to_string(),
+            database: "main".to_string(),
+        },
+    );
+
+    wait_for(
+        &standby_engine,
+        "mirrored manifest version catches up",
+        Duration::from_secs(30),
+        |_| {
+            taibai::storage::replication::mirrored_manifest_version("main", "t_m")
+                .is_some_and(|version| version == primary_version())
+        },
+    )
+    .await;
+
+    let _ = primary.shutdown_tx.send(());
+    applier.stop();
+}

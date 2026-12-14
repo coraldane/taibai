@@ -26,20 +26,35 @@ pub(super) struct ReplayedDelta {
     /// plus every removed-key record seen during replay.
     pub(super) removed_keys: HashSet<Vec<u8>>,
     pub(super) tombstones: HashSet<UniqueRowLocation>,
+    /// Normalized segment paths retired by compaction/TTL, snapshot plus
+    /// records.
+    pub(super) retired_paths: HashSet<String>,
+    /// Keys whose empty-path placeholder was superseded by a materialized
+    /// segment location (snapshot set plus retirement records).
+    pub(super) placeholder_retired: HashSet<Vec<u8>>,
 }
 
 pub(super) fn replay_unique_index_delta(
     delta_bytes: &[u8],
     removed_keys: HashSet<Vec<u8>>,
     tombstones: HashSet<UniqueRowLocation>,
+    retired_paths: HashSet<String>,
+    placeholder_retired: HashSet<Vec<u8>>,
 ) -> Result<ReplayedDelta> {
     let mut additions: HashMap<Vec<u8>, Vec<UniqueRowLocation>> = HashMap::new();
     let mut removed_keys = removed_keys;
     let mut tombstones = tombstones;
+    let mut retired_paths = retired_paths;
+    let mut placeholder_retired = placeholder_retired;
     if !delta_bytes.is_empty() {
         for record in decode_unique_index_delta(delta_bytes)?.records {
             match record {
                 UniqueIndexDeltaRecord::Entry(addition) => {
+                    // A placeholder added after its retirement supersedes the
+                    // mark, mirroring the in-memory mutation order.
+                    if addition.entry.location.segment_path.is_empty() {
+                        placeholder_retired.remove(&addition.encoded_key);
+                    }
                     additions
                         .entry(addition.encoded_key)
                         .or_default()
@@ -52,6 +67,20 @@ pub(super) fn replay_unique_index_delta(
                     additions.remove(&encoded);
                     removed_keys.insert(encoded);
                 }
+                UniqueIndexDeltaRecord::RetiredPath(path) => {
+                    retired_paths.insert(normalize_unique_segment_path(&path));
+                }
+                UniqueIndexDeltaRecord::PlaceholderRetire(encoded) => {
+                    // Only the key's empty-path placeholder dies; real
+                    // locations (duplicate rows, older flushes) survive.
+                    if let Some(locations) = additions.get_mut(&encoded) {
+                        locations.retain(|location| !location.segment_path.is_empty());
+                        if locations.is_empty() {
+                            additions.remove(&encoded);
+                        }
+                    }
+                    placeholder_retired.insert(encoded);
+                }
             }
         }
     }
@@ -59,6 +88,8 @@ pub(super) fn replay_unique_index_delta(
         additions,
         removed_keys,
         tombstones,
+        retired_paths,
+        placeholder_retired,
     })
 }
 
@@ -78,6 +109,8 @@ pub(super) fn stream_merge_unique_index_base<W: Write>(
         additions,
         removed_keys,
         tombstones,
+        retired_paths,
+        placeholder_retired,
     } = replayed;
     // One index build for the whole merge: emit() probes tombstones once per
     // candidate entry, which used to be a linear scan per entry.
@@ -87,20 +120,30 @@ pub(super) fn stream_merge_unique_index_base<W: Write>(
     let mut delta_pos = 0usize;
     let mut placeholder_seen: HashSet<Vec<u8>> = HashSet::new();
 
-    // Emit one location unless a tombstone kills it or a placeholder for the
-    // key was already written (placeholders collapse to one per key).
+    // Emit one location unless a tombstone kills it, its segment was retired,
+    // or a placeholder for the key was already written (placeholders collapse
+    // to one per key). Base placeholders of keys whose placeholder was
+    // retired by a refresh are dropped: their rows now live in segments.
+    #[allow(clippy::too_many_arguments)]
     fn emit<W: Write>(
         writer: &mut UniqueIndexBaseWriter<W>,
         key: &[u8],
         location: &UniqueRowLocation,
         tombstones: &UniqueTombstoneIndex,
+        retired_paths: &HashSet<String>,
+        placeholder_retired: &HashSet<Vec<u8>>,
         placeholder_seen: &mut HashSet<Vec<u8>>,
     ) -> Result<()> {
         if tombstones.contains(location) {
             return Ok(());
         }
-        if location.segment_path.is_empty() && !placeholder_seen.insert(key.to_vec()) {
+        if is_retired_path(retired_paths, &location.segment_path) {
             return Ok(());
+        }
+        if location.segment_path.is_empty() {
+            if placeholder_retired.contains(key) || !placeholder_seen.insert(key.to_vec()) {
+                return Ok(());
+            }
         }
         writer.push_entry(key, location)
     }
@@ -121,6 +164,8 @@ pub(super) fn stream_merge_unique_index_base<W: Write>(
                         delta_key,
                         location,
                         &tombstone_index,
+                        &retired_paths,
+                        &placeholder_retired,
                         &mut placeholder_seen,
                     )?;
                 }
@@ -138,6 +183,8 @@ pub(super) fn stream_merge_unique_index_base<W: Write>(
                             key,
                             location,
                             &tombstone_index,
+                            &retired_paths,
+                            &placeholder_retired,
                             &mut placeholder_seen,
                         )?;
                     }
@@ -150,6 +197,8 @@ pub(super) fn stream_merge_unique_index_base<W: Write>(
                 key,
                 &block.locations[entry_idx],
                 &tombstone_index,
+                &retired_paths,
+                &placeholder_retired,
                 &mut placeholder_seen,
             )?;
             if delta_key_is_current {
@@ -159,6 +208,8 @@ pub(super) fn stream_merge_unique_index_base<W: Write>(
                         key,
                         location,
                         &tombstone_index,
+                        &retired_paths,
+                        &placeholder_retired,
                         &mut placeholder_seen,
                     )?;
                 }
@@ -175,6 +226,8 @@ pub(super) fn stream_merge_unique_index_base<W: Write>(
                 delta_key,
                 location,
                 &tombstone_index,
+                &retired_paths,
+                &placeholder_retired,
                 &mut placeholder_seen,
             )?;
         }
@@ -221,6 +274,7 @@ pub(super) fn unique_index_state_contains_any_key(
         if let Some(locations) = delta.key_locations.get(encoded.as_slice()) {
             for location in locations {
                 if !tombstone_index.contains(location)
+                    && !is_retired_path(&delta.retired_paths, &location.segment_path)
                     && unique_index_entry_location_is_live(segment_mgr, location)?
                 {
                     return Ok(true);
@@ -234,6 +288,7 @@ pub(super) fn unique_index_state_contains_any_key(
         }
         for location in state.base.find_locations(encoded)? {
             if !tombstone_index.contains(&location)
+                && !is_retired_path(&delta.retired_paths, &location.segment_path)
                 && unique_index_entry_location_is_live(segment_mgr, &location)?
             {
                 return Ok(true);
@@ -253,6 +308,7 @@ pub(super) fn unique_index_state_contains_key(
     if let Some(locations) = delta.key_locations.get(encoded_key) {
         for location in locations {
             if !tombstone_index.contains(location)
+                && !is_retired_path(&delta.retired_paths, &location.segment_path)
                 && unique_index_entry_location_is_live(segment_mgr, location)?
             {
                 return Ok(true);
@@ -264,6 +320,7 @@ pub(super) fn unique_index_state_contains_key(
     }
     for location in state.base.find_locations(encoded_key)? {
         if !tombstone_index.contains(&location)
+            && !is_retired_path(&delta.retired_paths, &location.segment_path)
             && unique_index_entry_location_is_live(segment_mgr, &location)?
         {
             return Ok(true);
@@ -347,6 +404,19 @@ impl UniqueTombstoneIndex {
 
 pub(super) fn normalize_unique_segment_path(path: &str) -> String {
     path.replace('\\', "/")
+}
+
+/// True when `path` names a segment retired by compaction/TTL. `retired` is
+/// stored normalized; the fast path avoids allocating for already-normalized
+/// location paths.
+pub(super) fn is_retired_path(retired: &HashSet<String>, path: &str) -> bool {
+    if retired.is_empty() || path.is_empty() {
+        return false;
+    }
+    if retired.contains(path) {
+        return true;
+    }
+    path.contains('\\') && retired.contains(&normalize_unique_segment_path(path))
 }
 
 pub(super) fn unique_segment_file_name(path: &str) -> Option<String> {

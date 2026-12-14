@@ -920,6 +920,23 @@ pub fn exec_optimize_table(
         engine.data_dir().to_path_buf(),
     );
 
+    // Location indexes must know the real segment locations of every
+    // flushed row before this rewrite retires its inputs.
+    crate::sql::execution::engine::refresh_location_indexes_before_compaction(
+        engine.index_manager(),
+        db,
+        table,
+        &table_meta,
+    );
+
+    // Segments visible before the rewrite; whatever disappears from the
+    // visible set is retired and gets marked dead in the location indexes.
+    let table_dir = engine.data_dir().join(db).join(table);
+    let visible_before = engine
+        .segment_mgr()
+        .discover_visible_segments(&table_dir)
+        .unwrap_or_default();
+
     let result = if let Some(partition) = partition {
         compactor.optimize_partition(db, table, &table_meta, partition)
     } else {
@@ -946,52 +963,19 @@ pub fn exec_optimize_table(
         }
     }
 
-    // Full-table maintenance preserves eager index rebuilding. A partition
-    // operation refreshes on demand so its finishing phase does not take the
-    // table gate for a scan of every historical partition.
-    if (stats.segments_written > 0 || stats.rows_dropped > 0) && partition.is_some() {
-        // Partition maintenance must not rebuild every index over all historical
-        // partitions under the table gate. Epoch validation already rejects old
-        // locations; invalidate the key cache and refresh snapshots on demand.
-        engine
-            .index_manager()
-            .invalidate_primary_key_cache(db, table);
-        let names = table_meta
-            .unique_indexes
-            .iter()
-            .map(|i| i.name.clone())
-            .collect::<Vec<_>>();
-        engine
-            .index_manager()
-            .invalidate_table_unique_index_snapshots(db, table, &names);
-    } else if stats.segments_written > 0 || stats.rows_dropped > 0 {
-        let schema = Schema::new(table_meta.columns.clone());
-        let rebuilt = crate::sql::execution::dml_insert::rebuild_table_location_indexes_two_phase(
+    // Compaction retires its inputs and marks them dead in the location
+    // indexes (primary-key plus unique), so probes refresh incrementally from
+    // the new segments only; no table-wide rebuild, TTL included.
+    if stats.segments_written > 0 || stats.rows_dropped > 0 {
+        crate::sql::execution::engine::handle_compaction_index_impact(
             engine.index_manager(),
             engine.segment_mgr(),
-            engine.memtable_manager(),
             engine.data_dir(),
             db,
             table,
             &table_meta,
-            &schema,
+            &visible_before,
         );
-        if let Err(error) = rebuilt {
-            tracing::warn!(
-                db,
-                table,
-                error = %error,
-                "OPTIMIZE TABLE index auto-rebuild failed; falling back to snapshot invalidation"
-            );
-            let unique_index_names = table_meta
-                .unique_indexes
-                .iter()
-                .map(|index| index.name.clone())
-                .collect::<Vec<_>>();
-            engine
-                .index_manager()
-                .invalidate_table_unique_index_snapshots(db, table, &unique_index_names);
-        }
     }
 
     result?;
@@ -1038,7 +1022,10 @@ pub fn exec_analyze_table(engine: &Engine, db: &str, table: &str) -> Result<Exec
             if !table_dir.exists() {
                 return Ok(None);
             }
-            crate::storage::segment::snapshot::snapshot_segments(&table_dir).map(Some)
+            engine
+                .segment_mgr()
+                .snapshot_visible_segments(&table_dir)
+                .map(Some)
         })?;
     let _lease = snapshot.as_ref();
     let paths = snapshot

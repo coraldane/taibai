@@ -317,3 +317,114 @@ fn delete_visibility_mixed_memtable_and_segment() {
 
     engine.segment_mgr().shutdown();
 }
+
+fn rows_affected(result: ExecResult) -> u64 {
+    match result {
+        ExecResult::Ok { rows_affected } => rows_affected,
+        other => panic!("expected ok, got {:?}", other),
+    }
+}
+
+#[test]
+fn masked_memtable_rows_see_update_insert_and_second_delete() {
+    let (_temp_dir, engine, mut session) = create_engine();
+    create_repro_table(&engine, &mut session);
+    insert_rows(&engine, &mut session, KEY_A, 200);
+    insert_rows(&engine, &mut session, KEY_B, 200);
+
+    delete_key(&engine, &mut session, KEY_A);
+    assert_groups("after delete", &engine, &mut session, &[(KEY_B, 200)]);
+
+    // UPDATE walks the mask-filtered view: the masked rows must neither be
+    // updated nor counted as affected.
+    let affected = rows_affected(
+        engine
+            .execute(
+                &mut session,
+                &format!(
+                    "UPDATE t_repro SET trade_volume = 5 WHERE deal_date = {} AND security_id = '{}'",
+                    DEAL_DATE, KEY_B
+                ),
+            )
+            .expect("update survivor"),
+    );
+    assert_eq!(affected, 200);
+    let affected = rows_affected(
+        engine
+            .execute(
+                &mut session,
+                &format!(
+                    "UPDATE t_repro SET trade_volume = 5 WHERE deal_date = {} AND security_id = '{}'",
+                    DEAL_DATE, KEY_A
+                ),
+            )
+            .expect("update masked key"),
+    );
+    assert_eq!(affected, 0);
+    assert_groups("after updates", &engine, &mut session, &[(KEY_B, 200)]);
+
+    // New inserts append after the masked prefix; a second DELETE must only
+    // remove the new rows and leave the survivors intact.
+    insert_rows_offset(&engine, &mut session, KEY_A, 50, 300);
+    assert_groups(
+        "after reinsert",
+        &engine,
+        &mut session,
+        &[(KEY_A, 50), (KEY_B, 200)],
+    );
+    delete_key(&engine, &mut session, KEY_A);
+    assert_groups("after second delete", &engine, &mut session, &[(KEY_B, 200)]);
+
+    engine.segment_mgr().shutdown();
+}
+
+fn remaining_ids(engine: &Engine, session: &mut Session) -> Vec<i64> {
+    let mut ids: Vec<i64> = collect_rows(
+        engine
+            .execute(session, "SELECT id FROM t_txn")
+            .expect("select"),
+    )
+    .into_iter()
+    .map(|row| match &row[0] {
+        ScalarValue::Int64(Some(value)) => *value,
+        ScalarValue::Int32(Some(value)) => i64::from(*value),
+        other => panic!("unexpected id {other:?}"),
+    })
+    .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn deferred_transaction_delete_composes_with_committed_mask() {
+    let (_temp_dir, engine, mut session) = create_engine();
+    engine
+        .execute(
+            &mut session,
+            "CREATE TABLE t_txn (id INT, value INT)",
+        )
+        .expect("create table");
+    engine
+        .execute(
+            &mut session,
+            "INSERT INTO t_txn VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+        )
+        .expect("insert");
+
+    engine
+        .execute(&mut session, "DELETE FROM t_txn WHERE id = 1")
+        .expect("auto-commit delete");
+    assert_eq!(remaining_ids(&engine, &mut session), vec![2, 3, 4]);
+
+    engine.execute(&mut session, "BEGIN").expect("begin");
+    engine
+        .execute(&mut session, "DELETE FROM t_txn WHERE id = 3")
+        .expect("deferred delete");
+    // The transaction's own readers already hide the deferred rows, and the
+    // earlier auto-commit mask stays effective.
+    assert_eq!(remaining_ids(&engine, &mut session), vec![2, 4]);
+    engine.execute(&mut session, "COMMIT").expect("commit");
+    assert_eq!(remaining_ids(&engine, &mut session), vec![2, 4]);
+
+    engine.segment_mgr().shutdown();
+}
