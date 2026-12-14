@@ -54,6 +54,16 @@ pub fn exec_replace(
         materialize_insert_values(engine, db, table, columns, values, timezone_offset_hours)?;
     let constraints = replace_constraint_indices(&materialized.table_meta, &materialized.schema)?;
     let key_sets = replace_key_sets(&materialized.batch, &constraints);
+    // When every conflict key includes the partition column, conflicts can
+    // only live in the partitions these rows land in: take those partition
+    // locks instead of the table-wide gate (the granularity DELETE/UPDATE
+    // already use for partition-targeted statements).
+    let partition_scope = replace_partition_scope(
+        &materialized.table_meta,
+        &materialized.schema,
+        &constraints,
+        &materialized.batch,
+    );
     let (survivors, replaced_inside_batch) =
         collapse_replace_batch(&materialized.batch, &constraints)?;
     let affected_insert_rows = materialized.batch.num_rows() as u64;
@@ -97,23 +107,39 @@ pub fn exec_replace(
             .get_flushable_by_table(db, table)
             .into_iter()
             .filter(|mt| mt.row_count() >= super::replace::REPLACE_CHECKPOINT_MIN_ROWS)
+            // Under a partition-scoped lock only those partitions' memtables
+            // are guaranteed quiescent; a conflicting key outside the scope
+            // is impossible (every conflict key includes the partition
+            // column), so restricting the flush to the scope is safe.
+            .filter(|mt| {
+                partition_scope.as_ref().map_or(true, |scope| {
+                    scope.iter().any(|key| key == mt.partition_key())
+                })
+            })
             .collect::<Vec<_>>()
     };
     if !checkpoint_candidates.is_empty() {
         profile.phase("checkpoint_wait");
-        let selected = engine
-            .segment_mgr()
-            .with_table_mutation_lock(db, table, || {
-                profile.phase("checkpoint_probe");
-                crate::sql::execution::txn_dml::refuse_auto_commit_dml_while_pinned(
-                    engine, db, table,
-                )?;
-                super::replace::select_replace_checkpoint_memtables(
-                    engine,
-                    &checkpoint_candidates,
-                    &key_sets,
-                )
-            })?;
+        let probe = || {
+            profile.phase("checkpoint_probe");
+            crate::sql::execution::txn_dml::refuse_auto_commit_dml_while_pinned(engine, db, table)?;
+            super::replace::select_replace_checkpoint_memtables(
+                engine,
+                &checkpoint_candidates,
+                &key_sets,
+            )
+        };
+        let selected = match partition_scope.as_deref() {
+            Some(partitions) => {
+                let refs = partitions.iter().map(String::as_str).collect::<Vec<_>>();
+                engine
+                    .segment_mgr()
+                    .with_partition_set_mutation_lock(db, table, &refs, probe)?
+            }
+            None => engine
+                .segment_mgr()
+                .with_table_mutation_lock(db, table, probe)?,
+        };
         profile.phase("checkpoint_flush");
         engine
             .batch_writer()
@@ -142,224 +168,227 @@ pub fn exec_replace(
     )?;
 
     profile.phase("table_wait");
-    let (deleted, undo, pending_commits) =
-        engine
-            .segment_mgr()
-            .with_table_mutation_lock(db, table, || {
-                profile.table_acquired();
-                // In-lock re-check (the check at the fn top races a
-                // transaction registering its pin under this same lock):
-                // REPLACE shifts memtable positions, which would make that
-                // transaction's COMMIT delete the wrong rows.
-                crate::sql::execution::txn_dml::refuse_auto_commit_dml_while_pinned(engine, db, table)?;
-                let conflict_locations = ensure_replace_location_indexes(
+    let replace_body = || {
+        profile.table_acquired();
+        // In-lock re-check (the check at the fn top races a
+        // transaction registering its pin under this same lock):
+        // REPLACE shifts memtable positions, which would make that
+        // transaction's COMMIT delete the wrong rows.
+        crate::sql::execution::txn_dml::refuse_auto_commit_dml_while_pinned(engine, db, table)?;
+        let conflict_locations = ensure_replace_location_indexes(
+            engine,
+            db,
+            table,
+            &materialized.table_meta,
+            &location_schema,
+            &key_sets,
+        )?;
+        profile.phase("memtable_plan");
+        let memtable_plans = crate::sql::execution::dml_delete::plan_replace_memtable_conflicts(
+            engine, db, table, &key_sets,
+        )?;
+
+        // Stage the replacement rows FIRST, into the private
+        // transaction (invisible until commit; nothing durable is
+        // rewritten yet), and collect the durability watermark in the
+        // same step through the shared staging entry — the watermark
+        // is only meaningful after the staging writes created the
+        // transaction's memtables. The delete legs below then rewrite
+        // segment footers under the DEFERRED journal lifecycle,
+        // journaling this staging's watermark, so a crash between a
+        // footer's tombstone fsync and the commit rolls the old rows
+        // back at startup instead of deleting them with no
+        // replacement — the same window UPDATE's stage-first order
+        // closes. (The reverse order — tombstones first, durable
+        // insert second — leaves a crash window of "new row visible
+        // while the old row still exists", which recovery cannot
+        // arbitrate; the staged-then-commit protocol keeps every
+        // crash outcome atomic.)
+        profile.phase("stage_images");
+        let staged_images = match crate::sql::execution::dml_staging::stage_image_transaction(
+            engine,
+            db,
+            table,
+            internal_txn_id,
+            |txn_id| {
+                exec_materialized_insert_batch(
                     engine,
                     db,
                     table,
                     &materialized.table_meta,
-                    &location_schema,
-                    &key_sets,
-                )?;
-                profile.phase("memtable_plan");
-                let memtable_plans = crate::sql::execution::dml_delete::plan_replace_memtable_conflicts(
-                    engine, db, table, &key_sets,
-                )?;
-
-                // Stage the replacement rows FIRST, into the private
-                // transaction (invisible until commit; nothing durable is
-                // rewritten yet), and collect the durability watermark in the
-                // same step through the shared staging entry — the watermark
-                // is only meaningful after the staging writes created the
-                // transaction's memtables. The delete legs below then rewrite
-                // segment footers under the DEFERRED journal lifecycle,
-                // journaling this staging's watermark, so a crash between a
-                // footer's tombstone fsync and the commit rolls the old rows
-                // back at startup instead of deleting them with no
-                // replacement — the same window UPDATE's stage-first order
-                // closes. (The reverse order — tombstones first, durable
-                // insert second — leaves a crash window of "new row visible
-                // while the old row still exists", which recovery cannot
-                // arbitrate; the staged-then-commit protocol keeps every
-                // crash outcome atomic.)
-                profile.phase("stage_images");
-                let staged_images = match crate::sql::execution::dml_staging::stage_image_transaction(
-                    engine,
-                    db,
-                    table,
-                    internal_txn_id,
-                    |txn_id| {
-                        exec_materialized_insert_batch(
-                            engine,
-                            db,
-                            table,
-                            &materialized.table_meta,
-                            materialized.schema,
-                            survivors,
-                            txn_id,
-                            false,
-                            false,
-                            false,
-                            true,
-                            materialized.missing_auto_inc,
-                            false,
-                            false,
-                        )
-                        .map(|_| ())
-                    },
-                ) {
-                    Ok(staged) => staged,
-                    Err((txn_id, error)) => {
-                        // Nothing else was mutated yet: discard the invisible
-                        // staged rows and fail. Best-effort cleanup — the
-                        // original error wins.
-                        if let Err(rollback_error) = engine.batch_writer().rollback_txn(txn_id) {
-                            tracing::warn!(
-                                db,
-                                table,
-                                txn_id,
-                                error = %rollback_error,
-                                "REPLACE staged-insert rollback failed; staged rows may linger invisibly"
-                            );
-                        }
-                        let _ = engine.txn_mutations().remove(txn_id);
-                        return Err(error);
-                    }
-                };
-                // Durability watermark for the deferred footer journals: the
-                // staged rows live in the private transaction's memtables;
-                // once their tails are durable, recovery keeps the
-                // tombstones (roll forward), otherwise it restores the
-                // pre-statement footers (roll back).
-                let image_checks = staged_images.watermark;
-
-                profile.phase("segment_delete");
-                let mut undo = match super::replace::delete_replace_conflicts_under_table_lock(
-                    engine,
-                    db,
-                    table,
-                    &materialized.table_meta,
-                    &key_sets,
-                    conflict_locations,
-                    image_checks.as_slice(),
-                ) {
-                    Ok(undo) => undo,
-                    Err(error) => {
-                        // The delete leg restored its own partial work
-                        // (immediate footer rewrites, which also clear any
-                        // deferred journal at the same path); discard the
-                        // staged rows. Best-effort — the original error wins.
-                        if let Err(rollback_error) =
-                            engine.batch_writer().rollback_txn(internal_txn_id)
-                        {
-                            tracing::warn!(
-                                db,
-                                table,
-                                txn_id = internal_txn_id,
-                                error = %rollback_error,
-                                "REPLACE staged-insert rollback after failed conflict delete failed"
-                            );
-                        }
-                        let _ = engine.txn_mutations().remove(internal_txn_id);
-                        return Err(error);
-                    }
-                };
-                // The resident hot store is append-only and cannot remove the rows
-                // replaced below. Drop it before filtering so subsequent reads
-                // rebuild from the authoritative segments plus memtables.
-                profile.phase("memtable_delete");
-                engine.hot_store_manager().remove(db, table);
-                match crate::sql::execution::dml_delete::apply_replace_memtable_conflicts(
-                    engine,
-                    db,
-                    table,
-                    memtable_plans,
-                    image_checks.as_slice(),
-                ) {
-                    Ok(memtable_undo) => undo.merge(memtable_undo),
-                    Err(error) => {
-                        if let Err(rollback_error) = rollback_replace_under_table_lock(
-                            engine,
-                            db,
-                            table,
-                            &materialized.table_meta,
-                            internal_txn_id,
-                            &undo,
-                        ) {
-                            tracing::warn!(
-                                db,
-                                table,
-                                error = %rollback_error,
-                                "REPLACE rollback after failed memtable conflict delete failed"
-                            );
-                        }
-                        return Err(error);
-                    }
-                }
-                let deleted = undo.deleted_rows();
-
-                #[cfg(test)]
-                if FORCE_REPLACE_INSERT_FAILURE.with(|force| force.replace(false)) {
-                    rollback_replace_under_table_lock(
-                        engine,
+                    materialized.schema,
+                    survivors,
+                    txn_id,
+                    false,
+                    false,
+                    false,
+                    true,
+                    materialized.missing_auto_inc,
+                    false,
+                    false,
+                )
+                .map(|_| ())
+            },
+        ) {
+            Ok(staged) => staged,
+            Err((txn_id, error)) => {
+                // Nothing else was mutated yet: discard the invisible
+                // staged rows and fail. Best-effort cleanup — the
+                // original error wins.
+                if let Err(rollback_error) = engine.batch_writer().rollback_txn(txn_id) {
+                    tracing::warn!(
                         db,
                         table,
-                        &materialized.table_meta,
-                        internal_txn_id,
-                        &undo,
-                    )?;
-                    return Err(TaibaiError::Internal(
-                        "forced REPLACE insert failure".to_string(),
-                    ));
+                        txn_id,
+                        error = %rollback_error,
+                        "REPLACE staged-insert rollback failed; staged rows may linger invisibly"
+                    );
                 }
+                let _ = engine.txn_mutations().remove(txn_id);
+                return Err(error);
+            }
+        };
+        // Durability watermark for the deferred footer journals: the
+        // staged rows live in the private transaction's memtables;
+        // once their tails are durable, recovery keeps the
+        // tombstones (roll forward), otherwise it restores the
+        // pre-statement footers (roll back).
+        let image_checks = staged_images.watermark;
 
-                profile.phase("commit_submit");
-                let finalize_result = engine
-                    .batch_writer()
-                    .commit_txn_submit_under_table_lock(internal_txn_id);
-                let pending_commits = match finalize_result {
-                    Ok(pending_commits) => pending_commits,
-                    Err(error) => {
-                        rollback_replace_under_table_lock(
-                            engine,
-                            db,
-                            table,
-                            &materialized.table_meta,
-                            internal_txn_id,
-                            &undo,
-                        )?;
-                        return Err(error);
-                    }
-                };
-
-                profile.phase("index_publish");
-                // Publish existence markers for the committed replacement rows.
-                // Failure only downgrades later validation to a full scan; the
-                // statement is already committed and must not fail here.
-                if let Err(error) = append_unique_index_entries_after_insert(
+        profile.phase("segment_delete");
+        let mut undo = match super::replace::delete_replace_conflicts_under_table_lock(
+            engine,
+            db,
+            table,
+            &materialized.table_meta,
+            &key_sets,
+            conflict_locations,
+            image_checks.as_slice(),
+        ) {
+            Ok(undo) => undo,
+            Err(error) => {
+                // The delete leg restored its own partial work
+                // (immediate footer rewrites, which also clear any
+                // deferred journal at the same path); discard the
+                // staged rows. Best-effort — the original error wins.
+                if let Err(rollback_error) = engine.batch_writer().rollback_txn(internal_txn_id) {
+                    tracing::warn!(
+                        db,
+                        table,
+                        txn_id = internal_txn_id,
+                        error = %rollback_error,
+                        "REPLACE staged-insert rollback after failed conflict delete failed"
+                    );
+                }
+                let _ = engine.txn_mutations().remove(internal_txn_id);
+                return Err(error);
+            }
+        };
+        // The resident hot store is append-only and cannot remove the rows
+        // replaced below. Drop it before filtering so subsequent reads
+        // rebuild from the authoritative segments plus memtables.
+        profile.phase("memtable_delete");
+        engine.hot_store_manager().remove(db, table);
+        match crate::sql::execution::dml_delete::apply_replace_memtable_conflicts(
+            engine,
+            db,
+            table,
+            memtable_plans,
+            image_checks.as_slice(),
+        ) {
+            Ok(memtable_undo) => undo.merge(memtable_undo),
+            Err(error) => {
+                if let Err(rollback_error) = rollback_replace_under_table_lock(
                     engine,
                     db,
                     table,
-                    replace_unique_entries,
+                    &materialized.table_meta,
+                    internal_txn_id,
+                    &undo,
                 ) {
                     tracing::warn!(
                         db,
                         table,
-                        error = %error,
-                        "failed to publish REPLACE unique-index entries; invalidating indexes"
+                        error = %rollback_error,
+                        "REPLACE rollback after failed memtable conflict delete failed"
                     );
-                    let index_names = materialized
-                        .table_meta
-                        .unique_indexes
-                        .iter()
-                        .map(|index| index.name.clone())
-                        .collect::<Vec<_>>();
-                    engine
-                        .index_manager()
-                        .invalidate_table_unique_index_snapshots(db, table, &index_names);
                 }
+                return Err(error);
+            }
+        }
+        let deleted = undo.deleted_rows();
 
-                Ok((deleted, undo, pending_commits))
-            })?;
+        #[cfg(test)]
+        if FORCE_REPLACE_INSERT_FAILURE.with(|force| force.replace(false)) {
+            rollback_replace_under_table_lock(
+                engine,
+                db,
+                table,
+                &materialized.table_meta,
+                internal_txn_id,
+                &undo,
+            )?;
+            return Err(TaibaiError::Internal(
+                "forced REPLACE insert failure".to_string(),
+            ));
+        }
+
+        profile.phase("commit_submit");
+        let finalize_result = engine
+            .batch_writer()
+            .commit_txn_submit_under_table_lock(internal_txn_id);
+        let pending_commits = match finalize_result {
+            Ok(pending_commits) => pending_commits,
+            Err(error) => {
+                rollback_replace_under_table_lock(
+                    engine,
+                    db,
+                    table,
+                    &materialized.table_meta,
+                    internal_txn_id,
+                    &undo,
+                )?;
+                return Err(error);
+            }
+        };
+
+        profile.phase("index_publish");
+        // Publish existence markers for the committed replacement rows.
+        // Failure only downgrades later validation to a full scan; the
+        // statement is already committed and must not fail here.
+        if let Err(error) =
+            append_unique_index_entries_after_insert(engine, db, table, replace_unique_entries)
+        {
+            tracing::warn!(
+                db,
+                table,
+                error = %error,
+                "failed to publish REPLACE unique-index entries; invalidating indexes"
+            );
+            let index_names = materialized
+                .table_meta
+                .unique_indexes
+                .iter()
+                .map(|index| index.name.clone())
+                .collect::<Vec<_>>();
+            engine
+                .index_manager()
+                .invalidate_table_unique_index_snapshots(db, table, &index_names);
+        }
+
+        Ok((deleted, undo, pending_commits))
+    };
+    let (deleted, undo, pending_commits) = match partition_scope.as_deref() {
+        Some(partitions) => {
+            let refs = partitions.iter().map(String::as_str).collect::<Vec<_>>();
+            engine
+                .segment_mgr()
+                .with_partition_set_mutation_lock(db, table, &refs, replace_body)?
+        }
+        None => engine
+            .segment_mgr()
+            .with_table_mutation_lock(db, table, replace_body)?,
+    };
 
     profile.table_released();
 
@@ -1604,6 +1633,41 @@ fn replace_constraint_indices(
             .map(|(_, indices)| indices),
     );
     Ok(constraints)
+}
+
+/// Partitions a REPLACE can conflict in. Only a table whose every conflict
+/// key (primary and unique) includes the partition column is eligible: any
+/// other unique index could hold a conflicting key in an untouched partition,
+/// and the statement must then take the table-wide gate. Returns the sorted,
+/// deduped partitions of the incoming rows, or `None` for the table gate.
+fn replace_partition_scope(
+    table_meta: &crate::storage::catalog::schema::TableMeta,
+    schema: &Schema,
+    constraints: &[Vec<usize>],
+    batch: &RecordBatch,
+) -> Option<Vec<String>> {
+    if !table_meta.is_partitioned() || batch.num_rows() == 0 {
+        return None;
+    }
+    let partition_idx = schema.index_of(&table_meta.partition_key)?;
+    if constraints
+        .iter()
+        .any(|indices| !indices.contains(&partition_idx))
+    {
+        return None;
+    }
+    let mut partitions = partition_row_indices(table_meta, batch)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect::<Vec<_>>();
+    partitions.sort_unstable();
+    partitions.dedup();
+    if partitions.iter().any(String::is_empty) {
+        // Unrouted rows fall back to the table-wide gate rather than an
+        // unscoped "default partition" write race.
+        return None;
+    }
+    Some(partitions)
 }
 
 fn replace_key_sets(

@@ -258,6 +258,12 @@
 - **整段死亡零解码退役（验收 5）**：两条路径都把 `deleted_row_count >= row_count` 的段从解码输入里剔除，只随替换提交原子退役（`replace_segments_with_tmp` 一条提交加新段、退全部输入）；只剩死段时走 `AllDropped` 直接退役。排序路径原先「单干净段跳过」与 `table_is_clustered` 门槛一并去掉，冷表 `OPTIMIZE` 也能退役死段。
 - **测试**：`compactor_test` 41 条全绿，其中改写/新增——`delete_cleanup_on_clustered_table_rewrites_dirty_segment_only`（只读 1 段、写 1 段、干净段原样保留）、`delete_cleanup_retires_fully_dead_segment_without_reading_it`、`delete_cleanup_with_only_fully_dead_segments_writes_nothing`、`optimize_retires_fully_dead_segment_without_decoding_it`；`batch_writer_test` 新增 `flush_sorts_unsorted_memtable_by_cluster_key` 与 `flush_without_cluster_key_preserves_insert_order`（14 条全绿）。原 `delete_cleanup_on_clustered_table_still_merges_full_partition` 钉住的是本轮特意去掉的整分区重写不变量，按验收 4 改写为「只重写脏段」。
 
+### 已完成：步 4 之二 REPLACE 分区级锁
+
+- **适用条件**：表是分区表，且主键和每条唯一约束的列集合都包含分区列，且批次每行都能算出分区键。此时冲突键只可能落在新行所在的分区里，加锁范围收窄到这些分区（`with_partition_set_mutation_lock`）；否则退回表级宽锁。
+- **要点**：memtable 冲突计划、段腿墓碑改写、提交发布涉及的对象都只在本批行所在分区内，分区集锁恰好覆盖它们的并发写入；checkpoint 候选 memtable 的抽取按同一分区集过滤，不在未持锁的分区上做 flush 选型。锁外路径（`prepare_replace_location_indexes`）原本就容忍并发失效，命中时返回可重试的 stale 错误。锁序用例 `lock_order_test` 的源码切片锚点随重构成 `replace_body` 闭包。
+- **测试**：`replace_partitioned_table_with_partition_column_in_primary_key`（`PRIMARY KEY (d, id) PARTITION BY DAY(d)`：memtable 冲突、FLUSH 后段上冲突、重启后计数与值与预期一致）；`replace_scoped_to_target_partition_does_not_take_table_wide_lock`（持有无关分区锁时 REPLACE 照常完成；把判定改成恒退表锁后该用例 10 秒超时失败，判别力已验证）。
+
 ### 已完成：步 4 写入令牌（幂等重放）
 
 - **协议**：新增 `MSG_TYPE_BULK_INSERT_COLUMNAR_TOKEN = 0x2C`，载荷 `[u64 token LE][内层 0x23 载荷]`。编解码器把它和普通列式批量同列为 bulk：解码不做 zlib 嗅探（帧首字节是令牌，低字节撞 0x78 也不会被误当压缩头），编码不二次压缩，消息大小走 `max_bulk_message_size` 上限。短于 8 字节的帧直接回错误帧。
@@ -327,7 +333,6 @@
 
 ### 没开始
 
-- 步 4 剩余：REPLACE 的 memtable 冲突已走逻辑掩码 + 持久 tail 侧车（无 live tail 时才压缩重写一次性种子），只剩锁粒度——REPLACE 仍是表级宽锁，主键含分区列时需要切到分区级；批切片已按连续分区段落地（`slice_batch_fast`）。
 - 步 6 剩余：memtable 退休清单与删除位图仍在 R1 事件里（清单不携带这两类信息）。删除位图「改为按段拉取」看似省环内存，但直接拉主库当前位图会拿到比事件 seq 更新的状态，后续提交对账（删除数目标值）会被提前应用撞出假分歧；要么给位图加版本化文件名，要么在提交点按 seq 固定快照，需先定这一层。
 
 ### 并发扫描下的逐行变更

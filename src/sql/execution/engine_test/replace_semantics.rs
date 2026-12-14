@@ -813,7 +813,10 @@ fn replace_crash_between_footer_rewrite_and_commit_rolls_back_on_restart() -> Re
         0,
         0,
     );
-    assert_eq!(count, 4, "conflict rows restored by the rolled-back statement");
+    assert_eq!(
+        count, 4,
+        "conflict rows restored by the rolled-back statement"
+    );
     for id in 1..=4i64 {
         let value = first_i64(
             engine.execute(&mut session2, &format!("SELECT v FROM t WHERE id = {id}"))?,
@@ -1059,5 +1062,180 @@ fn replace_checkpoint_failure_restores_old_rows_after_restart() -> Result<()> {
         0
     );
     engine.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn replace_partitioned_table_with_partition_column_in_primary_key() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(dir.path(), "main")?;
+    let mut session = session();
+    engine.execute(
+        &mut session,
+        "CREATE TABLE t (d INT64, id INT64, v INT64, PRIMARY KEY (d, id)) PARTITION BY DAY(d)",
+    )?;
+    engine.execute(
+        &mut session,
+        "INSERT INTO t VALUES (20250102, 1, 10), (20250102, 2, 20), (20250103, 1, 30)",
+    )?;
+
+    engine.execute(
+        &mut session,
+        "REPLACE INTO t (d, id, v) VALUES (20250102, 1, 11), (20250103, 1, 31)",
+    )?;
+    assert_eq!(
+        first_i64(
+            engine.execute(&mut session, "SELECT COUNT(*) FROM t")?,
+            0,
+            0
+        ),
+        3
+    );
+    assert_eq!(
+        first_i64(
+            engine.execute(
+                &mut session,
+                "SELECT v FROM t WHERE d = 20250102 AND id = 1"
+            )?,
+            0,
+            0
+        ),
+        11
+    );
+    assert_eq!(
+        first_i64(
+            engine.execute(
+                &mut session,
+                "SELECT v FROM t WHERE d = 20250103 AND id = 1"
+            )?,
+            0,
+            0
+        ),
+        31
+    );
+    assert_eq!(
+        first_i64(
+            engine.execute(
+                &mut session,
+                "SELECT v FROM t WHERE d = 20250102 AND id = 2"
+            )?,
+            0,
+            0
+        ),
+        20
+    );
+
+    // After a flush the conflicting rows live in sealed segments: the
+    // partition-scoped lock must still resolve them through tombstones.
+    engine.execute(&mut session, "FLUSH TABLE t")?;
+    engine.execute(
+        &mut session,
+        "REPLACE INTO t (d, id, v) VALUES (20250102, 1, 12)",
+    )?;
+    assert_eq!(
+        first_i64(
+            engine.execute(&mut session, "SELECT COUNT(*) FROM t")?,
+            0,
+            0
+        ),
+        3
+    );
+    assert_eq!(
+        first_i64(
+            engine.execute(
+                &mut session,
+                "SELECT v FROM t WHERE d = 20250102 AND id = 1"
+            )?,
+            0,
+            0
+        ),
+        12
+    );
+
+    drop(engine);
+    let mut engine = Engine::new(dir.path(), "main")?;
+    assert_eq!(
+        first_i64(
+            engine.execute(&mut session, "SELECT COUNT(*) FROM t")?,
+            0,
+            0
+        ),
+        3
+    );
+    assert_eq!(
+        first_i64(
+            engine.execute(
+                &mut session,
+                "SELECT v FROM t WHERE d = 20250102 AND id = 1"
+            )?,
+            0,
+            0
+        ),
+        12
+    );
+    engine.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn replace_scoped_to_target_partition_does_not_take_table_wide_lock() -> Result<()> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(Engine::new(dir.path(), "main")?);
+    let mut session = session();
+    engine.execute(
+        &mut session,
+        "CREATE TABLE t (d INT64, id INT64, v INT64, PRIMARY KEY (d, id)) PARTITION BY DAY(d)",
+    )?;
+    engine.execute(&mut session, "INSERT INTO t VALUES (20250102, 1, 10)")?;
+
+    // Discover the partition the row landed in, then hold an unrelated
+    // partition's lock. The table-wide gate waits for every partition lock;
+    // a REPLACE that only resolves conflicts inside its own partition must
+    // not.
+    let target_partition = engine
+        .memtable_manager()
+        .get_flushable_by_table("main", "t")
+        .into_iter()
+        .find(|mt| mt.row_count() > 0)
+        .expect("insert must leave a memtable")
+        .partition_key()
+        .to_string();
+    let unrelated_partition = format!("{target_partition}-unrelated");
+    let held = engine
+        .segment_mgr()
+        .partition_lock_arc_for_tests("main", "t", &unrelated_partition);
+    let held_guard = held.lock_for_test();
+
+    let (done_tx, done_rx) = mpsc::channel::<Result<()>>();
+    let replace_engine = Arc::clone(&engine);
+    let worker_session = super::session();
+    std::thread::spawn(move || {
+        let mut session = worker_session;
+        let result = replace_engine.execute(
+            &mut session,
+            "REPLACE INTO t (d, id, v) VALUES (20250102, 1, 11)",
+        );
+        done_tx.send(result.map(|_| ())).unwrap();
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("REPLACE into the target partition must not wait on an unrelated partition")?;
+    assert_eq!(
+        first_i64(
+            engine.execute(
+                &mut session,
+                "SELECT v FROM t WHERE d = 20250102 AND id = 1"
+            )?,
+            0,
+            0
+        ),
+        11
+    );
+
+    drop(held_guard);
     Ok(())
 }

@@ -8,11 +8,13 @@ fn replace_does_not_publish_catalog_while_holding_table_lock() {
         .split_once("pub fn exec_insert(")
         .unwrap()
         .0;
+    // The mutation-locked critical section is the `replace_body` closure,
+    // run under either the table-wide gate or the partition-set lock.
     let locked = replace
-        .split_once("with_table_mutation_lock")
+        .split_once("let replace_body = || {")
         .unwrap()
         .1
-        .split_once("})?;")
+        .split_once("        Ok((deleted, undo, pending_commits))")
         .unwrap()
         .0;
     assert!(!locked.contains("record_inserted_rows"));
