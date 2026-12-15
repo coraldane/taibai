@@ -113,7 +113,7 @@ impl PreparedTailAppend {
     /// encoded this is an estimate: the raw (uncompressed) payload, which
     /// upper-bounds the compressed frame, so the window's byte bound never
     /// under-estimates. After `finish` it is the exact frame size.
-    pub(super) fn encoded_len(&self) -> usize {
+    pub(crate) fn encoded_len(&self) -> usize {
         if let Some(frame) = self.frame.as_ref() {
             return frame.len();
         }

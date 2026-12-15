@@ -26,12 +26,38 @@ const COMMIT_DIR: &str = "statement_commit";
 const COMMIT_FILE: &str = "commit.log";
 const FRAME_HEADER: usize = 8;
 const MAX_RECORD_BYTES: usize = 1024 * 1024 * 1024;
+/// Reject oversized statements while they are still staging, so the
+/// statement's own error path rolls its in-memory state back. The commit-time
+/// `MAX_RECORD_BYTES` check stays as a backstop for tail-frame compression
+/// drift and encoding overhead.
+const STAGED_BYTES_BUDGET: usize = MAX_RECORD_BYTES - 16 * 1024 * 1024;
 const CHECKPOINT_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 struct StagedOp {
     path: PathBuf,
     bytes: Vec<u8>,
+    /// The caller's file magic, recorded on the first stage for this path
+    /// within the scope. Whether it is actually prepended is decided at
+    /// finalize time under the global finalize lock, when the target file's
+    /// freshness can be observed atomically with materialization — deciding
+    /// here races with a concurrent scope staging the same new file, and both
+    /// would prepend magic, leaving it mid-file after both commits append.
+    magic_hint: Option<Vec<u8>>,
+}
+
+#[cfg(test)]
+static TEST_STAGED_BYTES_BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn staged_bytes_budget() -> usize {
+    #[cfg(test)]
+    {
+        let override_budget = TEST_STAGED_BYTES_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
+        if override_budget > 0 {
+            return override_budget;
+        }
+    }
+    STAGED_BYTES_BUDGET
 }
 
 struct StagedTailFrame {
@@ -45,6 +71,7 @@ struct ScopeInner {
     table_dir: PathBuf,
     ops: Vec<StagedOp>,
     virtual_files: HashSet<PathBuf>,
+    staged_bytes: usize,
     tail_frames: Vec<StagedTailFrame>,
     removals: Vec<PathBuf>,
 }
@@ -192,6 +219,7 @@ pub(crate) fn begin(table_dir: &Path) -> StatementScopeGuard {
             table_dir: table_dir.to_path_buf(),
             ops: Vec::new(),
             virtual_files: HashSet::new(),
+            staged_bytes: 0,
             tail_frames: Vec::new(),
             removals: Vec::new(),
         }),
@@ -297,19 +325,26 @@ fn stage_append(
     body: &[u8],
 ) -> Result<()> {
     let mut inner = scope.inner.lock().unwrap();
-    let already_staged = inner.virtual_files.contains(path);
-    let is_new = needs_magic(path, already_staged);
-    let mut bytes = Vec::with_capacity(body.len() + magic.map_or(0, |m| m.len()));
-    if is_new {
-        if let Some(magic) = magic {
-            bytes.extend_from_slice(magic);
-        }
-        inner.virtual_files.insert(path.to_path_buf());
+    let first_stage_for_path = inner.virtual_files.insert(path.to_path_buf());
+    let would_be = inner
+        .staged_bytes
+        .checked_add(body.len())
+        .ok_or_else(|| TaibaiError::Storage("statement staging size overflow".into()))?;
+    if would_be > staged_bytes_budget() {
+        return Err(TaibaiError::Storage(format!(
+            "statement staging exceeds the single-commit budget of {} bytes",
+            staged_bytes_budget()
+        )));
     }
-    bytes.extend_from_slice(body);
+    inner.staged_bytes = would_be;
     inner.ops.push(StagedOp {
         path: path.to_path_buf(),
-        bytes,
+        bytes: body.to_vec(),
+        magic_hint: if first_stage_for_path {
+            magic.map(|magic| magic.to_vec())
+        } else {
+            None
+        },
     });
     Ok(())
 }
@@ -323,13 +358,20 @@ fn append_direct(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let is_new = needs_magic(path, false);
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    if is_new {
-        if let Some(magic) = magic {
-            file.write_all(magic)?;
+    // Freshness and the magic write are one atomic step: deciding from the
+    // filesystem before opening would let a concurrent creator append its own
+    // magic in between, leaving magic bytes mid-file.
+    let mut file = {
+        let _guard = finalize_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let is_new = needs_magic(path, false);
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        if is_new {
+            if let Some(magic) = magic {
+                file.write_all(magic)?;
+            }
         }
-    }
+        file
+    };
     file.write_all(body)?;
     if sync {
         file.sync_all()?;
@@ -392,8 +434,11 @@ pub(crate) fn cancel_staged_file(path: &Path) -> bool {
     let before = inner.ops.len();
     inner.ops.retain(|op| op.path != path);
     let removed = inner.ops.len() != before;
-    if removed && !inner.ops.iter().any(|op| op.path == path) {
-        inner.virtual_files.remove(path);
+    if removed {
+        inner.staged_bytes = inner.ops.iter().map(|op| op.bytes.len()).sum();
+        if !inner.ops.iter().any(|op| op.path == path) {
+            inner.virtual_files.remove(path);
+        }
     }
     removed
 }
@@ -419,7 +464,19 @@ pub(crate) fn stage_tail_frame(
     partition_key: &str,
     prepared: PreparedTailAppend,
 ) -> Result<()> {
+    let cost = prepared.encoded_len();
     let mut inner = scope.inner.lock().unwrap();
+    let would_be = inner
+        .staged_bytes
+        .checked_add(cost)
+        .ok_or_else(|| TaibaiError::Storage("statement staging size overflow".into()))?;
+    if would_be > staged_bytes_budget() {
+        return Err(TaibaiError::Storage(format!(
+            "statement staging exceeds the single-commit budget of {} bytes",
+            staged_bytes_budget()
+        )));
+    }
+    inner.staged_bytes = would_be;
     inner.tail_frames.push(StagedTailFrame {
         table_dir: table_dir.to_path_buf(),
         id,
@@ -727,6 +784,7 @@ fn finalize_scope(scope: &Arc<StatementScope>, take_tail: bool) -> Result<()> {
         };
         let removals = std::mem::take(&mut inner.removals);
         inner.virtual_files.clear();
+        inner.staged_bytes = 0;
         (table_dir, ops, tail_frames, removals)
     };
     if ops.is_empty() && tail_frames.is_empty() {
@@ -738,9 +796,9 @@ fn finalize_scope(scope: &Arc<StatementScope>, take_tail: bool) -> Result<()> {
     }
     let _guard = finalize_lock().lock().unwrap_or_else(|e| e.into_inner());
 
-    let mut all_ops: Vec<(PathBuf, Vec<u8>)> = ops
+    let mut all_ops: Vec<(PathBuf, Vec<u8>, Option<Vec<u8>>)> = ops
         .into_iter()
-        .map(|op| (op.path, op.bytes))
+        .map(|op| (op.path, op.bytes, op.magic_hint))
         .collect();
 
     if !tail_frames.is_empty() {
@@ -781,15 +839,29 @@ fn finalize_scope(scope: &Arc<StatementScope>, take_tail: bool) -> Result<()> {
                     &partition_key,
                     &frames,
                 )?;
-            all_ops.push((path, bytes));
+            all_ops.push((path, bytes, None));
         }
     }
 
     let mut next_offsets: HashMap<PathBuf, u64> = HashMap::new();
+    let mut magic_applied: HashSet<PathBuf> = HashSet::new();
     let mut assigned: Vec<(PathBuf, u64, Vec<u8>)> = Vec::with_capacity(all_ops.len());
-    for (path, bytes) in all_ops {
+    for (path, mut bytes, magic_hint) in all_ops {
         let physical_len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         let offset = *next_offsets.entry(path.clone()).or_insert(physical_len);
+        // The finalize lock makes this freshness observation atomic with the
+        // materialization below and with every other scope's finalize and
+        // direct append, so a file is fresh here iff no committed bytes have
+        // reached it yet. A concurrent scope that staged the same new file
+        // resolves its own hint at its own finalize, after ours — never both.
+        if offset == 0 && magic_applied.insert(path.clone()) {
+            if let Some(magic) = magic_hint {
+                let mut with_magic = Vec::with_capacity(magic.len() + bytes.len());
+                with_magic.extend_from_slice(&magic);
+                with_magic.extend_from_slice(&bytes);
+                bytes = with_magic;
+            }
+        }
         next_offsets.insert(path.clone(), offset.saturating_add(bytes.len() as u64));
         assigned.push((path, offset, bytes));
     }
@@ -1039,5 +1111,71 @@ mod tests {
         let own = begin(&table);
         assert!(!other_thread_scope_active_for_table(&table));
         own.abort();
+    }
+
+    /// Both scopes stage while the target file is still absent; only the
+    /// finalize-time decision (under the global lock) may prepend magic.
+    /// Deciding at stage time used to leave magic bytes mid-file.
+    #[test]
+    fn two_concurrent_scopes_staging_a_fresh_file_write_magic_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let table = temp.path().to_path_buf();
+        let target = table.join("deletions/dv.log");
+
+        let (tx1, rx1) = std::sync::mpsc::channel::<StatementScopeGuard>();
+        let t1_table = table.clone();
+        let t1_target = target.clone();
+        let h1 = std::thread::spawn(move || {
+            let scope = begin(&t1_table);
+            append_file_bytes(&t1_target, Some(b"DEL1"), b"aaa", true).unwrap();
+            tx1.send(scope).unwrap();
+        });
+        h1.join().unwrap();
+
+        let (tx2, rx2) = std::sync::mpsc::channel::<StatementScopeGuard>();
+        let t2_table = table.clone();
+        let t2_target = target.clone();
+        let h2 = std::thread::spawn(move || {
+            let scope = begin(&t2_table);
+            // The first scope has staged but not committed, so this stage
+            // observes the same absent file.
+            append_file_bytes(&t2_target, Some(b"DEL1"), b"bbb", true).unwrap();
+            tx2.send(scope).unwrap();
+        });
+        h2.join().unwrap();
+        assert!(!target.exists(), "neither scope may have materialized yet");
+
+        rx1.recv().unwrap().commit().unwrap();
+        rx2.recv().unwrap().commit().unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"DEL1aaabbb");
+        recover_table(&table).unwrap();
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"DEL1aaabbb",
+            "replay must reproduce the same bytes"
+        );
+    }
+
+    #[test]
+    fn staging_beyond_the_budget_fails_the_append_and_leaves_no_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let table = temp.path();
+        let target = table.join("deletions/dv.log");
+        TEST_STAGED_BYTES_BUDGET.store(64 * 1024, std::sync::atomic::Ordering::Relaxed);
+
+        let scope = begin(table);
+        let body = vec![0u8; 30 * 1024];
+        append_file_bytes(&target, Some(b"DEL1"), &body, true).unwrap();
+        append_file_bytes(&target, None, &body, true).unwrap();
+        let error = append_file_bytes(&target, None, &body, true).unwrap_err();
+        assert!(
+            error.to_string().contains("budget"),
+            "unexpected error: {error}"
+        );
+        scope.abort();
+
+        TEST_STAGED_BYTES_BUDGET.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(!target.exists(), "staged bytes must never reach the disk");
     }
 }
