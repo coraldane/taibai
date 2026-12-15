@@ -356,6 +356,17 @@
 - **主库覆盖**：compaction/UPDATE 替换、维护退役继续由 `shadow::sync` / `replace_sealed` 的提交携带退役段；TTL 分区清理（`ttl_purge::remove_partition_files`）在删除段文件后触发 `shadow_sync_sealed`，把清理结果记成退休提交。原 `emit_segments_replaced` / `emit_segments_removed` 与 `db_table_from_segment_path` 路径转换辅助函数删除。
 - **测试**：`event_codec_round_trips` 覆盖 `retired_segments` 侧车；`storage::replication` 单测全绿，`tests/replication_test.rs` 两条端到端全绿（主备收敛、重启、版本对齐）；清单/清单读路径/TTL 清理套件全绿；全量 `cargo test --no-fail-fast` 75 个套件全绿（EXIT=0）。
 
+### 已完成：0.2.9 后审查发现的三处缺陷修复与镜像持久化优化（2026-12-15）
+
+0.2.9（`81bd4e2`）之后的变更审查确认三处新引入问题，全部修复：
+
+- **语句作用域 magic 竞态（砖化级）**：`statement_commit::stage_append` 原先在 stage 时按「目标文件不存在/为空」决定写 magic，两个并发语句作用域（分区级锁放开了同表并发，且 `scope.commit()` 在语句锁外执行）各自 stage 一份 magic，finalize 串行追加后第二份落在文件中部，重启后 dv.log / `*.delta.tbi` 解析失败且提交日志重放幂等地重现损坏。现在 stage 只记录 `magic_hint`，是否落 magic 由 finalize 在全局锁内按当时的物理新鲜度决定（观察与落盘原子），并发作用域各自在各自的 finalize 解析，不可能双写。`append_direct` 的同类 check-then-write 也并入同一把锁。回归用例 `two_concurrent_scopes_staging_a_fresh_file_write_magic_once` 确定性复现原交错（两个作用域都在文件缺席时 stage，先后 commit）。
+- **压缩发布重写 delta 缺 fsync**：`compaction.rs` 的 delta 后缀重写原先 `fs::write` + rename，未对 tmp `sync_all`（基座构建有 sync）；publish 已先 `barrier_table` 清空提交日志，断电丢后缀字节后无处重放，快照后索引条目永久丢失、重复键可插入。现在 tmp 落盘后 `sync_all` 再 rename，与基座构建对齐。
+- **单语句暂存超 1GB 先丢后报**：`MAX_RECORD_BYTES` 超限检查原先发生在 `mem::take` 之后——语句报错但行已在内存可见、组件字节全部丢弃，重启后数据消失。现在 stage 期维护 `staged_bytes`（含 tail 帧的 `encoded_len` 估计），超过预算（1 GiB − 16 MiB）当场报错，走语句自身的回滚路径；finalize 的记录长度检查保留为兜底。回归用例 `staging_beyond_the_budget_fails_the_append_and_leaves_no_bytes` 断言报错且目标文件从未产生。
+- **备机镜像版本持久化 O(表数) → O(1)**：`manifest_mirror::persist` 原先每条清单提交全量重写 `<data>/wal/replication_manifest_versions`（每表一行）并 fsync，表多时每次提交 O(表数) I/O。改为每表一个小文件（`replication_manifest_versions.d/<db>-<table>-<crc32>`，文件名带精确键校验和、正文带键原文防清洗碰撞），每次提交只写涉及表的那一个；旧聚合文件启动时仍读取迁移，bootstrap 全量重写时移除。`replication::persisted_manifest_version` 提供磁盘版本读取口，`standby_bootstrap_test` 的对齐断言改走它。
+- **审查后保留不动的决定**：提交日志中部 CRC 损坏维持 fail-stop（自动跳帧可能丢已提交未落盘的变更，撕裂尾截断已覆盖唯一可自动修复的形态）。
+- **测试**：`statement_commit` 单测 11 条全绿（含新并发回归与预算回归）；`manifest_mirror` 生命周期单测覆盖迁移与续号；`replication_test` / `standby_bootstrap_test` / `standby_hard_kill_test` / `kill9_acceptance_test` 端到端全绿（镜像持久化改造在两次硬杀与在线 bootstrap 下成立）；全量 `cargo test --workspace --no-fail-fast` 通过。
+
 ### 并发扫描下的逐行变更
 
 上面的基准是单线程顺序跑的，测不到「别的线程正在扫表时删行」。另写了一个程序 `examples/delete_race_stress.rs`（`cargo run --release --example delete_race_stress [行数] [轮数] [forced]`）：一个线程不停地扫同一张表，主线程每轮删一行、改一行、替换一行，每条语句返回之后立刻查这一行。50 万行的单段表，300 轮共 900 条单行语句。
