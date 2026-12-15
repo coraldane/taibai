@@ -438,10 +438,17 @@ impl UniqueIndexCompactionJob {
         if suffix.is_empty() {
             let _ = std::fs::remove_file(&delta_path);
         } else {
+            use std::io::Write;
             let mut suffix_file = UNIQUE_INDEX_DELTA_MAGIC_V2.to_vec();
             suffix_file.extend_from_slice(&suffix);
             let delta_tmp = delta_path.with_extension("delta.tbi.tmp");
-            std::fs::write(&delta_tmp, suffix_file)?;
+            // The publish already emptied the statement commit log, so this
+            // file has no journal to replay from: its bytes must be durable
+            // before the rename exposes them, like the compacted base above.
+            let mut tmp = std::fs::File::create(&delta_tmp)?;
+            tmp.write_all(&suffix_file)?;
+            tmp.sync_all()?;
+            drop(tmp);
             std::fs::rename(delta_tmp, &delta_path)?;
         }
         // The new state opens the renamed file (pinned by handle); a failure
