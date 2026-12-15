@@ -862,6 +862,13 @@ pub fn mirrored_manifest_version(db: &str, table: &str) -> Option<u64> {
     manifest_mirror::version(db, table)
 }
 
+/// Persisted standby manifest version for `(db, table)` (test surface):
+/// reads the per-table version file, falling back to the legacy aggregate.
+#[doc(hidden)]
+pub fn persisted_manifest_version(data_dir: &Path, db: &str, table: &str) -> Option<u64> {
+    manifest_mirror::persisted_version(data_dir, db, table)
+}
+
 /// Drop the in-process mirror state (test surface; the file on disk stays).
 #[doc(hidden)]
 pub fn reset_manifest_mirror() {

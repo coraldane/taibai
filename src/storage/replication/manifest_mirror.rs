@@ -10,8 +10,12 @@
 //! sequence (acceptance: primary and standby agree on every table's
 //! manifest version).
 //!
-//! Versions persist in `<data>/wal/replication_manifest_versions` (one
-//! `version<TAB>db<TAB>table` line per table, fsync + rename per commit).
+//! Versions persist under `<data>/wal/replication_manifest_versions.d/`, one
+//! small `version<TAB>db<TAB>table` file per table (fsync + rename per
+//! commit), so a commit only pays I/O for the table it touched instead of
+//! rewriting one aggregate file for every table. The legacy aggregate file
+//! `<data>/wal/replication_manifest_versions` is still read on load for
+//! migration and removed by the next full persist.
 //! Losing them would make a restarting standby flag every in-flight commit as
 //! a gap, so they are persisted exactly like the applied-seq watermark.
 
@@ -51,7 +55,11 @@ pub(crate) struct CommitEffects {
 }
 
 struct MirrorState {
+    /// Legacy aggregate version file: read on load, deleted by the next full
+    /// persist once the per-table files own the data.
     path: PathBuf,
+    /// Per-table version directory, one small file per table.
+    dir: PathBuf,
     loaded: bool,
     entries: HashMap<(String, String), MirrorEntry>,
 }
@@ -68,6 +76,7 @@ fn state() -> &'static Mutex<MirrorStates> {
 fn mirror_for<'a>(states: &'a mut MirrorStates, data_dir: &Path) -> &'a mut MirrorState {
     states.entry(data_dir.to_path_buf()).or_insert_with(|| MirrorState {
         path: versions_path(data_dir),
+        dir: versions_dir(data_dir),
         loaded: false,
         entries: HashMap::new(),
     })
@@ -77,56 +86,136 @@ fn versions_path(data_dir: &Path) -> PathBuf {
     data_dir.join("wal").join("replication_manifest_versions")
 }
 
+fn versions_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("wal").join("replication_manifest_versions.d")
+}
+
+fn sanitize_component(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+/// Sanitized names can collide (`a/b` and `a b` both map to `a_b`), so the
+/// file name carries a checksum of the exact pair; the body carries the pair
+/// itself and load only accepts an exact match.
+fn entry_file_name(db: &str, table: &str) -> String {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(db.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(table.as_bytes());
+    format!(
+        "{}-{}-{:08x}",
+        sanitize_component(db),
+        sanitize_component(table),
+        hasher.finalize()
+    )
+}
+
+fn parse_version_line(line: &str) -> Option<(u64, String, String)> {
+    let mut fields = line.split('\t');
+    let (version, db, table) = (fields.next()?, fields.next()?, fields.next()?);
+    Some((version.parse().ok()?, db.to_string(), table.to_string()))
+}
+
+fn load_entry(state: &mut MirrorState, version: u64, db: &str, table: &str) {
+    let mut manifest = TableManifest::new();
+    manifest.apply(&ManifestRecord::Snapshot {
+        version,
+        segments: Vec::new(),
+    });
+    state.entries.insert(
+        (db.to_string(), table.to_string()),
+        MirrorEntry {
+            manifest,
+            last: None,
+        },
+    );
+}
+
 fn ensure_loaded(state: &mut MirrorState) {
     if state.loaded {
         return;
     }
     state.loaded = true;
-    let Ok(raw) = std::fs::read_to_string(&state.path) else {
+    // Migration: the legacy aggregate file seeds versions; the per-table
+    // files written by this version override it below.
+    if let Ok(raw) = std::fs::read_to_string(&state.path) {
+        for line in raw.lines() {
+            if let Some((version, db, table)) = parse_version_line(line) {
+                load_entry(state, version, &db, &table);
+            }
+        }
+    }
+    let Ok(files) = std::fs::read_dir(&state.dir) else {
         return;
     };
-    for line in raw.lines() {
-        let mut fields = line.split('\t');
-        let (Some(version), Some(db), Some(table)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
+    for file in files.flatten() {
+        let Ok(raw) = std::fs::read_to_string(file.path()) else {
             continue;
         };
-        let Ok(version) = version.parse::<u64>() else {
+        let Some(line) = raw.lines().next() else {
             continue;
         };
-        let mut manifest = TableManifest::new();
-        manifest.apply(&ManifestRecord::Snapshot {
-            version,
-            segments: Vec::new(),
-        });
-        state.entries.insert(
-            (db.to_string(), table.to_string()),
-            MirrorEntry {
-                manifest,
-                last: None,
-            },
-        );
+        if let Some((version, db, table)) = parse_version_line(line) {
+            load_entry(state, version, &db, &table);
+        }
     }
 }
 
-fn persist(state: &MirrorState) -> Result<()> {
-    if let Some(parent) = state.path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = state.path.with_extension("tmp");
-    let mut body = String::new();
-    for ((db, table), entry) in &state.entries {
-        body.push_str(&format!("{}\t{}\t{}\n", entry.manifest.version(), db, table));
-    }
+fn write_version_file(dir: &Path, db: &str, table: &str, version: u64) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(entry_file_name(db, table));
+    let tmp = path.with_extension("tmp");
+    let body = format!("{version}\t{db}\t{table}\n");
     {
         use std::io::Write;
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
     }
-    crate::storage::segment::meta::atomic_replace(&tmp, &state.path)?;
+    crate::storage::segment::meta::atomic_replace(&tmp, &path)?;
     Ok(())
+}
+
+/// Full rewrite: one file per mirrored table, stale files and the legacy
+/// aggregate removed so a restart loads exactly these versions. Used by
+/// bootstrap seeding, which replaces the whole mirror.
+fn persist(state: &MirrorState) -> Result<()> {
+    let mut keep = std::collections::HashSet::new();
+    for ((db, table), entry) in &state.entries {
+        write_version_file(&state.dir, db, table, entry.manifest.version())?;
+        keep.insert(state.dir.join(entry_file_name(db, table)));
+    }
+    if let Ok(files) = std::fs::read_dir(&state.dir) {
+        for file in files.flatten() {
+            if !keep.contains(&file.path()) {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+    if state.path.exists() {
+        let _ = std::fs::remove_file(&state.path);
+    }
+    Ok(())
+}
+
+/// Persist only the table a commit touched: the standby's commit hot path
+/// pays one small fsync instead of rewriting every table's line.
+fn persist_entry(state: &MirrorState, key: &(String, String)) -> Result<()> {
+    let (db, table) = key;
+    let version = state
+        .entries
+        .get(key)
+        .map(|entry| entry.manifest.version())
+        .ok_or_else(|| TaibaiError::Internal("mirror entry missing at persist".into()))?;
+    write_version_file(&state.dir, db, table, version)
 }
 
 /// Apply one mirrored manifest record for `(db, table)`.
@@ -148,7 +237,10 @@ pub(crate) fn apply_record(
     let state = mirror_for(&mut guard, data_dir);
     ensure_loaded(state);
     let key = (db.to_string(), table.to_string());
-    let entry = state.entries.entry(key).or_insert_with(|| MirrorEntry {
+    let entry = state
+        .entries
+        .entry((db.to_string(), table.to_string()))
+        .or_insert_with(|| MirrorEntry {
         manifest: TableManifest::new(),
         last: None,
     });
@@ -213,7 +305,7 @@ pub(crate) fn apply_record(
     };
     entry.manifest.apply(record);
     entry.last = Some(record.clone());
-    persist(state)?;
+    persist_entry(state, &key)?;
     Ok(effects)
 }
 
@@ -225,6 +317,7 @@ pub(crate) fn apply_record(
 pub(crate) fn seed(data_dir: &Path, entries: &[(String, String, u64)]) -> Result<()> {
     let mut fresh = MirrorState {
         path: versions_path(data_dir),
+        dir: versions_dir(data_dir),
         loaded: true,
         entries: HashMap::new(),
     };
@@ -266,6 +359,34 @@ pub fn version(db: &str, table: &str) -> Option<u64> {
 pub fn reset() {
     let mut guard = state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.clear();
+}
+
+/// The persisted mirror version for `(db, table)`: the per-table file wins
+/// over the legacy aggregate line. Standalone readers (tests, tooling) use
+/// this instead of parsing the version files themselves.
+#[doc(hidden)]
+pub fn persisted_version(data_dir: &Path, db: &str, table: &str) -> Option<u64> {
+    let mut found = None;
+    if let Ok(raw) = std::fs::read_to_string(versions_path(data_dir)) {
+        for line in raw.lines() {
+            if let Some((version, line_db, line_table)) = parse_version_line(line) {
+                if line_db == db && line_table == table {
+                    found = Some(version);
+                }
+            }
+        }
+    }
+    let path = versions_dir(data_dir).join(entry_file_name(db, table));
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Some(line) = raw.lines().next() {
+            if let Some((version, line_db, line_table)) = parse_version_line(line) {
+                if line_db == db && line_table == table {
+                    found = Some(version);
+                }
+            }
+        }
+    }
+    found
 }
 
 #[cfg(test)]

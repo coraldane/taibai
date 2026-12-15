@@ -52,7 +52,9 @@ replication:
   主库追加一条**空变更的载体提交**（版本 +1）专门运这些侧车，把位图钉在产生
   它的那个 seq 上。备机按表维护清单版本：只接受连号，旧版本幂等忽略，同版本
   不同内容报分叉错误，跳号要求重新 bootstrap。版本持久化在
-  `<data>/wal/replication_manifest_versions`。
+  `<data>/wal/replication_manifest_versions.d/`（每表一个小文件，每次提交只
+  重写涉及表的那一个；旧版聚合文件 `<data>/wal/replication_manifest_versions`
+  启动时仍读取迁移，并在下一次 bootstrap 全量重写时移除）。
 - **侧车的落地**：位图是对应段的完整删除状态，备机幂等地并入本地删除向量
   （段文件不动）：段已在本地就当场发布，尚未送达就先排队，等 `SegmentUpdate`
   拉取落盘后补应用——拉到的字节本身至少同样新，排队的旧位图只在其删除数

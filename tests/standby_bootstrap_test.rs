@@ -231,21 +231,7 @@ fn manifest_version(primary_dir: &Path) -> u64 {
 }
 
 fn standby_mirror_version(standby_dir: &Path, table: &str) -> Option<u64> {
-    let raw =
-        std::fs::read_to_string(standby_dir.join("wal").join("replication_manifest_versions"))
-            .ok()?;
-    for line in raw.lines() {
-        let mut fields = line.split('\t');
-        let (Some(version), Some(db), Some(name)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if db == "main" && name == table {
-            return version.parse().ok();
-        }
-    }
-    None
+    taibai::storage::replication::persisted_manifest_version(standby_dir, "main", table)
 }
 
 async fn wait_manifest_versions_align(primary_dir: &Path, standby_dir: &Path, what: &str) {
