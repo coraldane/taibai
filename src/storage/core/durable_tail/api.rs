@@ -19,8 +19,12 @@ use super::generations::*;
 
 pub(super) const TAIL_DIR: &str = "memtable_tail";
 
-pub fn persist(table_dir: &Path, id: Uuid, partition_key: &str, batch: &RecordBatch) -> Result<()> {
-    crate::storage::statement_commit::flush_active()?;
+fn persist_inner(
+    table_dir: &Path,
+    id: Uuid,
+    partition_key: &str,
+    batch: &RecordBatch,
+) -> Result<(u64, Vec<u8>)> {
     let tail_dir = table_dir.join(TAIL_DIR);
     fs::create_dir_all(&tail_dir)?;
     let sequence = next_sequence();
@@ -40,6 +44,30 @@ pub fn persist(table_dir: &Path, id: Uuid, partition_key: &str, batch: &RecordBa
     crate::storage::statement_commit::barrier_table(table_dir)?;
     sync_dir_best_effort(&tail_dir);
     remove_other_generations(&tail_dir, id, &final_path)?;
+    Ok((sequence, payload))
+}
+
+/// Recovery-side full-tail rewrite: no replication event is emitted, so a
+/// standby consolidating its own sidecars never echoes an event back.
+pub(crate) fn persist_local(
+    table_dir: &Path,
+    id: Uuid,
+    partition_key: &str,
+    batch: &RecordBatch,
+) -> Result<()> {
+    crate::storage::statement_commit::ensure_no_pending_decision(table_dir)?;
+    persist_inner(table_dir, id, partition_key, batch).map(|_| ())
+}
+
+pub fn persist(table_dir: &Path, id: Uuid, partition_key: &str, batch: &RecordBatch) -> Result<()> {
+    crate::storage::statement_commit::ensure_no_pending_decision(table_dir)?;
+    crate::storage::statement_commit::flush_active()?;
+    let (sequence, payload) = persist_inner(table_dir, id, partition_key, batch)?;
+    if let Some(event) =
+        super::replication::tail_replace_replication_event(table_dir, id, partition_key, sequence, &payload)
+    {
+        super::replication::publish_replication_events(table_dir, vec![event]);
+    }
     Ok(())
 }
 
@@ -67,6 +95,7 @@ pub fn append(table_dir: &Path, id: Uuid, partition_key: &str, delta: &RecordBat
     if delta.num_rows() == 0 {
         return Ok(());
     }
+    crate::storage::statement_commit::ensure_no_pending_decision(table_dir)?;
     let tail_dir = table_dir.join(TAIL_DIR);
     fs::create_dir_all(&tail_dir)?;
     let existing = newest_live_tail_path(&tail_dir, id)?;
@@ -77,6 +106,17 @@ pub fn append(table_dir: &Path, id: Uuid, partition_key: &str, delta: &RecordBat
             let mut file = fs::OpenOptions::new().append(true).open(&path)?;
             file.write_all(&frame)?;
             file.sync_all()?;
+            let lsn = u64::from_le_bytes(frame[16..24].try_into().unwrap());
+            if let Some(event) = super::replication::tail_append_replication_event(
+                table_dir,
+                id,
+                partition_key,
+                lsn,
+                lsn,
+                &frame,
+            ) {
+                super::replication::publish_replication_events(table_dir, vec![event]);
+            }
             return Ok(());
         }
 
@@ -89,9 +129,22 @@ pub fn append(table_dir: &Path, id: Uuid, partition_key: &str, delta: &RecordBat
     let stem = format!("{}.{}", id.simple(), sequence);
     let tmp_path = tail_dir.join(format!(".{stem}.tmp"));
     let final_path = tail_dir.join(format!("{stem}.tail"));
-    write_new_synced(&tmp_path, &encode_tail_log(partition_key, delta)?)?;
+    let mut log_bytes = encode_tail_log_header(partition_key);
+    log_bytes.extend_from_slice(&frame);
+    write_new_synced(&tmp_path, &log_bytes)?;
     fs::rename(&tmp_path, &final_path)?;
     sync_dir_best_effort(&tail_dir);
+    let lsn = u64::from_le_bytes(frame[16..24].try_into().unwrap());
+    if let Some(event) = super::replication::tail_append_replication_event(
+        table_dir,
+        id,
+        partition_key,
+        lsn,
+        lsn,
+        &frame,
+    ) {
+        super::replication::publish_replication_events(table_dir, vec![event]);
+    }
     Ok(())
 }
 
@@ -160,11 +213,10 @@ pub fn tail_is_plain(table_dir: &Path, id: Uuid) -> Result<bool> {
 
 /// Persist a tombstone before removing a tail. Keeping the tombstone makes a
 /// failed cleanup fail closed: an older tail cannot be resurrected on restart.
-pub fn clear(table_dir: &Path, id: Uuid) -> Result<()> {
-    crate::storage::statement_commit::flush_active()?;
+fn clear_inner(table_dir: &Path, id: Uuid) -> Result<Option<u64>> {
     let tail_dir = table_dir.join(TAIL_DIR);
     if !tail_dir.exists() {
-        return Ok(());
+        return Ok(None);
     }
     let sequence = next_sequence();
     let marker = tail_dir.join(format!("{}.{}.clear", id.simple(), sequence));
@@ -174,6 +226,26 @@ pub fn clear(table_dir: &Path, id: Uuid) -> Result<()> {
     // tombstones are removed (same ordering rule as `persist`).
     sync_dir_best_effort(&tail_dir);
     remove_other_generations(&tail_dir, id, &marker)?;
+    Ok(Some(sequence))
+}
+
+/// Recovery/standby-side clear: installs the tombstone locally without
+/// emitting a replication event (avoiding echo loops on a standby).
+pub(crate) fn clear_local(table_dir: &Path, id: Uuid) -> Result<()> {
+    crate::storage::statement_commit::ensure_no_pending_decision(table_dir)?;
+    clear_inner(table_dir, id).map(|_| ())
+}
+
+pub fn clear(table_dir: &Path, id: Uuid) -> Result<()> {
+    crate::storage::statement_commit::ensure_no_pending_decision(table_dir)?;
+    crate::storage::statement_commit::flush_active()?;
+    if let Some(sequence) = clear_inner(table_dir, id)? {
+        if let Some(event) =
+            super::replication::tail_clear_replication_event(table_dir, id, sequence)
+        {
+            super::replication::publish_replication_events(table_dir, vec![event]);
+        }
+    }
     Ok(())
 }
 
@@ -422,4 +494,37 @@ pub(crate) fn durable_tail_rows_for_memtable(table_dir: &Path, id: Uuid) -> u64 
         }
     }
     best
+}
+
+/// Stage a full replacement for an UPDATE without flushing the statement.
+/// The caller must drain queued appends and freeze this memtable first.
+/// Keep previous generations recoverable until the decision is durable.
+/// Recovery selects the newest generation; cleanup is not a commit step.
+pub(crate) fn stage_replacement_tail(
+    table_dir: &Path,
+    id: Uuid,
+    partition_key: &str,
+    batch: &RecordBatch,
+) -> Result<()> {
+    crate::storage::statement_commit::ensure_no_pending_decision(table_dir)?;
+    let payload = encode_tail_log(partition_key, batch)?;
+    let sequence = next_sequence();
+    let path = table_dir
+        .join(TAIL_DIR)
+        .join(format!("{}.{}.tail", id.simple(), sequence));
+    let event = super::replication::tail_replace_replication_event(
+        table_dir,
+        id,
+        partition_key,
+        sequence,
+        &payload,
+    );
+    if !crate::storage::statement_commit::stage_new_file_with_replication_if_active(
+        &path, &payload, event,
+    )? {
+        return Err(TaibaiError::Internal(
+            "UPDATE tail replacement requires a matching statement scope".into(),
+        ));
+    }
+    Ok(())
 }

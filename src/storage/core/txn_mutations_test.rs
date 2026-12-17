@@ -272,3 +272,81 @@ fn memtable_position_merge_is_the_exact_union() {
     let merged: Vec<u32> = positions.iter().copied().collect();
     assert_eq!(merged, vec![1, 3, 5, 9]);
 }
+
+#[test]
+fn frozen_commit_excludes_rollback_and_new_charges() {
+    let registry = std::sync::Arc::new(TxnMutationRegistry::new());
+    registry.charge_txn_insert_bytes(41, "db", "orders", 64).unwrap();
+    let lease = registry.begin_commit(41).unwrap().unwrap();
+    assert!(registry.begin_rollback(41).is_err());
+    assert!(registry.begin_commit(41).is_err());
+    let rejected = registry.charge_txn_insert_bytes(41, "db", "other", 32).is_err();
+    drop(lease);
+    assert!(rejected, "frozen transaction accepted a new write");
+    assert_eq!(registry.mutation_bytes_of(41), 64);
+    registry.begin_rollback(41).unwrap().finish();
+}
+
+#[test]
+fn interrupted_rollback_can_only_resume_rollback() {
+    let registry = std::sync::Arc::new(TxnMutationRegistry::new());
+    registry.charge_txn_insert_bytes(42, "db", "orders", 64).unwrap();
+    let rollback = registry.begin_rollback(42).unwrap();
+    assert!(registry.begin_commit(42).is_err());
+    assert!(registry.begin_rollback(42).is_err());
+    drop(rollback);
+    assert!(registry.begin_commit(42).is_err());
+    assert!(registry.charge_txn_insert_bytes(42, "db", "orders", 1).is_err());
+    registry.begin_rollback(42).unwrap().finish();
+    assert_eq!(registry.mutation_bytes_of(42), 0);
+}
+
+#[test]
+fn interrupted_apply_requires_recovery_instead_of_replay() {
+    let registry = std::sync::Arc::new(TxnMutationRegistry::new());
+    registry.charge_txn_insert_bytes(43, "db", "orders", 64).unwrap();
+    let mut lease = registry.begin_commit(43).unwrap().unwrap();
+    lease.begin_apply().unwrap();
+    drop(lease);
+    assert!(registry.begin_commit(43).is_err());
+    assert!(registry.begin_rollback(43).is_err());
+    assert!(registry.charge_txn_insert_bytes(43, "db", "orders", 1).is_err());
+}
+
+#[test]
+fn delete_effects_reject_frozen_plan_without_changing_count() {
+    let registry = std::sync::Arc::new(TxnMutationRegistry::new());
+    registry.register_delete_effects(61, "db", "orders", 3, vec![]).unwrap();
+    let lease = registry.begin_commit(61).unwrap().unwrap();
+    assert!(registry.register_delete_effects(61, "db", "orders", 7, vec![]).is_err());
+    assert_eq!(lease.plan().tables().len(), 1);
+    assert_eq!(lease.plan().tables()[0].deleted_rows, 3);
+    drop(lease);
+    assert_eq!(registry.begin_rollback(61).unwrap().finish(), 3);
+}
+
+#[test]
+fn delete_effects_overflow_preserves_prior_statement() {
+    let registry = std::sync::Arc::new(TxnMutationRegistry::new());
+    registry.register_delete_effects(62, "db", "orders", u64::MAX, vec![]).unwrap();
+    let before = registry.mutation_bytes_of(62);
+    assert!(registry.register_delete_effects(62, "db", "orders", 1, vec![]).is_err());
+    assert_eq!(registry.mutation_bytes_of(62), before);
+    let lease = registry.begin_commit(62).unwrap().unwrap();
+    assert_eq!(lease.plan().tables()[0].deleted_rows, u64::MAX);
+    assert!(lease.plan().tables()[0].deferred_delete_batches.is_empty());
+    drop(lease);
+    assert_eq!(registry.begin_rollback(62).unwrap().finish(), u64::MAX);
+}
+
+#[test]
+fn delete_effects_accumulate_without_event_batches() {
+    let registry = std::sync::Arc::new(TxnMutationRegistry::new());
+    registry.register_delete_effects(63, "db", "orders", 4, vec![]).unwrap();
+    registry.register_delete_effects(63, "db", "orders", 6, vec![]).unwrap();
+    let lease = registry.begin_commit(63).unwrap().unwrap();
+    assert_eq!(lease.plan().tables().len(), 1);
+    assert_eq!(lease.plan().tables()[0].deleted_rows, 10);
+    drop(lease);
+    assert_eq!(registry.begin_rollback(63).unwrap().finish(), 10);
+}

@@ -486,6 +486,7 @@ pub fn exec_replace(
             .commit_txn_submit_under_table_lock(internal_txn_id);
         let pending_commits = match finalize_result {
             Ok(pending_commits) => pending_commits,
+            Err(error) if error.requires_commit_recovery() => return Err(error),
             Err(error) => {
                 rollback_replace_under_table_lock(
                     engine,
@@ -544,6 +545,9 @@ pub fn exec_replace(
         .batch_writer()
         .wait_pending_tail_commits(pending_commits)
     {
+        if error.requires_commit_recovery() {
+            return Err(error);
+        }
         let rollback_result = engine
             .segment_mgr()
             .with_table_mutation_lock(db, table, || {
@@ -1449,7 +1453,7 @@ pub(super) fn exec_materialized_insert_batch(
         if txn_id > 0 {
             engine
                 .txn_mutations()
-                .note_inserted_rows(txn_id, db, table, row_count);
+                .note_inserted_rows(txn_id, db, table, row_count)?;
         }
         engine.record_inserted_rows(
             db,

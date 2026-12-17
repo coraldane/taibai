@@ -165,6 +165,7 @@ pub(super) fn delete_rows_impl(
     if positions.is_empty() {
         return Ok(true);
     }
+    crate::storage::statement_commit::ensure_no_pending_decision(table_dir)?;
     let mut positions = positions.to_vec();
     positions.sort_unstable();
     positions.dedup();
@@ -191,9 +192,18 @@ pub(super) fn delete_rows_impl(
     let tmp_path = tail_dir.join(format!(".{}.{}.del.tmp", id.simple(), sequence));
     let final_path = tail_dir.join(format!("{}.{}.del", id.simple(), sequence));
     let payload = encode_delete_positions(&positions);
-    if !replication_primary()
-        && crate::storage::statement_commit::stage_new_file_if_active(&final_path, &payload)?
-    {
+    let replication_event = super::replication::sidecar_replication_event(
+        table_dir,
+        id,
+        false,
+        sequence,
+        &payload,
+    );
+    if crate::storage::statement_commit::stage_new_file_with_replication_if_active(
+        &final_path,
+        &payload,
+        replication_event,
+    )? {
         return Ok(true);
     }
     write_new_synced(&tmp_path, &payload)?;
@@ -306,12 +316,15 @@ pub(super) fn write_guard(
     if watermark.is_empty() {
         return Ok(());
     }
+    crate::storage::statement_commit::ensure_no_pending_decision(tail_dir)?;
     let final_path = guard_path(tail_dir, id, sequence);
     crate::storage::statement_commit::cancel_deferred_remove(&final_path);
     let payload = encode_guard(watermark);
-    if !replication_primary()
-        && crate::storage::statement_commit::stage_new_file_if_active(&final_path, &payload)?
-    {
+    if crate::storage::statement_commit::stage_new_file_with_replication_if_active(
+        &final_path,
+        &payload,
+        None,
+    )? {
         return Ok(());
     }
     let tmp_path = tail_dir.join(format!(".{}.{}.guard.tmp", id.simple(), sequence));
@@ -438,6 +451,7 @@ pub fn update_rows(
     if positions.is_empty() || assigned.is_empty() {
         return Ok(true);
     }
+    crate::storage::statement_commit::ensure_no_pending_decision(table_dir)?;
     let mut positions = positions.to_vec();
     positions.sort_unstable();
     positions.dedup();
@@ -467,9 +481,18 @@ pub fn update_rows(
     let tmp_path = tail_dir.join(format!(".{}.{}.upd.tmp", id.simple(), sequence));
     let final_path = tail_dir.join(format!("{}.{}.upd", id.simple(), sequence));
     let payload = encode_update_set(&set)?;
-    if !replication_primary()
-        && crate::storage::statement_commit::stage_new_file_if_active(&final_path, &payload)?
-    {
+    let replication_event = super::replication::sidecar_replication_event(
+        table_dir,
+        id,
+        true,
+        sequence,
+        &payload,
+    );
+    if crate::storage::statement_commit::stage_new_file_with_replication_if_active(
+        &final_path,
+        &payload,
+        replication_event,
+    )? {
         return Ok(true);
     }
     write_new_synced(&tmp_path, &payload)?;

@@ -967,3 +967,46 @@ fn decimal_literal_rounding_matches_between_paths() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn mixed_update_before_decision_is_atomic() -> Result<()> {
+    use crate::common::fault_injection::{arm, should_fail, FaultPoint};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new_with_storage_config(
+        dir.path(),
+        "main",
+        crate::storage::segment_manager::SegmentConfig {
+            row_group_target_rows: 2,
+            ..Default::default()
+        },
+    )?;
+    let mut session = session();
+    engine.execute(&mut session, "CREATE TABLE t (id INT64, v INT64)")?;
+    let meta = engine.get_table_meta("main", "t").unwrap();
+    let schema = crate::types::batch::Schema::new(meta.columns.clone());
+    let mut batch = crate::types::batch::RecordBatch::with_capacity(schema.clone(), 2);
+    for id in 1..=2i64 {
+        batch.column_mut(0).unwrap().push(&ScalarValue::Int64(Some(id)))?;
+        batch.column_mut(1).unwrap().push(&ScalarValue::Int64(Some(id * 10)))?;
+    }
+    let path = engine.data_dir().join("main").join("t").join("seg_00001.dat");
+    engine.segment_mgr().write_new_segment(&path, schema, 2, &batch, 3)?;
+    engine.execute(&mut session, "INSERT INTO t VALUES (3, 30), (4, 40)")?;
+    let sql = "UPDATE t SET v = 99 WHERE id >= 1";
+    assert_eq!(first_i64(engine.execute(&mut session, "SELECT COUNT(*) FROM t")?, 0, 0), 4);
+    arm(FaultPoint::UpdateBeforeDecision);
+    let result = engine.execute(&mut session, sql);
+    let missed = should_fail(FaultPoint::UpdateBeforeDecision);
+    assert!(!missed, "mixed UPDATE bypassed the common decision boundary");
+    let error = result.err().expect("injected decision failure must reach SQL caller");
+    assert!(error.to_string().contains("injected UPDATE failure before durable decision"), "unexpected failure: {error}");
+    for id in 1..=4i64 {
+        let query = format!("SELECT v FROM t WHERE id = {id}");
+        assert_eq!(first_i64(engine.execute(&mut session, &query)?, 0, 0), id * 10, "partial UPDATE at id={id}");
+    }
+    assert_eq!(first_i64(engine.execute(&mut session, "SELECT COUNT(*) FROM t")?, 0, 0), 4);
+    engine.execute(&mut session, sql)?;
+    assert_eq!(first_i64(engine.execute(&mut session, "SELECT COUNT(*) FROM t WHERE v = 99")?, 0, 0), 4);
+    assert_eq!(first_i64(engine.execute(&mut session, "SELECT COUNT(*) FROM t")?, 0, 0), 4);
+    Ok(())
+}

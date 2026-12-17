@@ -34,6 +34,7 @@ pub fn begin_flush(
     segment_file_name: &str,
     expected_rows: u64,
 ) -> Result<FlushIntent> {
+    crate::storage::statement_commit::ensure_no_pending_decision(table_dir)?;
     if Path::new(segment_file_name)
         .file_name()
         .and_then(|name| name.to_str())

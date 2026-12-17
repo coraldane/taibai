@@ -96,7 +96,7 @@ fn group_committer_acknowledges_only_recoverable_appends() -> Result<()> {
         recovered[0].batch.scalar(3, 0),
         Some(ScalarValue::Int64(Some(4)))
     );
-    committer.stop();
+    committer.stop()?;
     Ok(())
 }
 
@@ -123,7 +123,7 @@ fn async_fsync_committer_still_leaves_recoverable_tail() -> Result<()> {
         recovered[0].batch.scalar(2, 0),
         Some(ScalarValue::Int64(Some(9)))
     );
-    committer.stop();
+    committer.stop()?;
     Ok(())
 }
 
@@ -1382,7 +1382,7 @@ fn commit_thread_and_direct_writes_allocate_unique_monotonic_lsns() -> Result<()
     }
     direct.join().unwrap()?;
     committer.barrier(&table_dir)?;
-    committer.stop();
+    committer.stop()?;
 
     fn frame_lsns(path: &Path, schema: &Schema) -> Result<Vec<u64>> {
         let bytes = fs::read(path)?;
@@ -1774,6 +1774,64 @@ fn replicated_sidecar_rejects_corrupt_payload() -> Result<()> {
         &[0xDE, 0xAD, 0xBE, 0xEF],
     )
     .is_err());
+    Ok(())
+}
+
+#[test]
+fn append_new_generation_emits_event_with_the_on_disk_lsn() -> Result<()> {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir()?;
+    let table = root.path().join("main").join("t");
+    fs::create_dir_all(&table)?;
+    let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
+    let id = Uuid::new_v4();
+
+    let log = Arc::new(crate::storage::replication::RepLog::new(
+        64,
+        u64::MAX,
+        root.path(),
+    ));
+    let committer = Arc::new(TailCommitter::start(false));
+    log.set_tail_committer(Arc::clone(&committer));
+    // The commit thread resolves the log through its own handle; without this
+    // wiring the Replicate command is dropped before any session fan-out.
+    committer.set_rep_log(Arc::clone(&log));
+    set_rep_log(root.path(), Arc::clone(&log));
+    let (tx, rx) = crossbeam_channel::bounded(16);
+    log.register_session(&tx);
+
+    append(&table, id, "2026", &test_batch(&schema, &[7])?)?;
+    // The event crosses the commit thread before fan-out; the full suite runs
+    // this alongside every other unit test, so leave scheduling headroom.
+    let (_, event) = rx
+        .recv_timeout(Duration::from_secs(30))
+        .map_err(|e| crate::common::error::TaibaiError::Storage(format!("no event: {e}")))?;
+    let crate::storage::replication::ReplicationEvent::TailAppend {
+        first_lsn,
+        last_lsn,
+        frames,
+        ..
+    } = event.as_ref()
+    else {
+        panic!("expected TailAppend event");
+    };
+    assert_eq!(first_lsn, last_lsn);
+    assert_eq!(u64::from_le_bytes(frames[16..24].try_into().unwrap()), *first_lsn);
+
+    let tail_dir = table.join(TAIL_DIR);
+    let tail = fs::read_dir(&tail_dir)?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "tail"))
+        .expect("new tail generation");
+    let bytes = fs::read(tail)?;
+    let (_, _, metadatas) = decode_tail_with_meta(&bytes, &schema)?;
+    assert_eq!(metadatas.len(), 1);
+    assert_eq!(metadatas[0].lsn, *first_lsn);
+
+    committer.stop()?;
     Ok(())
 }
 

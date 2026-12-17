@@ -11,7 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use uuid::Uuid;
 
-use crate::common::error::{Result, TaibaiError};use crate::sql::execution::wal_helper::{
+use crate::common::error::{Result, TaibaiError};
+use crate::sql::execution::wal_helper::{
     compress_prepared_batch_for_wal_with, prepare_batch_for_wal,
 };
 use crate::types::batch::RecordBatch;
@@ -190,20 +191,17 @@ impl CommitCompletion {
         }
     }
 
-    pub(super) fn wait(&self) -> Result<()> {
-        self.wait_bounded(Duration::from_secs(60), Duration::from_secs(10))
-    }
-
     pub(super) fn wait_bounded(&self, timeout: Duration, warn_after: Duration) -> Result<()> {
         let start = Instant::now();
         let mut guard = self.outcome.lock().unwrap();
         while guard.is_none() {
             let elapsed = start.elapsed();
             if elapsed >= timeout {
-                return Err(TaibaiError::Storage(format!(
+                let cause = TaibaiError::Storage(format!(
                     "durable tail commit timed out after {}ms",
                     timeout.as_millis()
-                )));
+                ));
+                return Err(TaibaiError::CommitOutcomeUnknown(Box::new(cause)));
             }
             let (new_guard, _) = self.ready.wait_timeout(guard, timeout - elapsed).unwrap();
             guard = new_guard;
@@ -235,6 +233,8 @@ pub(super) fn tail_commit_timeouts() -> (Duration, Duration) {
 pub(super) const TAIL_COMMIT_QUEUE_CAPACITY: usize = 8192;
 
 pub(crate) struct TailCommitTicket {
+    // Admission is decided by send_timeout, never by worker completion timing.
+    rejected_at_submit: bool,
     completion: Arc<CommitCompletion>,
 }
 
@@ -248,8 +248,17 @@ impl TailCommitTicket {
     /// full or committer stopped). The caller can reject the write before
     /// appending to the memtable, preventing undurable rows.
     pub(crate) fn is_immediate_failure(&self) -> bool {
-        let guard = self.completion.outcome.lock().unwrap();
-        matches!(guard.as_ref(), Some(Err(_)))
+        self.rejected_at_submit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_for_test(message: &str) -> Self {
+        let completion = CommitCompletion::new();
+        completion.finish(Err(message.to_string()));
+        Self {
+            rejected_at_submit: false,
+            completion,
+        }
     }
 }
 
@@ -295,6 +304,7 @@ pub(super) enum CommitCommand {
 pub(crate) struct TailCommitter {
     sender: crossbeam_channel::Sender<CommitCommand>,
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    shutdown_result: OnceLock<CommitOutcome>,
     queued: Arc<AtomicUsize>,
     /// Replication log, wired after construction by the engine. Shared with
     /// the commit loop through an `Arc<OnceLock<_>>` because the loop is
@@ -323,6 +333,7 @@ impl TailCommitter {
         Arc::new(Self {
             sender,
             handle: Mutex::new(Some(handle)),
+            shutdown_result: OnceLock::new(),
             queued,
             rep_log,
         })
@@ -339,22 +350,24 @@ impl TailCommitter {
     /// it, after every tail append that causally precedes it (their flush
     /// paths hold the tail barrier first). Bounded backpressure, same as
     /// regular appends.
-    pub(crate) fn submit_event(&self, event: crate::storage::replication::ReplicationEvent) {
+    pub(crate) fn submit_event(&self, event: crate::storage::replication::ReplicationEvent) -> bool {
         self.queued.fetch_add(1, Ordering::Relaxed);
         let (timeout, _warn) = tail_commit_timeouts();
         match self
             .sender
             .send_timeout(CommitCommand::Replicate(event), timeout)
         {
-            Ok(()) => {}
+            Ok(()) => true,
             Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
                 self.queued.fetch_sub(1, Ordering::Relaxed);
                 tracing::error!(
                     "replication event dropped: commit queue stayed full for the tail-commit timeout"
                 );
+                false
             }
             Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
                 self.queued.fetch_sub(1, Ordering::Relaxed);
+                false
             }
         }
     }
@@ -379,7 +392,9 @@ impl TailCommitter {
             scope,
         });
         let (timeout, _warn) = tail_commit_timeouts();
-        match self.sender.send_timeout(command, timeout) {
+        let admission = self.sender.send_timeout(command, timeout);
+        let rejected_at_submit = admission.is_err();
+        match admission {
             Ok(()) => {}
             Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
                 self.queued.fetch_sub(1, Ordering::Relaxed);
@@ -392,7 +407,7 @@ impl TailCommitter {
                 completion.finish(Err("durable tail commit thread stopped".into()));
             }
         }
-        TailCommitTicket { completion }
+        TailCommitTicket { completion, rejected_at_submit }
     }
 
     /// Wait for every previously submitted append for this table, then close
@@ -470,20 +485,33 @@ impl TailCommitter {
         completion.wait_bounded(timeout, warn_after)
     }
 
-    pub(crate) fn stop(&self) {
-        let completion = CommitCompletion::new();
-        if self
-            .sender
-            .send(CommitCommand::Shutdown {
+    pub(crate) fn stop(&self) -> Result<()> {
+        let result = self.shutdown_result.get_or_init(|| {
+            let completion = CommitCompletion::new();
+            let sent = self.sender.send(CommitCommand::Shutdown {
                 completion: Arc::clone(&completion),
+            });
+            let handle = self.handle.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            let Some(handle) = handle else {
+                return Err("durable tail commit thread handle missing".to_owned());
+            };
+            if handle.join().is_err() {
+                return Err("durable tail commit thread panicked".to_owned());
+            }
+            if sent.is_err() {
+                return Err("durable tail commit thread disconnected before shutdown".to_owned());
+            }
+            // The worker has exited; no further acknowledgement can arrive.
+            let outcome = completion.outcome.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            outcome.unwrap_or_else(|| {
+                Err("durable tail shutdown acknowledgement missing".to_owned())
             })
-            .is_ok()
-        {
-            let _ = completion.wait();
-        }
-        if let Some(handle) = self.handle.lock().unwrap().take() {
-            let _ = handle.join();
-        }
+        });
+        result.clone().map_err(TaibaiError::Storage)
     }
 }
 
@@ -498,12 +526,19 @@ pub(super) struct OpenTail {
     path: PathBuf,
     partition_key: String,
     pending_rename: Option<PathBuf>,
+    /// Length of the committed prefix owned by this handle. A failed append
+    /// is truncated back to this offset before the tail may be reused.
+    len: u64,
 }
 
 #[derive(Default)]
 pub(super) struct TailFileSet {
     open: HashMap<TailKey, OpenTail>,
     poisoned: HashSet<TailKey>,
+    /// Tails left with an unrepairable partial write. A later successful
+    /// fsync must never clear this: syncing a torn suffix does not make the
+    /// tail appendable again.
+    write_failed: HashSet<TailKey>,
 }
 
 impl TailFileSet {
@@ -529,14 +564,43 @@ impl TailFileSet {
                 "durable tail partition key changed while appending".into(),
             ));
         }
-        if let Err(error) = tail.file.write_all(command.prepared.frame()) {
-            self.poisoned.insert(key.clone());
-            return Err(error.into());
+        let frame = command.prepared.frame();
+        let outcome = match tail.file.write_all(frame) {
+            Ok(()) => {
+                tail.len = tail.len.saturating_add(frame.len() as u64);
+                Ok(())
+            }
+            Err(error) => {
+                // A failed write may have left a partial frame at the end.
+                // Roll back to the known-good prefix and make that rollback
+                // durable before allowing this tail to be reused.
+                let repaired = tail
+                    .file
+                    .set_len(tail.len)
+                    .and_then(|_| tail.file.sync_all());
+                Err((error, repaired))
+            }
+        };
+        match outcome {
+            Ok(()) => Ok(key),
+            Err((error, repaired)) => {
+                if repaired.is_err() {
+                    self.write_failed.insert(key.clone());
+                    self.poisoned.insert(key);
+                } else {
+                    self.poisoned.remove(&key);
+                }
+                Err(error.into())
+            }
         }
-        Ok(key)
     }
 
     pub(super) fn sync(&mut self, key: &TailKey) -> Result<()> {
+        if self.write_failed.contains(key) {
+            return Err(TaibaiError::Storage(
+                "durable tail has an unrepairable partial write".into(),
+            ));
+        }
         let Some(tail) = self.open.get_mut(key) else {
             return Err(TaibaiError::Storage(
                 "durable tail handle disappeared before sync".into(),
@@ -546,19 +610,22 @@ impl TailFileSet {
             self.poisoned.insert(key.clone());
             return Err(error.into());
         }
-        if let Some(final_path) = tail.pending_rename.take() {
+        if let Some(final_path) = tail.pending_rename.clone() {
             if let Err(error) = fs::rename(&tail.path, &final_path) {
                 self.poisoned.insert(key.clone());
                 return Err(error.into());
             }
             tail.path = final_path;
+            tail.pending_rename = None;
         }
+        self.poisoned.remove(key);
         Ok(())
     }
 
     pub(super) fn evict_table(&mut self, table_dir: &Path) {
         self.open.retain(|key, _| key.table_dir != table_dir);
         self.poisoned.retain(|key| key.table_dir != table_dir);
+        self.write_failed.retain(|key| key.table_dir != table_dir);
     }
 }
 
@@ -617,11 +684,13 @@ pub(super) fn open_tail_for_group_append(command: &AppendCommand) -> Result<Open
             && read_tail_log_partition_key(&path)?.as_deref() == Some(&command.partition_key)
         {
             let file = fs::OpenOptions::new().append(true).open(&path)?;
+            let len = file.metadata()?.len();
             return Ok(OpenTailResult::Ready(OpenTail {
                 file,
                 path,
                 partition_key: command.partition_key.clone(),
                 pending_rename: None,
+                len,
             }));
         }
 
@@ -632,17 +701,47 @@ pub(super) fn open_tail_for_group_append(command: &AppendCommand) -> Result<Open
 
     let (file, tmp_path, final_path) =
         create_tail_log_file(&tail_dir, command.id, &command.partition_key)?;
+    let len = file.metadata()?.len();
     Ok(OpenTailResult::Ready(OpenTail {
         file,
         path: tmp_path,
         partition_key: command.partition_key.clone(),
         pending_rename: Some(final_path),
+        len,
     }))
 }
 
 pub(super) fn unqueue(queued: &AtomicUsize, counted: bool) {
     if counted {
         queued.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Only automatic retries obey this schedule. Explicit barriers and shutdown
+/// always make an immediate durability attempt and return its actual result.
+#[derive(Default)]
+struct TailSyncRetry {
+    failures: u32,
+    deadline: Option<Instant>,
+}
+
+impl TailSyncRetry {
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(now))
+            .filter(|delay| !delay.is_zero())
+    }
+
+    fn failed(&mut self, now: Instant) -> Duration {
+        let shift = self.failures.min(7);
+        let delay = Duration::from_millis((10u64 << shift).min(1000));
+        self.failures = self.failures.saturating_add(1);
+        self.deadline = Some(now + delay);
+        delay
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -662,6 +761,7 @@ pub(super) fn tail_commit_loop(
     let mut last_sync = Instant::now();
     let mut last_activity = Instant::now();
     let mut sync_cost = Duration::ZERO;
+    let mut retry = TailSyncRetry::default();
     // Seed the LSN high-water from the wall clock so LSNs minted after a
     // restart sort after every LSN already on disk. There is deliberately NO
     // thread-local counter on top of this: every frame — commit-thread and
@@ -676,19 +776,35 @@ pub(super) fn tail_commit_loop(
     }
     loop {
         if async_fsync && !dirty_tails.is_empty() {
+            let now = Instant::now();
             let quiesced = last_activity.elapsed() >= async_quiesce_delay(sync_cost);
-            if quiesced
-                || dirty_bytes >= ASYNC_FSYNC_MAX_DIRTY_BYTES
-                || last_sync.elapsed() >= ASYNC_FSYNC_MAX_DELAY
+            let retry_due = retry.deadline.is_some() && retry.remaining(now).is_none();
+            if retry.remaining(now).is_none()
+                && (retry_due
+                    || quiesced
+                    || dirty_bytes >= ASYNC_FSYNC_MAX_DIRTY_BYTES
+                    || last_sync.elapsed() >= ASYNC_FSYNC_MAX_DELAY)
             {
                 let sync_started = Instant::now();
-                sync_dirty_tails(
+                let outcome = sync_dirty_tails(
                     &mut files,
                     &mut dirty_tails,
                     &mut dirty_bytes,
                     &mut last_sync,
                 );
                 sync_cost = observe_sync_cost(sync_cost, sync_started.elapsed());
+                match outcome {
+                    Ok(()) => retry.reset(),
+                    Err(error) => {
+                        let delay = retry.failed(Instant::now());
+                        tracing::error!(
+                            error = %error,
+                            pending_tails = dirty_tails.len(),
+                            retry_ms = delay.as_millis() as u64,
+                            "durable tail background sync failed; retaining dirty tails"
+                        );
+                    }
+                }
             }
         }
         let command = match deferred.take() {
@@ -704,7 +820,7 @@ pub(super) fn tail_commit_loop(
                     let quiesce_bound = async_quiesce_delay(sync_cost)
                         .saturating_sub(last_activity.elapsed())
                         .max(Duration::from_micros(200));
-                    Some(time_bound.min(quiesce_bound))
+                    Some(retry.remaining(Instant::now()).unwrap_or_else(|| time_bound.min(quiesce_bound)))
                 } else {
                     None
                 };
@@ -717,12 +833,18 @@ pub(super) fn tail_commit_loop(
                         }
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                            sync_dirty_tails(
+                            if let Err(error) = sync_dirty_tails(
                                 &mut files,
                                 &mut dirty_tails,
                                 &mut dirty_bytes,
                                 &mut last_sync,
-                            );
+                            ) {
+                                tracing::error!(
+                                    error = %error,
+                                    pending_tails = dirty_tails.len(),
+                                    "durable tail final sync failed after commit channel closed"
+                                );
+                            }
                             files.open.clear();
                             break;
                         }
@@ -734,12 +856,18 @@ pub(super) fn tail_commit_loop(
                             command
                         }
                         Err(_) => {
-                            sync_dirty_tails(
+                            if let Err(error) = sync_dirty_tails(
                                 &mut files,
                                 &mut dirty_tails,
                                 &mut dirty_bytes,
                                 &mut last_sync,
-                            );
+                            ) {
+                                tracing::error!(
+                                    error = %error,
+                                    pending_tails = dirty_tails.len(),
+                                    "durable tail final sync failed after commit channel closed"
+                                );
+                            }
                             files.open.clear();
                             break;
                         }
@@ -802,16 +930,18 @@ pub(super) fn tail_commit_loop(
                     // later commands (barriers, flush intents) is preserved
                     // because this thread processes the channel serially.
                     let events = build_tail_append_events(rep_log.get(), &written);
-                    if let Some(log) = rep_log.get() {
-                        for event in events {
-                            log.publish(event);
-                        }
-                    }
+                    let mut events = events.into_iter();
                     for group in written {
+                        let publication = publish_tail_append_event(
+                            rep_log.get(),
+                            group.rep_payload.is_some(),
+                            &mut events,
+                            &group.key,
+                        );
                         dirty_tails.insert(group.key);
                         dirty_bytes = dirty_bytes.saturating_add(group.bytes);
                         for completion in group.completions {
-                            completion.finish(Ok(()));
+                            completion.finish(publication.clone());
                         }
                     }
                 } else {
@@ -823,11 +953,18 @@ pub(super) fn tail_commit_loop(
                     // may not have. Publishing here keeps seq order (this
                     // thread is the only publisher) and keeps the replicated
                     // set a subset of the durable set.
-                    let events = build_tail_append_events(rep_log.get(), &written);
-                    sync_append_group(&mut files, written);
-                    if let Some(log) = rep_log.get() {
-                        for event in events {
-                            log.publish(event);
+                    let synced = sync_append_group(&mut files, written);
+                    let events = build_tail_append_events(rep_log.get(), &synced);
+                    let mut events = events.into_iter();
+                    for group in synced {
+                        let publication = publish_tail_append_event(
+                            rep_log.get(),
+                            group.rep_payload.is_some(),
+                            &mut events,
+                            &group.key,
+                        );
+                        for completion in group.completions {
+                            completion.finish(publication.clone());
                         }
                     }
                 }
@@ -837,16 +974,33 @@ pub(super) fn tail_commit_loop(
                 completion,
             } => {
                 let sync_started = Instant::now();
-                sync_dirty_tails_for_table(&mut files, &mut dirty_tails, &table_dir);
+                let outcome = sync_dirty_tails_for_table(
+                    &mut files, &mut dirty_tails, &table_dir,
+                );
                 if async_fsync {
                     sync_cost = observe_sync_cost(sync_cost, sync_started.elapsed());
                 }
-                files.evict_table(&table_dir);
-                completion.finish(Ok(()));
+                if outcome.is_ok() {
+                    files.evict_table(&table_dir);
+                    if dirty_tails.is_empty() {
+                        retry.reset();
+                        dirty_bytes = 0;
+                    }
+                }
+                completion.finish(outcome.map_err(|error| error.to_string()));
             }
             CommitCommand::Replicate(event) => {
-                if let Some(log) = rep_log.get() {
-                    log.publish(event);
+                let Some(log) = rep_log.get() else {
+                    // Wiring is the engine's job; dropping here is the same
+                    // as a publication gap and must stay observable.
+                    tracing::warn!("replication event dropped: commit thread has no rep log wired");
+                    continue;
+                };
+                if let Err(error) = log.try_publish(event) {
+                    tracing::error!(
+                        error = %error,
+                        "structural replication event could not be published"
+                    );
                 }
             }
             CommitCommand::Watermark { completion } => {
@@ -855,14 +1009,13 @@ pub(super) fn tail_commit_loop(
                 completion.finish(Ok(()));
             }
             CommitCommand::Shutdown { completion } => {
-                sync_dirty_tails(
+                let outcome = sync_dirty_tails(
                     &mut files,
                     &mut dirty_tails,
                     &mut dirty_bytes,
                     &mut last_sync,
                 );
-                files.open.clear();
-                completion.finish(Ok(()));
+                completion.finish(outcome.map_err(|error| error.to_string()));
                 break;
             }
         }
@@ -890,10 +1043,36 @@ pub(super) struct TailAppendPayload {
     frames: Vec<u8>,
 }
 
+/// Publish this group's tail-append event, if it has one. A failed publication
+/// must not be acknowledged as a committed append: the standby stream would
+/// silently miss the rows.
+fn publish_tail_append_event(
+    rep_log: Option<&std::sync::Arc<crate::storage::replication::RepLog>>,
+    has_payload: bool,
+    events: &mut impl Iterator<Item = crate::storage::replication::ReplicationEvent>,
+    key: &TailKey,
+) -> std::result::Result<(), String> {
+    let Some(log) = rep_log else {
+        return Ok(());
+    };
+    if !has_payload {
+        return Ok(());
+    }
+    let Some(event) = events.next() else {
+        return Err("missing tail append replication event".to_owned());
+    };
+    log.try_publish(event).map(|_| ()).map_err(|error| {
+        tracing::error!(
+            tail = ?key,
+            error = %error,
+            "replication publication failed; durable tail append not acknowledged"
+        );
+        error.to_string()
+    })
+}
+
 /// Build the tail-append replication events for a written group batch.
-/// Called only from the tail-commit thread; the events are prebuilt so the
-/// sync-mode branch can construct them before the group is consumed by the
-/// fsync and publish them once durability is confirmed.
+/// In synchronous mode the caller supplies only successfully synced groups.
 pub(super) fn build_tail_append_events(
     rep_log: Option<&std::sync::Arc<crate::storage::replication::RepLog>>,
     written: &[WrittenTailGroup],
@@ -947,20 +1126,18 @@ pub(super) fn write_append_group(
         .unwrap_or(0);
     let mut by_tail = HashMap::<TailKey, TailGroupAccumulator>::new();
     for mut command in group {
-        if !has_replication {
-            if let Some(scope) = command.scope.take() {
-                let result = crate::storage::statement_commit::stage_tail_frame(
-                    &scope,
-                    &command.table_dir,
-                    command.id,
-                    &command.partition_key,
-                    command.prepared,
-                );
-                command
-                    .completion
-                    .finish(result.map_err(|error| error.to_string()));
-                continue;
-            }
+        if let Some(scope) = command.scope.take() {
+            let result = crate::storage::statement_commit::stage_tail_frame(
+                &scope,
+                &command.table_dir,
+                command.id,
+                &command.partition_key,
+                command.prepared,
+            );
+            command
+                .completion
+                .finish(result.map_err(|error| error.to_string()));
+            continue;
         }
         // Frame-encoding failure (payload beyond the WAL u32 length field)
         // fails this request like a write error instead of poisoning the
@@ -1044,7 +1221,10 @@ pub(super) fn db_table_from_dir(table_dir: &Path) -> (String, String) {
     (db, table)
 }
 
-pub(super) fn sync_append_group(files: &mut TailFileSet, written: Vec<WrittenTailGroup>) {
+pub(super) fn sync_append_group(
+    files: &mut TailFileSet,
+    mut written: Vec<WrittenTailGroup>,
+) -> Vec<WrittenTailGroup> {
     let mut outcomes: HashMap<TailKey, std::result::Result<(), String>> = HashMap::new();
     for group in &written {
         outcomes.entry(group.key.clone()).or_insert_with(|| {
@@ -1062,12 +1242,56 @@ pub(super) fn sync_append_group(files: &mut TailFileSet, written: Vec<WrittenTai
             result
         });
     }
-    for group in written {
-        let outcome = outcomes.get(&group.key).cloned().unwrap();
-        for completion in group.completions {
-            completion.finish(outcome.clone());
+    // Only failed syncs resolve here. Successful groups stay pending until
+    // the commit thread has processed their replication payloads.
+    written.retain(|group| {
+        match &outcomes[&group.key] {
+            Ok(()) => true,
+            Err(error) => {
+                for completion in &group.completions {
+                    completion.finish(Err(error.clone()));
+                }
+                false
+            }
         }
+    });
+    written
+}
+
+fn sync_dirty_scope(
+    files: &mut TailFileSet,
+    dirty_tails: &mut HashSet<TailKey>,
+    table_dir: Option<&Path>,
+) -> Result<()> {
+    let mut first_error = None;
+    dirty_tails.retain(|key| {
+        if let Some(dir) = table_dir {
+            if key.table_dir != dir {
+                return true;
+            }
+        }
+        match files.sync(key) {
+            Ok(()) => false,
+            Err(error) => {
+                tracing::error!(tail = ?key, error = %error,
+                    "durable tail sync failed; retaining unresolved work");
+                first_error.get_or_insert(error);
+                true
+            }
+        }
+    });
+    if let Some(error) = first_error {
+        return Err(error);
     }
+    // An earlier partial write cannot be repaired by syncing its prefix.
+    if files.poisoned.iter().any(|key| {
+        table_dir.map_or(true, |dir| key.table_dir == dir)
+    }) {
+        return Err(TaibaiError::Storage(
+            "durable tail has an unresolved write or sync failure".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn sync_dirty_tails(
@@ -1075,40 +1299,22 @@ pub(super) fn sync_dirty_tails(
     dirty_tails: &mut HashSet<TailKey>,
     dirty_bytes: &mut usize,
     last_sync: &mut Instant,
-) {
-    for key in std::mem::take(dirty_tails) {
-        if let Err(error) = files.sync(&key) {
-            tracing::error!(
-                tail = ?key,
-                error = %error,
-                "deferred durable tail fsync failed"
-            );
-        }
+) -> Result<()> {
+    let result = sync_dirty_scope(files, dirty_tails, None);
+    // Until per-tail accounting is available, retain a conservative upper bound.
+    if dirty_tails.is_empty() {
+        *dirty_bytes = 0;
     }
-    *dirty_bytes = 0;
     *last_sync = Instant::now();
+    result
 }
 
 pub(super) fn sync_dirty_tails_for_table(
     files: &mut TailFileSet,
     dirty_tails: &mut HashSet<TailKey>,
     table_dir: &Path,
-) {
-    let keys: Vec<TailKey> = dirty_tails
-        .iter()
-        .filter(|key| key.table_dir == table_dir)
-        .cloned()
-        .collect();
-    for key in keys {
-        dirty_tails.remove(&key);
-        if let Err(error) = files.sync(&key) {
-            tracing::error!(
-                tail = ?key,
-                error = %error,
-                "durable tail fsync before barrier evict failed"
-            );
-        }
-    }
+) -> Result<()> {
+    sync_dirty_scope(files, dirty_tails, Some(table_dir))
 }
 
 pub(crate) fn alloc_tail_lsn() -> u64 {
@@ -1138,6 +1344,312 @@ pub(super) fn next_sequence() -> u64 {
         ) {
             Ok(_) => return candidate,
             Err(observed) => current = observed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod commit_outcome_regression {
+    use super::*;
+
+    #[test]
+    fn timeout_does_not_cancel_pending_commit() {
+        let completion = CommitCompletion::new();
+        let timed_out = completion.wait_bounded(Duration::ZERO, Duration::from_secs(1));
+        assert!(matches!(timed_out, Err(TaibaiError::CommitOutcomeUnknown(_))),
+            "a timeout must not authorize a second physical write: {timed_out:?}");
+        assert!(completion.outcome.lock().unwrap().is_none());
+        completion.finish(Ok(()));
+        assert!(completion.wait_bounded(Duration::ZERO, Duration::from_secs(1)).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod ticket_classification_regression {
+    use super::*;
+
+    #[test]
+    fn worker_failure_is_not_queue_rejection() {
+        let completion = CommitCompletion::new();
+        let ticket = TailCommitTicket { completion: Arc::clone(&completion), rejected_at_submit: false };
+        completion.finish(Err("worker failed after accepting the request".into()));
+        assert!(!ticket.is_immediate_failure(),
+            "a worker failure must not be reported as a retryable queue rejection");
+        assert!(ticket.wait().is_err());
+    }
+}
+
+#[cfg(test)]
+mod tail_sync_regression {
+    use super::*;
+
+    fn missing_tail() -> TailKey {
+        TailKey { table_dir: PathBuf::from("test_db/test_table"), id: Uuid::nil() }
+    }
+
+    #[test]
+    fn failed_sync_excludes_replication_and_resolves_all_tickets() {
+        let mut files = TailFileSet::default();
+        let first = CommitCompletion::new();
+        let second = CommitCompletion::new();
+        let key = missing_tail();
+        let group = WrittenTailGroup {
+            key: key.clone(),
+            completions: vec![Arc::clone(&first), Arc::clone(&second)],
+            bytes: 3,
+            rep_payload: Some(TailAppendPayload {
+                db: "test_db".into(),
+                table: "test_table".into(),
+                partition: "p0".into(),
+                memtable_id: key.id,
+                first_lsn: 1,
+                last_lsn: 2,
+                frames: vec![1, 2, 3],
+            }),
+        };
+        let synced = sync_append_group(&mut files, vec![group]);
+        assert!(synced.is_empty(), "failed sync must never authorize replication");
+        for ticket in [first, second] {
+            let outcome = ticket.outcome.lock().unwrap();
+            assert!(matches!(outcome.as_ref(), Some(Err(_))),
+                "every waiting writer must receive the failure");
+        }
+    }
+
+    #[test]
+    fn barrier_sync_failure_retains_dirty_tail() {
+        let mut files = TailFileSet::default();
+        let key = missing_tail();
+        let mut dirty = HashSet::from([key.clone()]);
+        assert!(sync_dirty_tails_for_table(&mut files, &mut dirty, &key.table_dir).is_err());
+        assert!(dirty.contains(&key),
+            "failed barrier must preserve the unresolved durability obligation");
+    }
+
+    #[test]
+    fn unrepairable_partial_write_poison_is_not_cleared_by_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let table_dir = dir.path().to_path_buf();
+        let path = table_dir.join("tail");
+        fs::write(&path, b"prefix").unwrap();
+        // Read-only handle: write_all fails without changing the file and
+        // the repair truncate+sync also fails, leaving an unrepairable tail.
+        let file = fs::File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let key = TailKey { table_dir: table_dir.clone(), id: Uuid::nil() };
+        let mut files = TailFileSet::default();
+        files.open.insert(
+            key.clone(),
+            OpenTail {
+                file,
+                path: path.clone(),
+                partition_key: "p0".into(),
+                pending_rename: None,
+                len,
+            },
+        );
+        let prepared = PreparedTailAppend {
+            wal_payload: None,
+            batch: None,
+            frame: Some(vec![1, 2, 3]),
+            rows: 0,
+        };
+        let completion = CommitCompletion::new();
+        let command = AppendCommand {
+            table_dir: table_dir.clone(),
+            id: key.id,
+            partition_key: "p0".into(),
+            prepared,
+            completion,
+            scope: None,
+        };
+        assert!(files.append(&command).is_err());
+        assert!(files.poisoned.contains(&key));
+        assert!(files.write_failed.contains(&key));
+        assert_eq!(fs::read(&path).unwrap(), b"prefix");
+        assert!(files.sync(&key).is_err(), "sync must not mask a torn write");
+        assert!(files.poisoned.contains(&key));
+
+        let mut dirty = HashSet::from([key.clone()]);
+        assert!(sync_dirty_tails_for_table(&mut files, &mut dirty, &table_dir).is_err());
+        assert!(dirty.contains(&key));
+        assert!(files.poisoned.contains(&key));
+    }
+
+    #[test]
+    fn background_sync_failure_preserves_unresolved_work() {
+        let mut files = TailFileSet::default();
+        let key = missing_tail();
+        let mut dirty = HashSet::from([key.clone()]);
+        let mut bytes = 4096usize;
+        let mut last_sync = Instant::now();
+        assert!(sync_dirty_tails(&mut files, &mut dirty, &mut bytes, &mut last_sync).is_err());
+        assert!(dirty.contains(&key), "background sync must not forget failed tails");
+        assert!(bytes > 0, "unresolved bytes must remain accounted for");
+    }
+}
+
+#[cfg(test)]
+mod tail_retry_regression {
+    use super::*;
+
+    #[test]
+    fn retry_backoff_is_bounded_and_never_busy_spins() {
+        let mut retry = TailSyncRetry::default();
+        let mut now = Instant::now();
+        assert_eq!(retry.remaining(now), None);
+        for millis in [10u64, 20, 40, 80, 160, 320, 640, 1000, 1000, 1000] {
+            let expected = Duration::from_millis(millis);
+            assert_eq!(retry.failed(now), expected);
+            assert_eq!(retry.remaining(now), Some(expected));
+            let before = now + expected - Duration::from_micros(1);
+            assert_eq!(retry.remaining(before), Some(Duration::from_micros(1)));
+            now += expected;
+            assert_eq!(retry.remaining(now), None);
+        }
+    }
+
+    #[test]
+    fn successful_sync_resets_backoff_and_deadline() {
+        let mut retry = TailSyncRetry::default();
+        let now = Instant::now();
+        for _ in 0..12 {
+            retry.failed(now);
+        }
+        assert_eq!(retry.remaining(now), Some(Duration::from_secs(1)));
+        retry.reset();
+        assert_eq!(retry.failures, 0);
+        assert!(retry.deadline.is_none());
+        assert_eq!(retry.remaining(now), None);
+        assert_eq!(retry.failed(now), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn prolonged_failure_cannot_overflow_retry_counter() {
+        let mut retry = TailSyncRetry { failures: u32::MAX, deadline: None };
+        let now = Instant::now();
+        assert_eq!(retry.failed(now), Duration::from_secs(1));
+        assert_eq!(retry.failures, u32::MAX);
+        assert_eq!(retry.remaining(now), Some(Duration::from_secs(1)));
+    }
+}
+
+#[cfg(test)]
+mod tail_shutdown_regression {
+    use super::*;
+
+    fn with_worker<F>(worker: F) -> TailCommitter
+    where
+        F: FnOnce(crossbeam_channel::Receiver<CommitCommand>) + Send + 'static,
+    {
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        let handle = std::thread::spawn(move || worker(receiver));
+        TailCommitter {
+            sender,
+            handle: Mutex::new(Some(handle)),
+            shutdown_result: OnceLock::new(),
+            queued: Arc::new(AtomicUsize::new(0)),
+            rep_log: Arc::new(OnceLock::new()),
+        }
+    }
+
+    #[test]
+    fn shutdown_success_is_idempotent() {
+        for async_fsync in [false, true] {
+            let committer = TailCommitter::start(async_fsync);
+            committer.stop().expect("initial shutdown");
+            committer.stop().expect("repeated shutdown");
+            assert!(committer.handle.lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn shutdown_sync_failure_is_sticky() {
+        let committer = with_worker(|rx| {
+            let CommitCommand::Shutdown { completion } = rx.recv().unwrap() else {
+                panic!("expected shutdown command");
+            };
+            let mut files = TailFileSet::default();
+            let key = TailKey {
+                table_dir: PathBuf::from("shutdown_test/missing_tail"),
+                id: Uuid::nil(),
+            };
+            let mut dirty = HashSet::from([key.clone()]);
+            let mut bytes = 4096usize;
+            let mut last_sync = Instant::now();
+            let outcome = sync_dirty_tails(
+                &mut files, &mut dirty, &mut bytes, &mut last_sync,
+            );
+            assert!(outcome.is_err());
+            assert!(dirty.contains(&key));
+            assert!(bytes > 0);
+            completion.finish(outcome.map_err(|error| {
+                format!("shutdown sync failure: {error}")
+            }));
+        });
+        let first = committer.stop().unwrap_err().to_string();
+        let second = committer.stop().unwrap_err().to_string();
+        assert!(first.contains("shutdown sync failure"), "{first}");
+        assert_eq!(first, second);
+        assert!(committer.handle.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn shutdown_worker_panic_is_sticky() {
+        let committer = with_worker(|rx| {
+            let _command = rx.recv().unwrap();
+            panic!("injected commit worker failure");
+        });
+        let first = committer.stop().unwrap_err().to_string();
+        assert!(first.contains("panicked"), "{first}");
+        assert_eq!(first, committer.stop().unwrap_err().to_string());
+    }
+
+    #[test]
+    fn shutdown_missing_ack_is_not_success() {
+        let committer = with_worker(|rx| {
+            let _command = rx.recv().unwrap();
+        });
+        let first = committer.stop().unwrap_err().to_string();
+        assert!(first.contains("acknowledgement missing"), "{first}");
+        assert_eq!(first, committer.stop().unwrap_err().to_string());
+    }
+
+    #[test]
+    fn shutdown_disconnected_worker_is_not_success() {
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
+        let committer = with_worker(move |rx| {
+            drop(rx);
+            ready_tx.send(()).unwrap();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let first = committer.stop().unwrap_err().to_string();
+        assert!(first.contains("disconnected"), "{first}");
+        assert_eq!(first, committer.stop().unwrap_err().to_string());
+    }
+
+    #[test]
+    fn concurrent_shutdown_observes_one_failure() {
+        let committer = Arc::new(with_worker(|rx| {
+            let CommitCommand::Shutdown { completion } = rx.recv().unwrap() else {
+                panic!("expected shutdown command");
+            };
+            completion.finish(Err("injected durable sync failure".to_owned()));
+        }));
+        let gate = Arc::new(std::sync::Barrier::new(5));
+        let callers: Vec<_> = (0..4).map(|_| {
+            let committer = Arc::clone(&committer);
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                gate.wait();
+                committer.stop().unwrap_err().to_string()
+            })
+        }).collect();
+        gate.wait();
+        let expected = committer.stop().unwrap_err().to_string();
+        assert!(expected.contains("injected durable sync failure"));
+        for caller in callers {
+            assert_eq!(expected, caller.join().unwrap());
         }
     }
 }

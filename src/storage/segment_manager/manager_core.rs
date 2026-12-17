@@ -82,61 +82,57 @@ impl SegmentManager {
     pub fn with_config(data_dir: &Path, config: SegmentConfig) -> Result<Self> {
         let mut tables = HashMap::new();
 
-        if data_dir.exists() {
-            if let Ok(dbs) = std::fs::read_dir(data_dir) {
-                for db_entry in dbs.flatten() {
-                    if !db_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+        // Do not expose table state until every legacy log and the root-wide
+        // decision have been replayed. Enumeration errors must stop startup.
+        let mut discovered = Vec::new();
+        if data_dir.try_exists()? {
+            for db_entry in std::fs::read_dir(data_dir)? {
+                let db_entry = db_entry?;
+                if !db_entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let db_name = db_entry.file_name().to_string_lossy().into_owned();
+                if db_name.starts_with('.') || matches!(db_name.as_str(), "meta" | "wal") {
+                    continue;
+                }
+                for tbl_entry in std::fs::read_dir(db_entry.path())? {
+                    let tbl_entry = tbl_entry?;
+                    if !tbl_entry.file_type()?.is_dir() {
                         continue;
                     }
-                    let db_name = db_entry.file_name().to_string_lossy().to_string();
-                    if db_name.starts_with('.') || db_name == "meta" || db_name == "wal" {
+                    let table_name = tbl_entry.file_name().to_string_lossy().into_owned();
+                    if matches!(
+                        table_name.as_str(),
+                        ".taibai-drop-tombstones"
+                            | ".taibai-truncate-tombstones"
+                            | ".taibai-partition-tombstones"
+                            | ".taibai-rename-tombstones"
+                    ) {
                         continue;
                     }
-                    let db_dir = data_dir.join(&db_name);
-                    if let Ok(tables_dir) = std::fs::read_dir(&db_dir) {
-                        for tbl_entry in tables_dir.flatten() {
-                            if !tbl_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                                continue;
-                            }
-                            let table_name = tbl_entry.file_name().to_string_lossy().to_string();
-                            if matches!(
-                                table_name.as_str(),
-                                ".taibai-drop-tombstones"
-                                    | ".taibai-truncate-tombstones"
-                                    | ".taibai-partition-tombstones"
-                                    | ".taibai-rename-tombstones"
-                            ) {
-                                continue;
-                            }
-                            let tbl_dir = tbl_entry.path();
-                            cleanup_incomplete_compaction_files(&tbl_dir);
-                            recover_replace_journals(&tbl_dir);
-                            // 旧版本把删除写在 footer 里，重写之前留 `<段>.del` 日志；
-                            // 升级后先把那一刻留在磁盘上的收尾（可能改写 footer）。
-                            crate::storage::segment::reader::recover_legacy_delete_journals(
-                                &tbl_dir,
-                            );
-                            // 先重放语句提交日志：删除向量日志、索引增量与 tail
-                            // 帧都可能在语句提交记录里，组件加载器必须看到它们。
-                            crate::storage::statement_commit::recover_table(&tbl_dir)?;
-                            // 重放删除向量。未定稿的多腿语句按水位裁决，要读磁盘上的
-                            // 事务日志，所以必须在 durable tail 恢复之前；段文件被 DDL
-                            // 恢复搬回原位之后才轮到这里，所以也必须排在它之后。
-                            crate::storage::deletion_vector::load_table(&tbl_dir)?;
-                            let max_seq = discover_max_seq(&tbl_dir);
-                            let partition_seq = discover_max_partition_seq(&tbl_dir);
-                            let key = table_key(&db_name, &table_name);
-                            tables.insert(
-                                key,
-                                Arc::new(TableSegmentState::with_partition_seq(
-                                    max_seq,
-                                    partition_seq,
-                                )),
-                            );
-                        }
-                    }
+                    let tbl_dir = tbl_entry.path();
+                    cleanup_incomplete_compaction_files(&tbl_dir);
+                    recover_replace_journals(&tbl_dir);
+                    crate::storage::segment::reader::recover_legacy_delete_journals(&tbl_dir);
+                    crate::storage::statement_commit::recover_table(&tbl_dir)?;
+                    discovered.push((db_name.clone(), table_name, tbl_dir));
                 }
             }
+        }
+
+        crate::storage::statement_commit::transaction::recover_pending(data_dir)?;
+
+        // Legacy provisional deletions still need their on-disk watermark
+        // checks before durable-tail recovery consumes the evidence.
+        for (db_name, table_name, tbl_dir) in discovered {
+            crate::storage::deletion_vector::load_table(&tbl_dir)?;
+            let max_seq = discover_max_seq(&tbl_dir);
+            let partition_seq = discover_max_partition_seq(&tbl_dir);
+            let key = table_key(&db_name, &table_name);
+            tables.insert(
+                key,
+                Arc::new(TableSegmentState::with_partition_seq(max_seq, partition_seq)),
+            );
         }
 
         let flush_stop = Arc::new(AtomicBool::new(false));
@@ -1986,6 +1982,28 @@ impl SegmentManager {
         targets: &[DeleteTarget],
         kind: &StatementKind,
     ) -> Result<DeletePublication> {
+        self.publish_deletes_with(targets, |states, replicate| {
+            deletion_vector::publish(states, kind, replicate)
+        })
+    }
+
+    /// The coordinator must run even with no segment targets: the statement
+    /// can still contain private images or pending memtable replacements.
+    pub(crate) fn publish_deletes_transactional(
+        &self,
+        targets: &[DeleteTarget],
+        commit: impl for<'a> FnOnce(Box<dyn FnOnce() + 'a>) -> Result<()>,
+    ) -> Result<DeletePublication> {
+        self.publish_deletes_with(targets, |states, replicate| {
+            deletion_vector::publish_transactional(states, replicate, commit)
+        })
+    }
+
+    fn publish_deletes_with(
+        &self,
+        targets: &[DeleteTarget],
+        publish: impl FnOnce(&[SegmentTarget<'_>], bool) -> Result<deletion_vector::Publication>,
+    ) -> Result<DeletePublication> {
         // The cached reader supplies the footer's own state, which the vector
         // is layered on — the very reader the caller computed its target
         // from, under the same table lock. On an active segment a cache miss
@@ -2008,7 +2026,7 @@ impl SegmentManager {
                 target: &target.bitmap,
             })
             .collect();
-        let publication = deletion_vector::publish(&states, kind, self.rep_log().is_some())?;
+        let publication = publish(&states, self.rep_log().is_some())?;
         // 段 ID 用来把删除数记进清单；必须在 reader 释放前取。
         let ids: Vec<uuid::Uuid> = readers.iter().map(|reader| reader.segment_id()).collect();
         drop(readers);
@@ -2211,10 +2229,26 @@ impl SegmentManager {
         tables: &[String],
         f: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        let mut keys = tables
-            .iter()
-            .map(|table| table_key(db, table))
-            .collect::<Vec<_>>();
+        let keys = tables.iter().map(|table| table_key(db, table)).collect();
+        self.with_sorted_mutation_keys(keys, f)
+    }
+
+    /// Acquire every participating table in the same global order as DDL.
+    /// Callers already holding a mutation lock must not re-enter this path.
+    pub(crate) fn with_transaction_mutation_locks<T>(
+        &self,
+        tables: &[(String, String)],
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let keys = tables.iter().map(|(db, table)| table_key(db, table)).collect();
+        self.with_sorted_mutation_keys(keys, f)
+    }
+
+    fn with_sorted_mutation_keys<T>(
+        &self,
+        mut keys: Vec<String>,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         keys.sort();
         keys.dedup();
         let states = keys

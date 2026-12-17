@@ -504,19 +504,7 @@ pub(crate) fn exec_update_with_timezone(
                 .sum(),
         )?;
 
-        // Phase 2a, ordered for statement atomicity:
-        //   1. Stage the images into a PRIVATE transaction (invisible until
-        //      its commit; nothing durable is rewritten).
-        //   2. Tombstone the matched rows (every segment switches together,
-        //      so an IO failure publishes nothing).
-        //   3. Publish the staged rows with one commit.
-        // Any failure before step 3 rolls the private transaction back and
-        // the table is exactly as before. The previous order (footers first,
-        // images second) had no undo once the footers were fsynced: a failed
-        // image insert left the matched rows tombstoned with no replacement
-        // — the client saw an error but the rows were gone.
-        // Row count stays net-zero for an UPDATE: tombstones are not counted
-        // and the staged inserts skip the catalog.
+        // Stage private images; deletes and replacements join their decision.
         let image_txn = engine.alloc_txn_id();
         let image_batches = std::mem::take(&mut segment_plan.image_batches);
         // Stage the images and collect their durability watermark in ONE
@@ -577,108 +565,57 @@ pub(crate) fn exec_update_with_timezone(
                 return Err(error);
             }
         };
-        let image_watermark = staged_images.watermark;
-        // Same id the staging ran under; read from the outcome so the pair
-        // cannot drift apart at a call site.
         let image_txn = staged_images.txn_id;
-        // Durability watermark for the provisional delete statement: the staged
-        // images live in the private transaction's memtables; once their tails
-        // are durable, recovery may keep the tombstones (roll forward),
-        // otherwise it revives the pre-statement rows (roll back).
-        if !segment_plan.footers.is_empty() {
-            mutation_started.set(true);
-        }
-        let provisional = match segment_plan.apply_footers_deferred(mgr, image_watermark.as_slice()) {
-            Ok(provisional) => provisional,
-            Err(error) => {
-                // 没有一个段的删除发出去；丢弃暂存的新行（仍然不可见），同上。
-                if let Err(rollback_error) = engine.batch_writer().rollback_txn(image_txn) {
-                    tracing::error!(
-                        db,
-                        table,
-                        txn_id = image_txn,
-                        error = %rollback_error,
-                        "UPDATE delete-apply rollback failed; staged images may linger invisibly"
-                    );
-                }
-                let _ = engine.txn_mutations().remove(image_txn);
+        let targets = segment_plan.delete_targets();
+        let commit_result = (|| -> Result<()> {
+            // All fallible preparation precedes the durable decision. The
+            // mutation gate stays held until every prepared change is visible.
+            let mut replacements = Vec::with_capacity(memtable_updates.len());
+            for (memtable, batch, matched_rows, assigned_pairs) in memtable_updates {
+                let install = memtable.prepare_update_replacement(batch.clone())?;
+                engine.batch_writer().update_memtable_tail_rows(
+                    &memtable,
+                    &matched_rows,
+                    &assigned_pairs,
+                    &batch,
+                )?;
+                replacements.push(install);
+            }
+            // The delete coordinator also calls commit for an empty target
+            // list, so memtable-only UPDATE uses the same decision boundary.
+            mgr.publish_deletes_transactional(&targets, |install_deletes| {
+                engine.batch_writer().commit_locked_statement_with_publish(
+                    image_txn,
+                    db,
+                    table,
+                    || {
+                        mutation_started.set(true);
+                        install_deletes();
+                        for install in replacements {
+                            install();
+                        }
+                    },
+                )
+            })?;
+            Ok(())
+        })();
+        if let Err(error) = commit_result {
+            if error.requires_commit_recovery() {
+                // A durable decision may already exist. Never undo it or
+                // convert it into an ordinary retryable statement failure.
+                mutation_started.set(true);
                 return Err(error);
             }
-        };
-        if let Err(error) = engine.batch_writer().commit_txn_under_table_lock(image_txn) {
-            // The visibility flip inside commit may already have happened
-            // (ambiguous commit — the engine's established semantics for a
-            // failed durable-tail wait). The statement's effects are
-            // consistent either way: tombstoned + images visible, or neither.
-            // The unsettled delete statement is left for startup recovery to
-            // judge by watermark. Nothing to roll back here.
-            tracing::error!(
-                db,
-                table,
-                txn_id = image_txn,
-                error = %error,
-                "UPDATE image commit failed after deletes applied; transaction fate ambiguous"
-            );
+            if let Err(rollback_error) = engine.batch_writer().rollback_txn(image_txn) {
+                tracing::error!(
+                    db, table, txn_id = image_txn, error = %rollback_error,
+                    "UPDATE preparation rollback failed"
+                );
+            }
             let _ = engine.txn_mutations().remove(image_txn);
             return Err(error);
         }
         let _ = engine.txn_mutations().remove(image_txn);
-        // The commit is durable: the tombstone leg is now unconditionally
-        // correct.
-        if let Some(provisional) = &provisional {
-            mgr.settle_deletes(provisional);
-        }
-
-        let mut tail_persist_failed = false;
-        for (memtable, batch, matched_rows, assigned_pairs) in memtable_updates {
-            mutation_started.set(true);
-            // Durable side BEFORE the in-memory swap: the segment rewrites
-            // above already committed the new values, so a crash between the
-            // two steps must not let recovery restore the pre-update tail
-            // next to them. This loop runs under the table/partition
-            // mutation lock, so no flush can invalidate `batch` in between.
-            // The incremental `.upd` sidecar costs O(affected rows) instead
-            // of a whole-tail rewrite (quadratic for repeated small UPDATEs
-            // on a large memtable). A tail write failure still swaps in
-            // memory and falls back to the flush below (same degradation as
-            // before).
-            if let Err(error) = engine.batch_writer().update_memtable_tail_rows(
-                &memtable,
-                &matched_rows,
-                &assigned_pairs,
-                &batch,
-            ) {
-                tail_persist_failed = true;
-                tracing::warn!(
-                    db,
-                    table,
-                    error = %error,
-                    "UPDATE durable tail write failed; flushing target table"
-                );
-            }
-            if !memtable.replace_pending_batch(batch) {
-                return Err(TaibaiError::Internal(format!(
-                    "memtable for '{}.{}' left pending state during UPDATE",
-                    db, table
-                )));
-            }
-        }
-        if tail_persist_failed {
-            // Partition-pruned UPDATEs run under the target partition's lock
-            // only; flushing the whole table with the "table lock held"
-            // freeze would race concurrent appends in OTHER partitions.
-            // Flush just the pruned partition, whose appenders this
-            // statement's partition lock already excludes.
-            if let Some(partition) = target_partition_key.filter(|key| !key.is_empty()) {
-                engine
-                    .batch_writer()
-                    .flush_partition_under_partition_lock(db, table, partition)?;
-            } else {
-                engine
-                    .batch_writer()
-                    .flush_table_under_table_lock(db, table)?;
-            }
-        }
 
         // Incremental index maintenance, both halves, still under the
         // mutation lock: retire the old (key -> segment position) entries
@@ -1264,43 +1201,15 @@ fn plan_segment_rows_for_reinsert(
 }
 
 impl SegmentReinsertPlan {
-    /// Phase 2a: tombstone every collected row as ONE provisional delete
-    /// statement — its record carries the statement's image watermark and
-    /// stays revocable until the caller settles it after the images are
-    /// durable. A crash anywhere in between is judged at startup by that
-    /// watermark (`storage::deletion_vector::load_table`).
-    ///
-    /// Every segment switches together, so an IO error here leaves the table
-    /// exactly as it was: nothing to undo.
-    fn apply_footers_deferred(
-        &self,
-        mgr: &crate::storage::segment_manager::SegmentManager,
-        image_checks: &[crate::storage::deletion_vector::ImageDurabilityCheck],
-    ) -> Result<Option<crate::storage::segment_manager::ProvisionalDeletes>> {
-        // Matched segment rows imply staged image rows imply a non-empty
-        // watermark. An empty watermark here means the collection ran before
-        // the staging (the regression this asserts against): the statement
-        // could never be proven durable, and any crash in the
-        // commit→settle window would resurrect the old rows next to the
-        // committed images.
-        debug_assert!(
-            self.footers.is_empty() || !image_checks.is_empty(),
-            "provisional deletes of a matched UPDATE must carry a non-empty image watermark"
-        );
-        let targets: Vec<crate::storage::segment_manager::DeleteTarget> = self
+    fn delete_targets(&self) -> Vec<crate::storage::segment_manager::DeleteTarget> {
+        self
             .footers
             .iter()
             .map(|(seg_path, new_bitmap, ..)| crate::storage::segment_manager::DeleteTarget {
                 path: seg_path.clone(),
                 bitmap: new_bitmap.clone(),
             })
-            .collect();
-        let publication = mgr.publish_deletes(
-            &targets,
-            &crate::storage::deletion_vector::StatementKind::Provisional(
-                image_checks.to_vec(),
-            ),
-        )?;
-        Ok(publication.provisional)
+            .collect()
     }
+
 }

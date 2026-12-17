@@ -611,36 +611,77 @@ pub(crate) struct Publication {
     pub provisional: Option<u64>,
 }
 
-/// 把一批段的可见删除状态设置成各自的目标——「footer 位图 ∪ 删除向量」的绝对位图。
-/// 它们同属一条语句：净变化写成一条日志记录、fsync 一次，之后才一起切换内存快照，
-/// 所以要么全部生效、要么全不生效。`replicate` 为真（主库带复制日志）时回执才带上
-/// 各段的绝对位图，供复制事件带走；不复制的主库和备库不为它分配整段的内存。
-pub(crate) fn publish(
-    targets: &[SegmentTarget<'_>],
-    kind: &StatementKind,
-    replicate: bool,
-) -> Result<Publication> {
-    let mut publication = Publication {
-        outcomes: Vec::with_capacity(targets.len()),
-        provisional: None,
-    };
-    let Some(first) = targets.first() else {
-        return Ok(publication);
-    };
-    let table_dir = table_dir_of(first.path)?;
-    let key = registry_key(&table_dir);
-    if targets.iter().any(|target| {
-        target
-            .path
-            .parent()
-            .is_none_or(|dir| registry_key(dir) != key)
-    }) {
-        return Err(TaibaiError::Internal(
-            "a delete statement must target segments of a single table".into(),
-        ));
+/// Install an already prepared vector set. The caller owns the write-side
+/// state guard. Never append records or enter a checkpoint here: transaction
+/// publication may already own the non-reentrant finalize lock.
+fn install_vectors_locked(
+    table: &TableDeletions,
+    state: &mut TableState,
+    switched: &[(Uuid, PathBuf, Option<Arc<DeletionVector>>)],
+    stmt: u64,
+    checks: Option<Vec<ImageDurabilityCheck>>,
+    publication: &mut Publication,
+) {
+    for (id, path, vector) in switched {
+        match vector {
+            Some(vector) => {
+                state.segments.insert(
+                    *id,
+                    SegmentEntry {
+                        path: path.clone(),
+                        vector: Arc::clone(vector),
+                    },
+                );
+            }
+            None => {
+                state.segments.remove(id);
+            }
+        }
     }
-    let table = table_store_create(&table_dir);
-    let mut state = lock_state(&table);
+    // 这次发布盖住了别的未定稿语句在这些段上的记录：那些记录的结果已经成了这次
+    // 发布的底，所以它们从此不能再在这些段上撤销。
+    let touched: Vec<Uuid> = switched.iter().map(|(id, _, _)| *id).collect();
+    for pending in state.statements.values_mut() {
+        pending.segments.retain(|id| !touched.contains(id));
+    }
+    if let Some(checks) = checks {
+        state.statements.insert(
+            stmt,
+            PendingStatement {
+                checks,
+                segments: touched,
+            },
+        );
+        publication.provisional = Some(stmt);
+    }
+    {
+        let mut vectors = lock_vectors(table);
+        for (id, _, vector) in switched {
+            match vector {
+                Some(vector) => {
+                    vectors.insert(*id, Arc::clone(vector));
+                }
+                None => {
+                    vectors.remove(id);
+                }
+            }
+        }
+    }
+}
+
+struct PreparedVectors {
+    changes: Vec<SegmentChange>,
+    switched: Vec<(Uuid, PathBuf, Option<Arc<DeletionVector>>)>,
+}
+
+/// Compute changes without appending the deletion log or switching the read view.
+/// Keep the state guard until installation or abort. Segment ID lookup may perform I/O.
+fn prepare_vectors_locked(
+    state: &TableState,
+    targets: &[SegmentTarget<'_>],
+    replicate: bool,
+    publication: &mut Publication,
+) -> Result<PreparedVectors> {
     let mut changes = Vec::new();
     // (段 ID, 段文件, 发布后的向量)：整条记录落盘之后才一起切换。
     let mut switched: Vec<(Uuid, PathBuf, Option<Arc<DeletionVector>>)> = Vec::new();
@@ -695,6 +736,41 @@ pub(crate) fn publish(
             changed: true,
         });
     }
+    Ok(PreparedVectors { changes, switched })
+}
+
+/// 把一批段的可见删除状态设置成各自的目标——「footer 位图 ∪ 删除向量」的绝对位图。
+/// 它们同属一条语句：净变化写成一条日志记录、fsync 一次，之后才一起切换内存快照，
+/// 所以要么全部生效、要么全不生效。`replicate` 为真（主库带复制日志）时回执才带上
+/// 各段的绝对位图，供复制事件带走；不复制的主库和备库不为它分配整段的内存。
+pub(crate) fn publish(
+    targets: &[SegmentTarget<'_>],
+    kind: &StatementKind,
+    replicate: bool,
+) -> Result<Publication> {
+    let mut publication = Publication {
+        outcomes: Vec::with_capacity(targets.len()),
+        provisional: None,
+    };
+    let Some(first) = targets.first() else {
+        return Ok(publication);
+    };
+    let table_dir = table_dir_of(first.path)?;
+    let key = registry_key(&table_dir);
+    if targets.iter().any(|target| {
+        target
+            .path
+            .parent()
+            .is_none_or(|dir| registry_key(dir) != key)
+    }) {
+        return Err(TaibaiError::Internal(
+            "a delete statement must target segments of a single table".into(),
+        ));
+    }
+    let table = table_store_create(&table_dir);
+    let mut state = lock_state(&table);
+    let PreparedVectors { changes, switched } =
+        prepare_vectors_locked(&state, targets, replicate, &mut publication)?;
     if switched.is_empty() {
         return Ok(publication);
     }
@@ -711,52 +787,7 @@ pub(crate) fn publish(
         },
         true,
     )?;
-    // 日志已经落盘，从这一步起不再有失败路径。
-    for (id, path, vector) in &switched {
-        match vector {
-            Some(vector) => {
-                state.segments.insert(
-                    *id,
-                    SegmentEntry {
-                        path: path.clone(),
-                        vector: Arc::clone(vector),
-                    },
-                );
-            }
-            None => {
-                state.segments.remove(id);
-            }
-        }
-    }
-    // 这次发布盖住了别的未定稿语句在这些段上的记录：那些记录的结果已经成了这次
-    // 发布的底，所以它们从此不能再在这些段上撤销。
-    let touched: Vec<Uuid> = switched.iter().map(|(id, _, _)| *id).collect();
-    for pending in state.statements.values_mut() {
-        pending.segments.retain(|id| !touched.contains(id));
-    }
-    if let Some(checks) = checks {
-        state.statements.insert(
-            stmt,
-            PendingStatement {
-                checks,
-                segments: touched,
-            },
-        );
-        publication.provisional = Some(stmt);
-    }
-    {
-        let mut vectors = lock_vectors(&table);
-        for (id, _, vector) in &switched {
-            match vector {
-                Some(vector) => {
-                    vectors.insert(*id, Arc::clone(vector));
-                }
-                None => {
-                    vectors.remove(id);
-                }
-            }
-        }
-    }
+    install_vectors_locked(&table, &mut state, &switched, stmt, checks, &mut publication);
     drain_superseded(&mut state, &table);
     drop(state);
     maybe_checkpoint(&table);
@@ -1209,3 +1240,69 @@ pub(crate) fn unsettled_statements(table_dir: &Path) -> usize {
 
 #[cfg(test)]
 mod tests;
+
+/// The caller owns the table mutation gate. The coordinator must consume
+/// the installation callback exactly once, after materialization and before
+/// making image rows visible. A transaction decision, not a provisional
+/// image watermark, is the durability proof for these records.
+pub(crate) fn publish_transactional(
+    targets: &[SegmentTarget<'_>],
+    replicate: bool,
+    commit: impl for<'a> FnOnce(Box<dyn FnOnce() + 'a>) -> Result<()>,
+) -> Result<Publication> {
+    let mut publication = Publication {
+        outcomes: Vec::with_capacity(targets.len()),
+        provisional: None,
+    };
+    let Some(first) = targets.first() else {
+        commit(Box::new(|| {}))?;
+        return Ok(publication);
+    };
+    let table_dir = table_dir_of(first.path)?;
+    let key = registry_key(&table_dir);
+    if targets.iter().any(|target| {
+        target.path.parent().is_none_or(|dir| registry_key(dir) != key)
+    }) {
+        return Err(TaibaiError::Internal(
+            "transactional deletes must target a single table".into(),
+        ));
+    }
+    let table = table_store_create(&table_dir);
+    let mut state = lock_state(&table);
+    let PreparedVectors { changes, switched } =
+        prepare_vectors_locked(&state, targets, replicate, &mut publication)?;
+    if switched.is_empty() {
+        drop(state);
+        commit(Box::new(|| {}))?;
+        return Ok(publication);
+    }
+    let stmt = state.next_stmt;
+    let next_stmt = stmt.checked_add(1).ok_or_else(|| {
+        TaibaiError::Internal("deletion vector statement ID exhausted".into())
+    })?;
+    let frame = log::encode_frame(&Record::Statement {
+        stmt,
+        checks: None,
+        changes,
+    });
+    crate::storage::statement_commit::stage_required_append(
+        &table.log_path,
+        Some(log::LOG_MAGIC),
+        &frame,
+    )?;
+    let bytes = frame.len() as u64;
+    drop(frame);
+    // Reserve the ID even if the decision later becomes ambiguous. A gap
+    // is safe; reusing an ID that might already be durable is not.
+    state.next_stmt = next_stmt;
+    commit(Box::new(|| {
+        state.appended_since_checkpoint = state.appended_since_checkpoint.saturating_add(bytes);
+        install_vectors_locked(&table, &mut state, &switched, stmt, None, &mut publication);
+    }))?;
+    // Never enter checkpoint or append another record in the callback:
+    // the transaction coordinator may still hold the finalize lock there.
+    drain_superseded(&mut state, &table);
+    drop(state);
+    maybe_checkpoint(&table);
+    Ok(publication)
+}

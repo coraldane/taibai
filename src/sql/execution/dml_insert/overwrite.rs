@@ -222,6 +222,7 @@ pub fn exec_insert_overwrite(
                 .commit_txn_submit_under_table_lock(internal_txn_id)
             {
                 Ok(pending_commits) => pending_commits,
+                Err(error) if error.requires_commit_recovery() => return Err(error),
                 Err(error) => {
                     rollback_replace_under_table_lock(
                         engine,
@@ -258,6 +259,9 @@ pub fn exec_insert_overwrite(
         .batch_writer()
         .wait_pending_tail_commits(pending_commits)
     {
+        if error.requires_commit_recovery() {
+            return Err(error);
+        }
         let rollback_result = engine
             .segment_mgr()
             .with_table_mutation_lock(db, table, || {

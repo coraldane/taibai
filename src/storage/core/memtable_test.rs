@@ -373,3 +373,90 @@ fn masking_is_idempotent_and_spill_refuses_masked_memtables() {
     // strand the mask, so the spill must refuse.
     assert!(!memtable.spill_to_tail(tail_path));
 }
+
+#[test]
+fn commit_keeps_memtable_pinned_until_finalization() {
+    let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
+    let manager = MemTableManager::new(10_000, 0, 2, 3600);
+    let registry = Arc::new(crate::storage::core::txn_mutations::TxnMutationRegistry::new());
+    manager.set_txn_mutations(Arc::clone(&registry));
+    let mt = manager.get_or_create("main", "t", "p1", &schema);
+    mt.append(&batch(&schema, &[10, 20, 30])).unwrap();
+    registry
+        .register_memtable_tombstones(9, "main", "t", None, Arc::clone(&mt), [1u32])
+        .unwrap();
+    let assert_protected = || {
+        assert!(registry.is_memtable_pinned(mt.id()));
+        assert!(registry.table_pinned_by_other(10, "main", "t"));
+        assert!(!registry.table_pinned_by_other(9, "main", "t"));
+        assert!(manager.get_flushable_by_table("main", "t").is_empty());
+        assert!(manager.get_all_pending().iter().all(|m| m.id() != mt.id()));
+    };
+    assert_protected();
+    // Abandoning read-only preparation restores the plan without a pin gap.
+    let lease = registry.begin_commit(9).unwrap().unwrap();
+    assert_protected();
+    assert!(registry.begin_commit(9).is_err());
+    drop(lease);
+    assert_protected();
+
+    // Applying keeps the same pins until durable finalization.
+    let mut lease = registry.begin_commit(9).unwrap().unwrap();
+    lease.begin_apply().unwrap();
+    assert_protected();
+    assert!(registry.begin_commit(9).is_err());
+    lease.finish();
+    assert!(!registry.is_memtable_pinned(mt.id()));
+    assert!(manager.get_flushable_by_table("main", "t").iter().any(|m| m.id() == mt.id()));
+}
+
+#[test]
+fn transaction_targets_are_private_until_group_publish() {
+    let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
+    let manager = MemTableManager::new(10_000, 60, 2, 3600);
+    let a = manager.get_or_create_with_txn("main", "a", "", &schema, 77);
+    let b = manager.get_or_create_with_txn("main", "b", "", &schema, 77);
+    let other = manager.get_or_create_with_txn("main", "c", "", &schema, 88);
+    a.append(&batch(&schema, &[1])).unwrap();
+    b.append(&batch(&schema, &[2])).unwrap();
+    other.append(&batch(&schema, &[3])).unwrap();
+
+    let targets = manager.transaction_targets(77);
+    assert_eq!(targets.len(), 2);
+    assert!(targets.iter().any(|mt| Arc::ptr_eq(mt, &a)));
+    assert!(targets.iter().any(|mt| Arc::ptr_eq(mt, &b)));
+    assert!(manager.transaction_targets(0).is_empty());
+    for mt in [&a, &b] {
+        assert_eq!(mt.visibility(), TxnVisibility::Uncommitted(77));
+        assert_eq!(mt.txn_id(), 77);
+    }
+    assert!(manager.committed_pending_memtables().is_empty());
+
+    manager.publish_transaction_targets(&targets);
+    for mt in [&a, &b] {
+        assert_eq!(mt.visibility(), TxnVisibility::Committed);
+        assert_eq!(mt.txn_id(), 0);
+    }
+    assert!(manager.transaction_targets(77).is_empty());
+    assert_eq!(manager.committed_pending_memtables().len(), 2);
+    assert_eq!(other.visibility(), TxnVisibility::Uncommitted(88));
+    assert_eq!(other.txn_id(), 88);
+}
+
+#[test]
+fn discarded_transaction_preparation_preserves_rollback() {
+    let schema = Schema::new(vec![ColumnDef::new("id", DataType::Int64)]);
+    let manager = MemTableManager::new(10_000, 60, 2, 3600);
+    let a = manager.get_or_create_with_txn("main", "a", "", &schema, 99);
+    let b = manager.get_or_create_with_txn("main", "b", "", &schema, 99);
+    a.append(&batch(&schema, &[1, 2])).unwrap();
+    b.append(&batch(&schema, &[3])).unwrap();
+    let targets = manager.transaction_targets(99);
+    assert_eq!(targets.len(), 2);
+    drop(targets);
+    assert_eq!(manager.transaction_targets(99).len(), 2);
+    assert!(manager.committed_pending_memtables().is_empty());
+    assert_eq!(manager.rollback_txn(99), 3);
+    assert!(manager.transaction_targets(99).is_empty());
+    assert!(manager.committed_pending_memtables().is_empty());
+}

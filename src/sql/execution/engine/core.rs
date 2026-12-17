@@ -41,6 +41,7 @@ impl Engine {
         pubsub_settings: crate::common::config::PubSubSettings,
         hot_warmup_enabled: bool,
     ) -> Result<Self> {
+        crate::storage::replication::bootstrap::recover_install(data_dir)?;
         crate::sql::execution::ddl::recover_database_drop_tombstones(data_dir)?;
         let mut catalogs = HashMap::new();
         let meta_dir = data_dir.join("meta");
@@ -173,13 +174,13 @@ impl Engine {
                 replication_settings.ring_capacity,
                 replication_settings.ring_max_bytes,
                 data_dir,
-            ));
+            )?);
             batch_writer.set_rep_log(Arc::clone(&log));
             segment_mgr.set_rep_log(Arc::clone(&log));
             // Memtable-level sidecars (`.del` / `.upd`) ship verbatim from
             // the durable-tail module; the standby's identical frame
             // history makes the same bytes apply to the same rows.
-            crate::storage::core::durable_tail::set_rep_log(Arc::clone(&log));
+            crate::storage::core::durable_tail::set_rep_log(data_dir, Arc::clone(&log));
             // 清单提交也必须镜像：备机按清单版本号对账（步 6 影子阶段）。
             // 设置后清单一律开启、提交 fsync。
             crate::storage::manifest::shadow::set_replication_sink(data_dir, Arc::clone(&log));
@@ -260,6 +261,7 @@ impl Engine {
             txn_mutations,
             rep_log,
             read_only: AtomicBool::new(false),
+            shutdown_result: None,
             auto_compact_supervisor: Mutex::new(auto_compact_supervisor),
             // Registered post-construction by `start_close_of_day_scheduler`
             // (the engine is Arc-wrapped by then).

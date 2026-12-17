@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 use crate::common::error::{Result, TaibaiError};
 use crate::storage::core::durable_tail::PreparedTailAppend;
+use crate::storage::replication::ReplicationEvent;
+use crate::storage::segment::meta::{atomic_replace, sync_parent_dir};
 
 const COMMIT_MAGIC: &[u8; 8] = b"TBSCOM01";
 const COMMIT_DIR: &str = "statement_commit";
@@ -44,6 +46,10 @@ struct StagedOp {
     /// here races with a concurrent scope staging the same new file, and both
     /// would prepend magic, leaving it mid-file after both commits append.
     magic_hint: Option<Vec<u8>>,
+    /// Replication event corresponding to this staged write. Emitted only
+    /// after the statement commit log is durable and its ops materialized,
+    /// so a failed or rolled-back statement never leaks to standbys.
+    replication_event: Option<ReplicationEvent>,
 }
 
 #[cfg(test)]
@@ -201,6 +207,10 @@ fn finalize_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+pub(crate) fn ensure_no_pending_decision(path: &Path) -> Result<()> {
+    transaction::ensure_no_pending_decision(path)
+}
+
 fn log_path(table_dir: &Path) -> PathBuf {
     table_dir.join(COMMIT_DIR).join(COMMIT_FILE)
 }
@@ -308,13 +318,14 @@ fn active_scope_for_path(path: &Path) -> Option<Arc<StatementScope>> {
     })
 }
 
-fn needs_magic(path: &Path, already_staged: bool) -> bool {
-    if already_staged {
-        return false;
-    }
+fn physical_file_len(path: &Path) -> Result<u64> {
     match fs::metadata(path) {
-        Ok(meta) => meta.len() == 0,
-        Err(_) => !path.exists(),
+        Ok(meta) if meta.is_file() => Ok(meta.len()),
+        Ok(_) => Err(TaibaiError::Storage(format!(
+            "statement target is not a regular file: {}", path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -324,8 +335,17 @@ fn stage_append(
     magic: Option<&[u8]>,
     body: &[u8],
 ) -> Result<()> {
+    stage_append_with_event(scope, path, magic, body, None)
+}
+
+fn stage_append_with_event(
+    scope: &Arc<StatementScope>,
+    path: &Path,
+    magic: Option<&[u8]>,
+    body: &[u8],
+    replication_event: Option<ReplicationEvent>,
+) -> Result<()> {
     let mut inner = scope.inner.lock().unwrap();
-    let first_stage_for_path = inner.virtual_files.insert(path.to_path_buf());
     let would_be = inner
         .staged_bytes
         .checked_add(body.len())
@@ -336,6 +356,8 @@ fn stage_append(
             staged_bytes_budget()
         )));
     }
+    // A rejected append must not reserve the file or consume its magic header.
+    let first_stage_for_path = inner.virtual_files.insert(path.to_path_buf());
     inner.staged_bytes = would_be;
     inner.ops.push(StagedOp {
         path: path.to_path_buf(),
@@ -345,6 +367,7 @@ fn stage_append(
         } else {
             None
         },
+        replication_event,
     });
     Ok(())
 }
@@ -355,15 +378,16 @@ fn append_direct(
     body: &[u8],
     sync: bool,
 ) -> Result<Option<File>> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     // Freshness and the magic write are one atomic step: deciding from the
     // filesystem before opening would let a concurrent creator append its own
     // magic in between, leaving magic bytes mid-file.
     let mut file = {
         let _guard = finalize_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let is_new = needs_magic(path, false);
+        ensure_no_pending_decision(path)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let is_new = physical_file_len(path)? == 0;
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         if is_new {
             if let Some(magic) = magic {
@@ -379,6 +403,21 @@ fn append_direct(
     } else {
         Ok(Some(file))
     }
+}
+
+/// Transaction participants must never fall back to direct writes.
+/// Resolve the current thread's owning scope before staging any bytes.
+pub(crate) fn stage_required_append(
+    path: &Path,
+    magic: Option<&[u8]>,
+    body: &[u8],
+) -> Result<()> {
+    let scope = active_scope_for_path(path).ok_or_else(|| {
+        TaibaiError::Internal(
+            "transactional append requires an active statement scope for its table".into(),
+        )
+    })?;
+    stage_append(&scope, path, magic, body)
 }
 
 /// Append `body` to `path` (prepending `magic` when creating an empty file).
@@ -397,14 +436,15 @@ pub(crate) fn append_file_bytes(
     Ok(())
 }
 
-/// Stage a brand-new file's complete bytes in the active scope, skipping the
-/// caller's own fsync/rename. Returns false when no scope is active so the
-/// caller keeps its atomic direct-write path.
-pub(crate) fn stage_new_file_if_active(path: &Path, bytes: &[u8]) -> Result<bool> {
+pub(crate) fn stage_new_file_with_replication_if_active(
+    path: &Path,
+    bytes: &[u8],
+    replication_event: Option<ReplicationEvent>,
+) -> Result<bool> {
     let Some(scope) = active_scope_for_path(path) else {
         return Ok(false);
     };
-    stage_append(&scope, path, None, bytes)?;
+    stage_append_with_event(&scope, path, None, bytes, replication_event)?;
     Ok(true)
 }
 
@@ -590,88 +630,23 @@ fn decode_record(table_dir: &Path, payload: &[u8]) -> Result<Vec<(PathBuf, u64, 
     Ok(ops)
 }
 
-fn read_log_ops(table_dir: &Path, repair: bool) -> Result<Vec<(PathBuf, u64, Vec<u8>)>> {
-    let path = log_path(table_dir);
-    let Ok(mut file) = File::open(&path) else {
-        return Ok(Vec::new());
+mod recovery;
+
+/// The caller holds finalize_lock. No log mutation until all records have
+/// passed validation and all replayed targets have been synchronized.
+fn replay_and_checkpoint(table_dir: &Path) -> Result<()> {
+    ensure_no_pending_decision(table_dir)?;
+    let ops = match recovery::scan(table_dir)? {
+        recovery::Scan::Missing => return Ok(()),
+        recovery::Scan::Complete(ops) => ops,
+        recovery::Scan::TornTail { valid_len, ops } => {
+            tracing::warn!(table = %table_dir.display(), valid_len,
+                "incomplete statement log tail; replaying validated prefix");
+            ops
+        }
     };
-    let file_len = file.metadata()?.len();
-    if file_len == 0 {
-        return Ok(Vec::new());
-    }
-    let mut magic = [0u8; 8];
-    let read = read_up_to(&mut file, &mut magic)?;
-    if read < magic.len() || magic != *COMMIT_MAGIC {
-        // The initial magic + first record are only durable together after
-        // the fsync; a torn prefix is an uncommitted statement.
-        if repair {
-            truncate_log(&path, 0)?;
-        }
-        return Ok(Vec::new());
-    }
-    let mut ops = Vec::new();
-    loop {
-        let frame_start = file.stream_position()?;
-        let mut header = [0u8; FRAME_HEADER];
-        let read = read_up_to(&mut file, &mut header)?;
-        if read == 0 {
-            break;
-        }
-        let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
-        if len > MAX_RECORD_BYTES {
-            return Err(TaibaiError::Storage(
-                "statement commit record length out of range".into(),
-            ));
-        }
-        let frame_len = FRAME_HEADER + len;
-        if read < FRAME_HEADER || frame_start + frame_len as u64 > file_len {
-            drop(file);
-            if repair {
-                truncate_log(&path, frame_start)?;
-            }
-            break;
-        }
-        let mut frame = vec![0u8; frame_len];
-        frame[..FRAME_HEADER].copy_from_slice(&header);
-        read_up_to(&mut file, &mut frame[FRAME_HEADER..])?;
-        let expected = u32::from_le_bytes(frame[4..8].try_into().unwrap());
-        let payload = &frame[FRAME_HEADER..];
-        let mut hasher = Hasher::new();
-        hasher.update(payload);
-        if hasher.finalize() != expected {
-            return Err(TaibaiError::Storage(
-                "statement commit record failed its CRC".into(),
-            ));
-        }
-        ops.extend(decode_record(table_dir, payload)?);
-    }
-    Ok(ops)
-}
-
-fn read_up_to(file: &mut File, buf: &mut [u8]) -> Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match file.read(&mut buf[filled..])? {
-            0 => break,
-            read => filled += read,
-        }
-    }
-    Ok(filled)
-}
-
-fn truncate_log(path: &Path, len: u64) -> Result<()> {
-    let file = OpenOptions::new().write(true).open(path)?;
-    file.set_len(len)?;
-    file.sync_data()?;
-    Ok(())
-}
-
-fn sync_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
+    apply_ops(&ops, true)?;
+    write_empty_checkpoint(table_dir)
 }
 
 fn apply_ops(ops: &[(PathBuf, u64, Vec<u8>)], sync: bool) -> Result<()> {
@@ -692,7 +667,7 @@ fn apply_ops(ops: &[(PathBuf, u64, Vec<u8>)], sync: bool) -> Result<()> {
         for path in &touched {
             let file = OpenOptions::new().create(true).write(true).open(path)?;
             file.sync_all()?;
-            sync_parent_dir(path);
+            sync_parent_dir(path)?;
         }
     }
     Ok(())
@@ -708,8 +683,9 @@ fn write_empty_checkpoint(table_dir: &Path) -> Result<()> {
         let mut file = File::create(&tmp)?;
         file.write_all(COMMIT_MAGIC)?;
         file.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        sync_parent_dir(&path);
+        drop(file);
+        atomic_replace(&tmp, &path)?;
+        sync_parent_dir(&path)?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -725,14 +701,7 @@ fn write_empty_checkpoint(table_dir: &Path) -> Result<()> {
 pub(crate) fn barrier_table(table_dir: &Path) -> Result<()> {
     flush_active()?;
     let _guard = finalize_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let ops = read_log_ops(table_dir, true)?;
-    if !ops.is_empty() {
-        apply_ops(&ops, true)?;
-    }
-    if log_path(table_dir).exists() {
-        write_empty_checkpoint(table_dir)?;
-    }
-    Ok(())
+    replay_and_checkpoint(table_dir)
 }
 
 pub(crate) fn barrier_for_component_path(path: &Path) -> Result<()> {
@@ -772,34 +741,19 @@ fn apply_removals(removals: &[PathBuf]) {
     }
 }
 
-fn finalize_scope(scope: &Arc<StatementScope>, take_tail: bool) -> Result<()> {
-    let (table_dir, ops, tail_frames, removals) = {
-        let mut inner = scope.inner.lock().unwrap();
-        let table_dir = inner.table_dir.clone();
-        let ops = std::mem::take(&mut inner.ops);
-        let tail_frames = if take_tail {
-            std::mem::take(&mut inner.tail_frames)
-        } else {
-            Vec::new()
-        };
-        let removals = std::mem::take(&mut inner.removals);
-        inner.virtual_files.clear();
-        inner.staged_bytes = 0;
-        (table_dir, ops, tail_frames, removals)
-    };
-    if ops.is_empty() && tail_frames.is_empty() {
-        if !removals.is_empty() {
-            let _guard = finalize_lock().lock().unwrap_or_else(|e| e.into_inner());
-            apply_removals(&removals);
+/// Caller holds finalize_lock from offset allocation through materialization.
+fn plan_operations_locked(
+    ops: Vec<StagedOp>,
+    tail_frames: Vec<StagedTailFrame>,
+) -> Result<(Vec<recovery::Operation>, Vec<ReplicationEvent>)> {
+    let mut events = Vec::new();
+    let mut all_ops: Vec<(PathBuf, Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(ops.len());
+    for op in ops {
+        if let Some(event) = op.replication_event {
+            events.push(event);
         }
-        return Ok(());
+        all_ops.push((op.path, op.bytes, op.magic_hint));
     }
-    let _guard = finalize_lock().lock().unwrap_or_else(|e| e.into_inner());
-
-    let mut all_ops: Vec<(PathBuf, Vec<u8>, Option<Vec<u8>>)> = ops
-        .into_iter()
-        .map(|op| (op.path, op.bytes, op.magic_hint))
-        .collect();
 
     if !tail_frames.is_empty() {
         let mut compressor = zstd::bulk::Compressor::new(3)
@@ -825,8 +779,14 @@ fn finalize_scope(scope: &Arc<StatementScope>, take_tail: bool) -> Result<()> {
                 }
             }
             let mut frames = Vec::new();
+            let mut first_lsn = 0u64;
+            let mut last_lsn = 0u64;
             for mut frame in group {
                 let lsn = crate::storage::core::durable_tail::alloc_tail_lsn();
+                if first_lsn == 0 {
+                    first_lsn = lsn;
+                }
+                last_lsn = lsn;
                 frame
                     .prepared
                     .finish(&mut compressor, lsn, commit_ts_micros)?;
@@ -839,6 +799,16 @@ fn finalize_scope(scope: &Arc<StatementScope>, take_tail: bool) -> Result<()> {
                     &partition_key,
                     &frames,
                 )?;
+            if let Some(event) = crate::storage::core::durable_tail::tail_append_replication_event(
+                &frame_table,
+                frame_id,
+                &partition_key,
+                first_lsn,
+                last_lsn,
+                &frames,
+            ) {
+                events.push(event);
+            }
             all_ops.push((path, bytes, None));
         }
     }
@@ -847,7 +817,7 @@ fn finalize_scope(scope: &Arc<StatementScope>, take_tail: bool) -> Result<()> {
     let mut magic_applied: HashSet<PathBuf> = HashSet::new();
     let mut assigned: Vec<(PathBuf, u64, Vec<u8>)> = Vec::with_capacity(all_ops.len());
     for (path, mut bytes, magic_hint) in all_ops {
-        let physical_len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        let physical_len = physical_file_len(&path)?;
         let offset = *next_offsets.entry(path.clone()).or_insert(physical_len);
         // The finalize lock makes this freshness observation atomic with the
         // materialization below and with every other scope's finalize and
@@ -862,11 +832,124 @@ fn finalize_scope(scope: &Arc<StatementScope>, take_tail: bool) -> Result<()> {
                 bytes = with_magic;
             }
         }
-        next_offsets.insert(path.clone(), offset.saturating_add(bytes.len() as u64));
+        let next = offset.checked_add(bytes.len() as u64)
+            .ok_or_else(|| TaibaiError::Storage("statement append offset overflow".into()))?;
+        next_offsets.insert(path.clone(), next);
         assigned.push((path, offset, bytes));
     }
+    Ok((assigned, events))
+}
+
+/// Private durable writes belonging to one transaction. Nothing here is
+/// installed until the common decision has become durable.
+#[derive(Default)]
+pub(crate) struct TransactionWrites {
+    ops: Vec<StagedOp>,
+    tails: Vec<StagedTailFrame>,
+}
+
+impl TransactionWrites {
+    pub(crate) fn push_tail(
+        &mut self,
+        table_dir: PathBuf,
+        id: Uuid,
+        partition_key: String,
+        prepared: PreparedTailAppend,
+    ) {
+        self.tails.push(StagedTailFrame { table_dir, id, partition_key, prepared });
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ops.is_empty() && self.tails.is_empty()
+    }
+
+    /// Transfer the current statement's staged writes into one decision.
+    /// The caller holds the mutation gate for this exact table. Never drain
+    /// an unrelated scope or accept a partially covered transaction.
+    /// Deferred file cleanup stays with the outer guard: it must only run
+    /// after the decision succeeds, never on a failed preparation.
+    pub(crate) fn absorb_statement_scope(
+        &mut self,
+        table_dir: &Path,
+    ) -> Result<()> {
+        let Some(scope) = ACTIVE_SCOPE.with(|slot| slot.borrow().clone()) else {
+            return Ok(());
+        };
+        let mut inner = scope.inner.lock().unwrap();
+        if inner.table_dir != table_dir
+            || self.tails.iter().any(|t| t.table_dir != table_dir)
+            || self.ops.iter().any(|op| !op.path.starts_with(table_dir))
+            || inner.tail_frames.iter().any(|t| t.table_dir != table_dir)
+            || inner.ops.iter().any(|op| !op.path.starts_with(table_dir))
+        {
+            return Err(TaibaiError::Internal(
+                "statement scope does not match the locked transaction table".into(),
+            ));
+        }
+        // Preserve the order of earlier statement appends, including the
+        // first-file magic hint. No fallible work follows the transfer.
+        let mut ops = std::mem::take(&mut inner.ops);
+        ops.append(&mut self.ops);
+        self.ops = ops;
+        let mut tails = std::mem::take(&mut inner.tail_frames);
+        tails.append(&mut self.tails);
+        self.tails = tails;
+        inner.virtual_files.clear();
+        inner.staged_bytes = 0;
+        Ok(())
+    }
+
+    /// The caller must freeze all participating tables first. The callback
+    /// switches visibility only and must not perform fallible work.
+    pub(crate) fn commit(
+        self,
+        root: &std::path::Path,
+        publish: impl FnOnce(),
+    ) -> Result<()> {
+        let _guard = finalize_lock().lock().unwrap_or_else(|e| e.into_inner());
+        ensure_no_pending_decision(root)?;
+        let (assigned, events) = plan_operations_locked(self.ops, self.tails)?;
+        match transaction::commit_operations_locked(root, &assigned, publish) {
+            Ok(()) => {
+                crate::storage::core::durable_tail::publish_replication_events_root(root, events);
+                Ok(())
+            }
+            Err(error) => {
+                if error.requires_commit_recovery() {
+                    crate::storage::core::durable_tail::record_replication_gap_root(root);
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+fn finalize_scope(scope: &Arc<StatementScope>, take_tail: bool) -> Result<()> {
+    let _guard = finalize_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let table_dir = scope.inner.lock().unwrap().table_dir.clone();
+    ensure_no_pending_decision(&table_dir)?;
+    let (table_dir, ops, tail_frames, removals) = {
+        let mut inner = scope.inner.lock().unwrap();
+        let ops = std::mem::take(&mut inner.ops);
+        let tail_frames = if take_tail {
+            std::mem::take(&mut inner.tail_frames)
+        } else {
+            Vec::new()
+        };
+        let removals = std::mem::take(&mut inner.removals);
+        inner.virtual_files.clear();
+        inner.staged_bytes = 0;
+        (table_dir, ops, tail_frames, removals)
+    };
+    if ops.is_empty() && tail_frames.is_empty() {
+        apply_removals(&removals);
+        return Ok(());
+    }
+
+    let (assigned, events) = plan_operations_locked(ops, tail_frames)?;
     if assigned.is_empty() {
         apply_removals(&removals);
+        crate::storage::core::durable_tail::publish_replication_events(&table_dir, events);
         return Ok(());
     }
 
@@ -890,33 +973,88 @@ fn finalize_scope(scope: &Arc<StatementScope>, take_tail: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let fresh = fs::metadata(&path).map(|meta| meta.len() == 0).unwrap_or(true);
+    let fresh = physical_file_len(&path)? == 0;
     {
         let mut log = OpenOptions::new().create(true).append(true).open(&path)?;
         if fresh {
             log.write_all(COMMIT_MAGIC)?;
         }
-        log.write_all(&frame)?;
-        log.sync_all()?;
+        // A write or sync error cannot prove that a complete frame was lost.
+        // For a new log, its directory entries must also be durable.
+        let log_result = (|| -> Result<()> {
+            log.write_all(&frame)?;
+            log.sync_all()?;
+            if fresh {
+                sync_parent_dir(&path)?;
+                if let Some(parent) = path.parent() {
+                    sync_parent_dir(parent)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(cause) = log_result {
+            crate::storage::core::durable_tail::record_replication_gap(&table_dir);
+            return Err(TaibaiError::CommitOutcomeUnknown(Box::new(cause)));
+        }
     }
 
-    apply_ops(&assigned, false)?;
-
-    let log_len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-    if log_len > CHECKPOINT_THRESHOLD_BYTES {
-        // Rare compaction of the commit log: make all current log ops durable
-        // in their target files first, then reset the log. Idempotent.
-        let ops = read_log_ops(&table_dir, true)?;
-        apply_ops(&ops, true)?;
-        write_empty_checkpoint(&table_dir)?;
+    // The durable record is now authoritative. Never retry the SQL statement
+    // to repair an incomplete materialization or checkpoint.
+    let materialize_result = (|| -> Result<()> {
+        #[cfg(test)]
+        if FAIL_MATERIALIZE_ONCE.with(|flag| flag.replace(false)) {
+            return Err(std::io::Error::other("injected post-sync materialization failure").into());
+        }
+        apply_ops(&assigned, false)?;
+        if fs::metadata(&path)?.len() > CHECKPOINT_THRESHOLD_BYTES {
+            replay_and_checkpoint(&table_dir)?;
+        }
+        Ok(())
+    })();
+    if let Err(cause) = materialize_result {
+        crate::storage::core::durable_tail::record_replication_gap(&table_dir);
+        return Err(TaibaiError::CommittedPendingRecovery(Box::new(cause)));
     }
     apply_removals(&removals);
+    crate::storage::core::durable_tail::publish_replication_events(&table_dir, events);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_append_preserves_first_file_header_and_scope_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path();
+        let path = table.join("deletions/dv.log");
+        let guard = begin(table);
+        let scope = active_scope_for_table(table).unwrap();
+        {
+            let mut inner = scope.inner.lock().unwrap();
+            inner.staged_bytes = usize::MAX;
+        }
+        assert!(stage_append(&scope, &path, Some(b"MAGIC"), b"x").is_err());
+        {
+            let mut inner = scope.inner.lock().unwrap();
+            assert!(!inner.virtual_files.contains(&path));
+            assert!(inner.ops.is_empty());
+            assert_eq!(inner.staged_bytes, usize::MAX);
+            inner.staged_bytes = 0;
+        }
+        stage_append(&scope, &path, Some(b"MAGIC"), b"a").unwrap();
+        stage_append(&scope, &path, Some(b"MAGIC"), b"b").unwrap();
+        {
+            let inner = scope.inner.lock().unwrap();
+            assert_eq!(inner.ops.len(), 2);
+            assert_eq!(inner.ops[0].magic_hint.as_deref(), Some(&b"MAGIC"[..]));
+            assert!(inner.ops[1].magic_hint.is_none());
+            assert_eq!(inner.staged_bytes, 2);
+        }
+        guard.abort();
+        assert!(!path.exists());
+    }
 
     fn count_frames(log: &[u8]) -> usize {
         assert_eq!(&log[..8], COMMIT_MAGIC);
@@ -1004,10 +1142,16 @@ mod tests {
         log.extend_from_slice(&[0x20, 0x00, 0x00, 0x00, 0xAA]);
         fs::write(&log_path, &log).unwrap();
 
-        let ops = read_log_ops(table, true).unwrap();
+        let recovery::Scan::TornTail { valid_len: prefix, ops } =
+            recovery::scan(table).unwrap() else { panic!("expected torn tail") };
+        assert_eq!(prefix as usize, valid_len);
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0].0, target);
-        assert_eq!(fs::metadata(&log_path).unwrap().len() as usize, valid_len);
+        assert_eq!(fs::read(&log_path).unwrap(), log);
+        fs::remove_file(&target).unwrap();
+        recover_table(table).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"DEL1payload");
+        assert_eq!(fs::read(&log_path).unwrap(), COMMIT_MAGIC);
     }
 
     #[test]
@@ -1022,9 +1166,10 @@ mod tests {
         log.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         log.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
         log.extend_from_slice(&payload);
-        fs::write(&log_path, log).unwrap();
+        fs::write(&log_path, &log).unwrap();
 
-        assert!(read_log_ops(table, true).is_err());
+        assert!(recover_table(table).is_err());
+        assert_eq!(fs::read(&log_path).unwrap(), log);
     }
 
     #[test]
@@ -1035,8 +1180,8 @@ mod tests {
         fs::create_dir_all(log_path.parent().unwrap()).unwrap();
         fs::write(&log_path, b"TBS").unwrap();
 
-        assert!(read_log_ops(table, true).unwrap().is_empty());
-        assert_eq!(fs::metadata(&log_path).unwrap().len(), 0);
+        recover_table(table).unwrap();
+        assert_eq!(fs::read(&log_path).unwrap(), COMMIT_MAGIC);
     }
 
     #[test]
@@ -1179,3 +1324,40 @@ mod tests {
         assert!(!target.exists(), "staged bytes must never reach the disk");
     }
 }
+
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_MATERIALIZE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+mod post_sync_tests {
+    use super::*;
+
+    #[test]
+    fn post_sync_failure_preserves_record_and_replays_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let table = temp.path();
+        let target = table.join("indexes/unique/delta.tbi");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"old").unwrap();
+        let scope = begin(table);
+        append_file_bytes(&target, None, b"new", true).unwrap();
+        FAIL_MATERIALIZE_ONCE.with(|flag| flag.set(true));
+        let error = scope.commit().unwrap_err();
+        assert!(matches!(&error, TaibaiError::CommittedPendingRecovery(_)), "{error:?}");
+        assert!(error.to_string().starts_with("COMMITTED_PENDING_RECOVERY:"));
+        assert!(std::error::Error::source(&error).is_some());
+        assert!(error.to_string().contains("injected post-sync"), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(matches!(recovery::scan(table).unwrap(),
+            recovery::Scan::Complete(ops) if ops.len() == 1));
+        recover_table(table).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"oldnew");
+        recover_table(table).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"oldnew");
+        assert_eq!(fs::read(log_path(table)).unwrap(), COMMIT_MAGIC);
+    }
+}
+
+pub(crate) mod transaction;

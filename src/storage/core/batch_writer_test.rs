@@ -100,7 +100,7 @@ fn full_memtables_flush_while_write_queue_stays_active() -> Result<()> {
         0
     );
     assert_eq!(total_segment_rows(&table_dir), 256);
-    writer.stop();
+    writer.stop()?;
     Ok(())
 }
 
@@ -142,7 +142,7 @@ fn tail_file_pressure_forces_table_flush() -> Result<()> {
         0
     );
     assert_eq!(total_segment_rows(&table_dir), 4);
-    writer.stop();
+    writer.stop()?;
     Ok(())
 }
 
@@ -167,7 +167,7 @@ fn durable_flushes_share_one_active_segment() -> Result<()> {
     let batch = make_batch(&schema, 12, 2)?;
     writer.write_columns(TEST_DB, TEST_TABLE, "", batch, schema.clone(), true)?;
     writer.flush_table(TEST_DB, TEST_TABLE)?;
-    writer.stop();
+    writer.stop()?;
 
     let files = segment_files(&table_dir);
     assert_eq!(
@@ -196,7 +196,7 @@ fn crash_before_flush_replays_tail_exactly_once() -> Result<()> {
         writer.write_columns(TEST_DB, TEST_TABLE, "", batch, schema.clone(), true)?;
         // No flush: stop only halts the background threads, leaving the
         // group-committed tail behind like a crash would.
-        writer.stop();
+        writer.stop()?;
     }
     assert!(tail_entries(&table_dir) > 0, "tail must survive the crash");
     assert_eq!(total_segment_rows(&table_dir), 0);
@@ -216,7 +216,7 @@ fn crash_before_flush_replays_tail_exactly_once() -> Result<()> {
         );
     }
     writer.flush_table(TEST_DB, TEST_TABLE)?;
-    writer.stop();
+    writer.stop()?;
 
     assert_eq!(total_segment_rows(&table_dir), 5);
     assert!(
@@ -240,7 +240,7 @@ fn crash_after_segment_append_suppresses_tail_replay() -> Result<()> {
     let batch = make_batch(&schema, 200, 6)?;
     writer.write_columns(TEST_DB, TEST_TABLE, "", batch, schema.clone(), true)?;
     writer.flush_table(TEST_DB, TEST_TABLE)?;
-    writer.stop();
+    writer.stop()?;
     assert_eq!(total_segment_rows(&table_dir), 6);
     assert_eq!(tail_entries(&table_dir), 0);
 
@@ -283,7 +283,7 @@ fn crash_mid_append_replays_tail() -> Result<()> {
     let batch = make_batch(&schema, 300, 3)?;
     writer.write_columns(TEST_DB, TEST_TABLE, "", batch, schema.clone(), true)?;
     writer.flush_table(TEST_DB, TEST_TABLE)?;
-    writer.stop();
+    writer.stop()?;
     assert_eq!(total_segment_rows(&table_dir), 3);
 
     // A second memtable (3 more rows) began flushing: intent demands 6
@@ -343,7 +343,7 @@ fn memory_pressure_spills_memtable_then_flush_materializes() -> Result<()> {
     );
 
     writer.flush_table(TEST_DB, TEST_TABLE)?;
-    writer.stop();
+    writer.stop()?;
 
     assert_eq!(total_segment_rows(&table_dir), 5);
     assert_eq!(tail_entries(&table_dir), 0, "flushed tails must be cleared");
@@ -399,7 +399,7 @@ fn spilled_memtable_serves_reads_and_new_inserts() -> Result<()> {
         .unwrap();
     assert_eq!(snapshot.num_rows(), 5);
     drop(snapshot);
-    writer.stop();
+    writer.stop()?;
     Ok(())
 }
 
@@ -446,7 +446,7 @@ fn redrive_commit_durability_flushes_committed_txn_memtables() -> Result<()> {
     writer.redrive_commit_durability()?;
     assert_eq!(total_segment_rows(&table_dir), 3);
 
-    writer.stop();
+    writer.stop()?;
     Ok(())
 }
 
@@ -494,7 +494,7 @@ fn persist_memtable_tail_batch_drains_queued_tail_appends_first() -> Result<()> 
         "exactly the persisted generation stays live"
     );
     assert_eq!(recovered[0].batch.num_rows(), 4);
-    writer.stop();
+    writer.stop()?;
     Ok(())
 }
 
@@ -572,7 +572,7 @@ fn flush_under_lock_skips_transactional_and_pinned_memtables() -> Result<()> {
         "pinned memtable must not flush"
     );
     assert_eq!(pinned.state(), MemTableState::Pending);
-    writer.stop();
+    writer.stop()?;
     Ok(())
 }
 
@@ -618,7 +618,7 @@ fn clear_tombstones_do_not_force_unrelated_memtables_to_flush() -> Result<()> {
         recovered[0].batch.scalar(0, 0),
         Some(ScalarValue::Int64(Some(42)))
     );
-    writer.stop();
+    writer.stop()?;
     Ok(())
 }
 
@@ -653,7 +653,7 @@ fn flush_sorts_unsorted_memtable_by_cluster_key() -> Result<()> {
     writer.write_columns(TEST_DB, TEST_TABLE, "", make_batch(&schema, 5, 2)?, schema.clone(), true)?;
     writer.write_columns(TEST_DB, TEST_TABLE, "", make_batch(&schema, 1, 2)?, schema.clone(), true)?;
     writer.flush_table(TEST_DB, TEST_TABLE)?;
-    writer.stop();
+    writer.stop()?;
 
     let files = segment_files(&table_dir);
     assert_eq!(files.len(), 1);
@@ -674,10 +674,192 @@ fn flush_without_cluster_key_preserves_insert_order() -> Result<()> {
     writer.write_columns(TEST_DB, TEST_TABLE, "", make_batch(&schema, 5, 2)?, schema.clone(), true)?;
     writer.write_columns(TEST_DB, TEST_TABLE, "", make_batch(&schema, 1, 2)?, schema.clone(), true)?;
     writer.flush_table(TEST_DB, TEST_TABLE)?;
-    writer.stop();
+    writer.stop()?;
 
     let files = segment_files(&table_dir);
     assert_eq!(files.len(), 1);
     assert_eq!(segment_ids(&files[0], &schema)?, vec![5, 6, 1, 2]);
+    Ok(())
+}
+
+#[test]
+fn redrive_must_not_ack_a_guarded_unpersisted_target() -> Result<()> {
+    use crate::storage::core::durable_tail;
+    let temp = tempfile::tempdir()?;
+    let table_dir = temp.path().join(TEST_DB).join(TEST_TABLE);
+    std::fs::create_dir_all(&table_dir)?;
+    let schema = test_schema();
+    let segment_mgr = Arc::new(SegmentManager::new(temp.path())?);
+    let mut writer = BatchWriter::new(test_config(64), segment_mgr, None);
+    writer.write_columns_with_txn(
+        TEST_DB, TEST_TABLE, "", make_batch(&schema, 1, 3)?, schema.clone(), 7, true,
+    )?;
+    let targets = writer.memtable_mgr.commit_txn(7);
+    assert_eq!(targets.len(), 1);
+    let target = &targets[0];
+    // Locate the tail directory using an unrelated generation. The target
+    // itself has no durable tail, exactly as after a failed tail append.
+    let probe = uuid::Uuid::new_v4();
+    durable_tail::persist(&table_dir, probe, "", &make_batch(&schema, 100, 1)?)?;
+    let tail_dir = std::fs::read_dir(&table_dir)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter().map(|e| e.path())
+        .find(|p| p.is_dir() && std::fs::read_dir(p).is_ok_and(|mut entries| entries.any(|entry| entry.is_ok_and(|e| e.file_name().to_string_lossy().contains(&probe.simple().to_string())))))
+        .expect("probe tail directory");
+    let guard = tail_dir.join(format!("{}.1.guard", target.id().simple()));
+    std::fs::write(&guard, b"guard-presence-only")?;
+    assert!(durable_tail::memtable_has_statement_guard(&table_dir, target.id()));
+    let result = writer.redrive_commit_durability();
+    assert_eq!(target.state(), MemTableState::Pending);
+    assert_eq!(total_segment_rows(&table_dir), 0);
+    assert!(result.is_err(), "skipping the only target cannot acknowledge durability");
+    std::fs::remove_file(guard)?;
+    writer.redrive_commit_durability()?;
+    assert_eq!(total_segment_rows(&table_dir), 3);
+    writer.redrive_commit_durability()?;
+    assert_eq!(total_segment_rows(&table_dir), 3, "redrive must be idempotent");
+    writer.stop()?;
+    Ok(())
+}
+
+#[test]
+fn settle_reports_failure_when_pending_guard_blocks_fallback_flush() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let table_dir = temp.path().join(TEST_DB).join(TEST_TABLE);
+    std::fs::create_dir_all(&table_dir)?;
+    let schema = test_schema();
+    let segment_mgr = Arc::new(SegmentManager::new(temp.path())?);
+    let mut writer = BatchWriter::new(test_config(64), Arc::clone(&segment_mgr), None);
+    writer.write_columns_with_txn(
+        TEST_DB, TEST_TABLE, "", make_batch(&schema, 1, 3)?,
+        schema.clone(), 7, true,
+    )?;
+    let targets = writer.memtable_mgr.commit_txn(7);
+    assert_eq!(targets.len(), 1);
+    let target = targets[0].clone();
+    let guard_dir = table_dir.join("memtable_tail");
+    std::fs::create_dir_all(&guard_dir)?;
+    let guard = guard_dir.join(format!("{}.1.guard", target.id().simple()));
+    std::fs::write(&guard, b"guard-presence-only")?;
+
+    let error = writer
+        .settle_pending_tail_commit(
+            TEST_DB,
+            TEST_TABLE,
+            Some((
+                crate::storage::core::durable_tail::TailCommitTicket::failed_for_test(
+                    "simulated tail write failure",
+                ),
+                target.clone(),
+            )),
+        )
+        .expect_err("a guarded target cannot be acknowledged as durable");
+    assert!(error.to_string().contains("statement guard"), "unexpected error: {error}");
+    assert_eq!(target.state(), MemTableState::Pending);
+    assert_eq!(total_segment_rows(&table_dir), 0);
+
+    std::fs::remove_file(guard)?;
+    writer.settle_pending_tail_commit(
+        TEST_DB,
+        TEST_TABLE,
+        Some((
+            crate::storage::core::durable_tail::TailCommitTicket::failed_for_test(
+                "simulated tail write failure",
+            ),
+            target,
+        )),
+    )?;
+    assert_eq!(total_segment_rows(&table_dir), 3);
+    writer.stop()?;
+    Ok(())
+}
+
+#[test]
+fn locked_commit_prepare_failure_keeps_rows_private() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let table_dir = temp.path().join(TEST_DB).join(TEST_TABLE);
+    std::fs::create_dir_all(&table_dir)?;
+    let schema = test_schema();
+    let segment_mgr = Arc::new(SegmentManager::new(temp.path())?);
+    let writer = BatchWriter::new(test_config(64), Arc::clone(&segment_mgr), None);
+    let txn_id = 73;
+    writer.write_columns_with_txn(
+        TEST_DB, TEST_TABLE, "20251231", make_batch(&schema, 1, 3)?,
+        schema.clone(), txn_id, true,
+    )?;
+    let before = writer.memtable_mgr.transaction_targets(txn_id);
+    assert_eq!(before.len(), 1);
+    // Make offset planning fail before any durable decision can be published.
+    // Only the disposable test directory is affected.
+    let saved = temp.path().join("saved_table");
+    std::fs::rename(&table_dir, &saved)?;
+    std::fs::write(&table_dir, b"not a directory")?;
+    let result = segment_mgr.with_table_mutation_lock(TEST_DB, TEST_TABLE, || {
+        writer.commit_locked_statement(txn_id, TEST_DB, TEST_TABLE)
+    });
+    std::fs::remove_file(&table_dir)?;
+    std::fs::rename(&saved, &table_dir)?;
+    let error = result.expect_err("invalid table path must reject preparation");
+    assert!(!error.requires_commit_recovery(), "unexpected decision: {error}");
+    let after = writer.memtable_mgr.transaction_targets(txn_id);
+    assert_eq!(after.len(), before.len(), "failed commit exposed private rows");
+    assert!(Arc::ptr_eq(&before[0], &after[0]));
+    assert!(writer.memtable_mgr.committed_pending_memtables().is_empty());
+    writer.rollback_txn(txn_id)?;
+    assert!(writer.memtable_mgr.transaction_targets(txn_id).is_empty());
+    Ok(())
+}
+
+#[test]
+fn group_freeze_missing_tail_is_atomic_and_retryable() -> Result<()> {
+    use crate::storage::core::durable_tail;
+    use crate::storage::core::memtable::MemTable;
+
+    let temp = tempfile::tempdir().unwrap();
+    let schema = test_schema();
+    let new_member = || {
+        Arc::new(MemTable::new(
+            TEST_DB.to_string(),
+            TEST_TABLE.to_string(),
+            String::new(),
+            schema.clone(),
+        ))
+    };
+    let first = new_member();
+    let empty = new_member();
+    let spilled = new_member();
+    let first_rows = make_batch(&schema, 1, 3)?;
+    let spilled_rows = make_batch(&schema, 4, 2)?;
+    first.append(&first_rows)?;
+    spilled.append(&spilled_rows)?;
+    durable_tail::persist(temp.path(), spilled.id(), "", &spilled_rows)?;
+    let tail = durable_tail::live_tail_path(temp.path(), spilled.id())?
+        .expect("persisted tail must exist");
+    assert!(spilled.spill_to_tail(tail.clone()));
+    let parked = temp.path().join("parked-tail");
+    std::fs::rename(&tail, &parked)?;
+
+    // A late failure must not freeze earlier members or retire empty ones.
+    let group = [Arc::clone(&first), Arc::clone(&empty), Arc::clone(&spilled)];
+    let failed = BatchWriter::freeze_memtable_group_locked(group.iter());
+    assert!(failed.is_err(), "missing tail must not be treated as empty");
+    for mt in &group {
+        assert!(mt.state() == MemTableState::Pending);
+    }
+    assert_eq!(first.row_count(), 3);
+    assert_eq!(spilled.row_count(), 2);
+    assert!(spilled.is_spilled());
+
+    // Restoring the exact same tail must make the original group retryable.
+    std::fs::rename(&parked, &tail)?;
+    let frozen = BatchWriter::freeze_memtable_group_locked(group.iter())?;
+    assert_eq!(frozen.len(), 2);
+    assert_eq!(frozen[0].0.id(), first.id());
+    assert_eq!(frozen[1].0.id(), spilled.id());
+    assert_eq!(frozen[0].1.num_rows(), 3);
+    assert_eq!(frozen[1].1.num_rows(), 2);
+    assert!(first.state() == MemTableState::Flushing);
+    assert!(spilled.state() == MemTableState::Flushing);
+    assert!(empty.state() == MemTableState::Flushed);
     Ok(())
 }

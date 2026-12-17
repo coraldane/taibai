@@ -1979,7 +1979,7 @@ impl Handler {
         };
         // The cut covers every event up to `cut_seq`; durably record that the
         // standby consumed them so a primary restart never re-stamps them.
-        rep_log.note_standby_applied(cut_seq);
+        rep_log.note_bootstrap_applied(cut_seq);
         let history = match rep_log.events_after(cut_seq) {
             Ok(history) => history,
             // The ring moved past the cut while the standby was installing

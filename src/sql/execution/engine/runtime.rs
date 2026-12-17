@@ -542,38 +542,12 @@ impl Engine {
             // startup instead of deleting rows whose images were lost.
             let materialization =
                 crate::sql::execution::txn_dml::materialize_txn_mutations_at_commit(self, txn_id)?;
-            if let Err(first_error) = self.batch_writer().commit_txn(txn_id) {
-                // By the time commit_txn reports an error, the visibility flip
-                // has usually already happened (the failure comes from the
-                // durable-tail fsync wait) — and the flip clears each
-                // memtable's txn_id, so retrying commit_txn(txn_id) would find
-                // no memtables and report success with the rows still only in
-                // memory. Re-drive durability for the committed memtables
-                // directly instead: flushing them to segments persists the rows
-                // even when the tail lost its frames. If that also fails, fail
-                // with an explicit "fate ambiguous" error — the changes are
-                // visible and ROLLBACK cannot undo them.
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                if let Err(retry_error) = self.batch_writer().redrive_commit_durability() {
-                    tracing::error!(
-                        txn_id,
-                        first_error = %first_error,
-                        retry_error = %retry_error,
-                        "COMMIT durable-tail wait failed and durability redrive failed; transaction fate ambiguous"
-                    );
-                    // The journals and guards stay on disk: startup recovery
-                    // judges each leg against the watermark and keeps only
-                    // the tombstones whose images provably survived.
-                    return Err(TaibaiError::Storage(format!(
-                        "COMMIT applied but the durable-tail wait failed twice ({retry_error}); \
-                         the transaction's changes are visible and ROLLBACK cannot undo them — \
-                         verify the data with SELECT"
-                    )));
-                }
-                // The redrive persisted the images as segments: that also
-                // satisfies every watermark, so fall through to finish
-                // materialization like the success path.
-            }
+            // BatchWriter owns the original durability targets and settles each
+            // ticket, including targeted segment recovery. A global pending scan
+            // cannot prove this transaction's outcome. Preserve the lease and
+            // recovery journals on failure; never finalize an uncertain commit.
+            // Preserve the commit outcome so callers can distinguish recovery from rollback.
+            self.batch_writer().commit_txn(txn_id)?;
             crate::sql::execution::txn_dml::finish_materialization(self, materialization);
         }
 
@@ -599,29 +573,36 @@ impl Engine {
             return Err(TaibaiError::Sql("no active transaction".into()));
         }
         let txn_id = session.active_txn_id();
-        // Retract the catalog row_count of rows INSERT statements already
-        // counted at statement time. Without this, a rolled-back
-        // transaction's rows stayed in the stats forever (only DELETE's
-        // COMMIT path ever decremented). The retractions are memory-only
-        // inside the loop; one forced save per touched database afterwards
-        // persists all of them — a rollback is rare and can retract a large
-        // count, while saving per table would re-serialize the whole catalog
-        // JSON once per table for the same bytes.
+        // Acquire exclusive ownership before touching storage, indexes or
+        // catalog statistics. An uncertain commit must retain its plan.
+        let rollback = self.txn_mutations()
+            .begin_rollback(txn_id)
+            .map_err(|error| {
+                let cause = TaibaiError::Storage(format!("ROLLBACK {txn_id}: {error}"));
+                if error.contains("outcome unknown") {
+                    TaibaiError::CommitOutcomeUnknown(Box::new(cause))
+                } else {
+                    cause
+                }
+            })?;
+
+        // A storage error leaves RollbackPending. No catalog retraction has
+        // happened yet, so retrying cannot deduct the same rows twice.
+        let rolled_back = self.batch_writer().rollback_txn(txn_id)?;
+        self.index_manager()
+            .discard_txn_published_entries_at_rollback(txn_id);
+
         let mut retracted_dbs: Vec<String> = Vec::new();
-        for (db, table, rows) in self.txn_mutations().take_inserted_rows_by_table(txn_id) {
-            if let Err(error) = self.record_inserted_rows(&db, &table, -(rows as i64), false, false)
-            {
-                tracing::warn!(
-                    db,
-                    table,
-                    rows,
-                    error = %error,
-                    "failed to retract rolled-back rows from catalog row_count"
-                );
+        let mut stats_saved = true;
+        for (db, table, rows) in rollback.inserted_rows() {
+            if let Err(error) = self.record_inserted_rows(db, table, -(rows as i64), false, false) {
+                stats_saved = false;
+                tracing::warn!(db, table, rows, error = %error,
+                    "failed to retract rolled-back rows from catalog row_count");
                 continue;
             }
-            if !retracted_dbs.iter().any(|seen| seen == &db) {
-                retracted_dbs.push(db);
+            if !retracted_dbs.iter().any(|seen| seen == db) {
+                retracted_dbs.push(db.to_owned());
             }
         }
         for db in &retracted_dbs {
@@ -629,29 +610,19 @@ impl Engine {
             if let Some(catalog) = catalogs.get_mut(db) {
                 let meta_dir = self.data_dir.join("meta");
                 if let Err(error) = catalog.save(&meta_dir) {
-                    tracing::warn!(
-                        db,
-                        error = %error,
-                        "failed to persist rolled-back row_count retraction"
-                    );
+                    stats_saved = false;
+                    tracing::warn!(db, error = %error,
+                        "failed to persist rolled-back row_count retraction");
                 }
+            } else {
+                stats_saved = false;
             }
         }
-        if !retracted_dbs.is_empty() {
+        if stats_saved && !retracted_dbs.is_empty() {
             self.mark_catalog_stats_saved();
         }
-        // Deferred DML plans are dropped first: no durable state was
-        // written at statement time, so discarding them restores the
-        // pre-statement state.
-        let discarded_dml =
-            crate::sql::execution::txn_dml::discard_txn_mutations_at_rollback(self, txn_id);
-        let rolled_back = self.batch_writer().rollback_txn(txn_id)?;
-        // Retract the unique/PK index entries INSERT statements published at
-        // statement time; otherwise the next INSERT of the same key sees a
-        // phantom duplicate until the next snapshot refresh.
-        self.index_manager()
-            .discard_txn_published_entries_at_rollback(txn_id);
-        let rows = rolled_back + discarded_dml;
+        let discarded_dml = rollback.finish();
+        let rows = rolled_back.saturating_add(discarded_dml);
         tracing::debug!(txn_id, rows_rolled_back = rows, "transaction rolled back");
         session.rollback_txn();
         Ok(rows)
@@ -819,15 +790,27 @@ impl Engine {
     /// resident (recovered from their tails on restart), so routine restarts
     /// do not cut tiny row groups; only untailed memtables are materialized.
     pub fn flush_shutdown_buffers(&self) -> Result<u64> {
-        self.batch_writer.flush_untailed_pending()?;
-
-        self.segment_mgr.flush_all_active()?;
-        {
-            let mut catalogs = self.catalogs.write().unwrap();
-            let meta_dir = self.data_dir.join("meta");
-            for (_, catalog) in catalogs.iter_mut() {
-                let _ = catalog.save(&meta_dir);
+        let mut failures = Vec::new();
+        if let Err(error) = self.batch_writer.flush_untailed_pending() {
+            failures.push(format!("untailed memtable flush: {error}"));
+        }
+        if let Err(error) = self.segment_mgr.flush_all_active() {
+            failures.push(format!("active segment flush: {error}"));
+        }
+        let meta_dir = self.data_dir.join("meta");
+        match self.catalogs.write() {
+            Ok(mut catalogs) => {
+                for (db, catalog) in catalogs.iter_mut() {
+                    if let Err(error) = catalog.save(&meta_dir) {
+                        failures.push(format!("catalog {db}: {error}"));
+                    }
+                }
             }
+            Err(_) => failures.push("catalog lock poisoned during shutdown".to_owned()),
+        }
+        if !failures.is_empty() {
+            failures.sort();
+            return Err(TaibaiError::Storage(failures.join("; ")));
         }
         Ok(0)
     }
@@ -1353,6 +1336,9 @@ impl Engine {
     /// Physical writers are sealed, while restart-safe low-rate tails remain
     /// in memtable form so routine restarts do not create tiny segments.
     pub fn shutdown(&mut self) -> Result<()> {
+        if let Some(outcome) = &self.shutdown_result {
+            return outcome.clone().map_err(TaibaiError::Storage);
+        }
         tracing::info!("engine shutdown: checkpointing resident data");
         // Supervised background schedulers (auto-compact, close-of-day) stop
         // first so no compaction or archival flush races the final
@@ -1372,10 +1358,21 @@ impl Engine {
         {
             handle.shutdown();
         }
-        if let Err(e) = self.flush_shutdown_buffers() {
-            tracing::warn!(error = %e, "engine shutdown checkpoint failed");
+        // Never short-circuit cleanup on a failed checkpoint. Both stages
+        // contribute to the same terminal result, including on repeated calls.
+        let mut failures = Vec::new();
+        if let Err(error) = self.flush_shutdown_buffers() {
+            failures.push(format!("shutdown checkpoint failed: {error}"));
         }
-        self.batch_writer.stop();
-        Ok(())
+        if let Err(error) = self.batch_writer.stop() {
+            failures.push(format!("batch writer shutdown failed: {error}"));
+        }
+        let outcome = if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        };
+        self.shutdown_result = Some(outcome.clone());
+        outcome.map_err(TaibaiError::Storage)
     }
 }

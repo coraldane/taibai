@@ -236,7 +236,7 @@ fn writes_to_other_partitions_proceed_while_partition_locked() -> Result<()> {
         .expect("bulk insert must proceed after the partition lock releases");
     assert_eq!(blocked.join().unwrap(), ());
 
-    writer.stop();
+    writer.stop()?;
     Ok(())
 }
 
@@ -273,7 +273,7 @@ fn flush_table_avoids_other_partitions_locks() -> Result<()> {
         .expect("flushing partition p2 must not need partition p1's lock")
         .expect("partition flush must succeed");
     let mut writer = flush.join().unwrap();
-    writer.stop();
+    writer.stop()?;
     drop(held_guard);
     Ok(())
 }

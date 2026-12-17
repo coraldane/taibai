@@ -98,6 +98,7 @@ impl TableTxnMutations {
 /// All deferred mutations of one explicit transaction, across tables.
 #[derive(Default)]
 pub struct TxnMutations {
+    frozen: Option<commit_lease::FrozenPlan>,
     tables: Vec<TableTxnMutations>,
     /// Approximate resident size of the deferred mutations (row ids,
     /// tombstone positions, deferred change-event batches). Charged against
@@ -168,13 +169,28 @@ impl TxnMutationRegistry {
         Self::default()
     }
 
+    /// Must be checked under the registry lock, before touching the live
+    /// entry. A frozen entry is a lease holder, not an empty write plan.
+    fn ensure_writable(
+        inner: &HashMap<u64, TxnMutations>,
+        txn_id: u64,
+    ) -> crate::common::error::Result<()> {
+        if inner.get(&txn_id).is_some_and(|txn| txn.frozen.is_some()) {
+            return Err(crate::common::error::TaibaiError::Storage(format!(
+                "transaction {txn_id} is frozen; no further writes are allowed"
+            )));
+        }
+        Ok(())
+    }
+
     fn table_entry<'a>(
         inner: &'a mut HashMap<u64, TxnMutations>,
         txn_id: u64,
         db: &str,
         table: &str,
         partitions: Option<&[String]>,
-    ) -> &'a mut TableTxnMutations {
+    ) -> crate::common::error::Result<&'a mut TableTxnMutations> {
+        Self::ensure_writable(inner, txn_id)?;
         let txn = inner.entry(txn_id).or_default();
         if let Some(index) = txn
             .tables
@@ -200,14 +216,14 @@ impl TxnMutationRegistry {
                     }
                 }
             }
-            return entry;
+            return Ok(entry);
         }
         let mut entry = TableTxnMutations::new(db, table, None);
         if let Some(parts) = partitions {
             entry.partitions = Some(parts.to_vec());
         }
         txn.tables.push(entry);
-        txn.tables.last_mut().expect("just pushed")
+        Ok(txn.tables.last_mut().expect("just pushed"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -225,7 +241,7 @@ impl TxnMutationRegistry {
         newly_deleted: impl IntoIterator<Item = u64>,
     ) -> crate::common::error::Result<()> {
         let mut inner = self.inner.lock().unwrap();
-        let entry = Self::table_entry(&mut inner, txn_id, db, table, partitions);
+        let entry = Self::table_entry(&mut inner, txn_id, db, table, partitions)?;
         let entry = if let Some(existing) = entry.segment_entry_mut(path) {
             existing
         } else {
@@ -284,7 +300,7 @@ impl TxnMutationRegistry {
         positions: impl IntoIterator<Item = u32>,
     ) -> crate::common::error::Result<()> {
         let mut inner = self.inner.lock().unwrap();
-        let entry = Self::table_entry(&mut inner, txn_id, db, table, partitions);
+        let entry = Self::table_entry(&mut inner, txn_id, db, table, partitions)?;
         let memtable_id = memtable.id();
         let entry = if let Some(existing) = entry.memtable_entry_mut(memtable_id) {
             existing
@@ -326,7 +342,7 @@ impl TxnMutationRegistry {
         bytes: u64,
     ) -> crate::common::error::Result<()> {
         let mut inner = self.inner.lock().unwrap();
-        let _table = Self::table_entry(&mut inner, txn_id, db, table, None);
+        let _table = Self::table_entry(&mut inner, txn_id, db, table, None)?;
         let txn = inner.get_mut(&txn_id).expect("table_entry just ensured it");
         txn.charge_insert(bytes)
     }
@@ -342,11 +358,18 @@ impl TxnMutationRegistry {
         view_bytes: u64,
     ) -> crate::common::error::Result<u64> {
         let mut inner = self.inner.lock().unwrap();
+        if staged == owner {
+            return Err(crate::common::error::TaibaiError::Internal(
+                "staged and owner transaction IDs must differ".into(),
+            ));
+        }
+        Self::ensure_writable(&inner, staged)?;
+        Self::ensure_writable(&inner, owner)?;
         let bytes = inner
             .get(&staged)
             .map_or(0, |txn| txn.mutation_bytes)
             .saturating_add(view_bytes);
-        Self::table_entry(&mut inner, owner, db, table, None);
+        Self::table_entry(&mut inner, owner, db, table, None)?;
         inner.get_mut(&owner).unwrap().charge(bytes)?;
         inner.remove(&staged);
         Ok(bytes)
@@ -372,31 +395,39 @@ impl TxnMutationRegistry {
             .map(|b| b.estimated_size_bytes() as u64)
             .sum();
         let mut inner = self.inner.lock().unwrap();
-        Self::table_entry(&mut inner, txn_id, db, table, None);
+        Self::table_entry(&mut inner, txn_id, db, table, None)?;
         inner.get_mut(&txn_id).unwrap().charge(bytes)?;
-        Self::table_entry(&mut inner, txn_id, db, table, None)
+        Self::table_entry(&mut inner, txn_id, db, table, None)?
             .deferred_update_batches
             .extend(batches);
         Ok(())
     }
 
-    pub(crate) fn defer_delete_events(
+    pub(crate) fn register_delete_effects(
         &self,
         txn_id: u64,
         db: &str,
         table: &str,
+        deleted: u64,
         batches: Vec<RecordBatch>,
     ) -> crate::common::error::Result<()> {
-        let bytes = batches
-            .iter()
-            .map(|b| b.estimated_size_bytes() as u64)
-            .sum();
+        use crate::common::error::TaibaiError;
+        let bytes = batches.iter().try_fold(0u64, |total, batch| {
+            total.checked_add(batch.estimated_size_bytes() as u64)
+                .ok_or_else(|| TaibaiError::Internal("delete event byte count overflow".into()))
+        })?;
         let mut inner = self.inner.lock().unwrap();
-        Self::table_entry(&mut inner, txn_id, db, table, None);
-        inner.get_mut(&txn_id).unwrap().charge(bytes)?;
-        Self::table_entry(&mut inner, txn_id, db, table, None)
-            .deferred_delete_batches
-            .extend(batches);
+        let entry = Self::table_entry(&mut inner, txn_id, db, table, None)?;
+        let next_count = entry.deleted_rows.checked_add(deleted)
+            .ok_or_else(|| TaibaiError::Internal("deleted row count overflow".into()))?;
+        let txn = inner.get_mut(&txn_id).expect("table_entry ensured transaction");
+        let index = txn.tables.iter().position(|e| e.db == db && e.table == table)
+            .expect("table_entry ensured table");
+        txn.charge(bytes)?;
+        // No fallible operation between charging and recording both effects.
+        let entry = &mut txn.tables[index];
+        entry.deferred_delete_batches.extend(batches);
+        entry.deleted_rows = next_count;
         Ok(())
     }
 
@@ -410,7 +441,7 @@ impl TxnMutationRegistry {
             .lock()
             .unwrap()
             .get(&txn_id)
-            .map(|txn| txn.mutation_bytes)
+            .map(|txn| txn.active_plan().mutation_bytes)
             .unwrap_or(0)
     }
 
@@ -423,7 +454,11 @@ impl TxnMutationRegistry {
         txn_id: u64,
         staged_bytes: u64,
     ) -> crate::common::error::Result<()> {
-        let total = self.mutation_bytes_of(txn_id).saturating_add(staged_bytes);
+        let inner = self.inner.lock().unwrap();
+        Self::ensure_writable(&inner, txn_id)?;
+        let total = inner.get(&txn_id).map_or(0, |txn| txn.mutation_bytes)
+            .saturating_add(staged_bytes);
+        drop(inner);
         let budget = txn_mutation_budget_bytes();
         if total > budget {
             return Err(crate::common::error::TaibaiError::ResourceBusy(format!(
@@ -537,10 +572,11 @@ impl TxnMutationRegistry {
     /// Account one INSERT statement's catalog `row_count` increment so
     /// ROLLBACK can retract it. The entry already exists: every
     /// transactional INSERT goes through [`Self::charge_txn_insert_bytes`].
-    pub fn note_inserted_rows(&self, txn_id: u64, db: &str, table: &str, rows: u64) {
+    pub fn note_inserted_rows(&self, txn_id: u64, db: &str, table: &str, rows: u64) -> crate::common::error::Result<()> {
         let mut inner = self.inner.lock().unwrap();
-        let entry = Self::table_entry(&mut inner, txn_id, db, table, None);
+        let entry = Self::table_entry(&mut inner, txn_id, db, table, None)?;
         entry.inserted_rows = entry.inserted_rows.saturating_add(rows);
+        Ok(())
     }
 
     /// Drain the transaction's per-table inserted-row deltas for ROLLBACK
@@ -561,19 +597,6 @@ impl TxnMutationRegistry {
             .collect()
     }
 
-    pub fn add_deleted_rows(&self, txn_id: u64, db: &str, table: &str, count: u64) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(txn) = inner.get_mut(&txn_id) {
-            if let Some(entry) = txn
-                .tables
-                .iter_mut()
-                .find(|entry| entry.db == db && entry.table == table)
-            {
-                entry.deleted_rows += count;
-            }
-        }
-    }
-
     pub fn defer_delete_event(
         &self,
         txn_id: u64,
@@ -583,12 +606,12 @@ impl TxnMutationRegistry {
     ) -> crate::common::error::Result<()> {
         let bytes = batch.estimated_size_bytes() as u64;
         let mut inner = self.inner.lock().unwrap();
-        Self::table_entry(&mut inner, txn_id, db, table, None);
+        Self::table_entry(&mut inner, txn_id, db, table, None)?;
         inner
             .get_mut(&txn_id)
             .expect("entry just created")
             .charge(bytes)?;
-        Self::table_entry(&mut inner, txn_id, db, table, None)
+        Self::table_entry(&mut inner, txn_id, db, table, None)?
             .deferred_delete_batches
             .push(batch);
         Ok(())
@@ -603,12 +626,12 @@ impl TxnMutationRegistry {
     ) -> crate::common::error::Result<()> {
         let bytes = batch.estimated_size_bytes() as u64;
         let mut inner = self.inner.lock().unwrap();
-        Self::table_entry(&mut inner, txn_id, db, table, None);
+        Self::table_entry(&mut inner, txn_id, db, table, None)?;
         inner
             .get_mut(&txn_id)
             .expect("entry just created")
             .charge(bytes)?;
-        Self::table_entry(&mut inner, txn_id, db, table, None)
+        Self::table_entry(&mut inner, txn_id, db, table, None)?
             .deferred_update_batches
             .push(batch);
         Ok(())
@@ -618,7 +641,8 @@ impl TxnMutationRegistry {
     pub fn segment_overlay(&self, txn_id: u64, path: &Path) -> Option<Arc<Vec<u8>>> {
         let inner = self.inner.lock().unwrap();
         let txn = inner.get(&txn_id)?;
-        txn.tables
+        txn.active_plan()
+            .tables
             .iter()
             .flat_map(|entry| entry.segments.iter())
             .find(|segment| segment.path == path)
@@ -633,7 +657,8 @@ impl TxnMutationRegistry {
         let Some(txn) = inner.get(&txn_id) else {
             return Vec::new();
         };
-        txn.tables
+        txn.active_plan()
+            .tables
             .iter()
             .flat_map(|entry| entry.segments.iter())
             .find(|segment| segment.path == path)
@@ -645,7 +670,8 @@ impl TxnMutationRegistry {
     pub fn memtable_positions(&self, txn_id: u64, memtable_id: Uuid) -> Option<Arc<BTreeSet<u32>>> {
         let inner = self.inner.lock().unwrap();
         let txn = inner.get(&txn_id)?;
-        txn.tables
+        txn.active_plan()
+            .tables
             .iter()
             .flat_map(|entry| entry.memtables.iter())
             .find(|entry| entry.memtable.id() == memtable_id)
@@ -683,7 +709,7 @@ impl TxnMutationRegistry {
     pub fn table_has_pins(&self, db: &str, table: &str) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.values().any(|txn| {
-            txn.tables
+            txn.active_plan().tables
                 .iter()
                 .any(|entry| entry.db == db && entry.table == table && entry.is_pinned())
         })
@@ -692,7 +718,7 @@ impl TxnMutationRegistry {
     pub fn segment_pin_conflicts(&self, db: &str, table: &str, path: &Path) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.values().any(|txn| {
-            txn.tables.iter().any(|entry| {
+            txn.active_plan().tables.iter().any(|entry| {
                 entry.db == db
                     && entry.table == table
                     && entry.segments.iter().any(|segment| segment.path == path)
@@ -709,8 +735,7 @@ impl TxnMutationRegistry {
         let inner = self.inner.lock().unwrap();
         inner.iter().any(|(&holder, txn)| {
             holder != txn_id
-                && txn
-                    .tables
+                && txn.active_plan().tables
                     .iter()
                     .any(|entry| entry.db == db && entry.table == table && entry.is_pinned())
         })
@@ -721,7 +746,7 @@ impl TxnMutationRegistry {
     pub fn is_memtable_pinned(&self, memtable_id: Uuid) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.values().any(|txn| {
-            txn.tables.iter().any(|entry| {
+            txn.active_plan().tables.iter().any(|entry| {
                 entry
                     .memtables
                     .iter()
@@ -730,33 +755,44 @@ impl TxnMutationRegistry {
         })
     }
 
-    /// Detach the transaction's mutations for materialization at COMMIT.
-    /// On materialization failure the caller puts them back with
-    /// [`Self::put_back`] so the transaction can retry or roll back.
+    /// Only tests may detach a plan. Production commits use CommitLease.
+    #[cfg(test)]
     pub fn take(&self, txn_id: u64) -> Option<TxnMutations> {
         let mut inner = self.inner.lock().unwrap();
+        if inner.get(&txn_id)?.frozen.is_some() {
+            return None;
+        }
         inner.remove(&txn_id)
     }
 
+    #[cfg(test)]
     pub fn put_back(&self, txn_id: u64, mutations: TxnMutations) {
         let mut inner = self.inner.lock().unwrap();
+        assert!(!inner.contains_key(&txn_id));
+        assert!(mutations.frozen.is_none());
         inner.insert(txn_id, mutations);
     }
 
-    /// Drop the transaction's mutations (ROLLBACK or cleanup). Returns the
-    /// deferred deleted-row count for the rollback report.
+    /// Cleanup cannot revoke a commit lease or release recovery pins.
     pub fn remove(&self, txn_id: u64) -> u64 {
         let mut inner = self.inner.lock().unwrap();
-        inner
-            .remove(&txn_id)
+        if inner.get(&txn_id).is_some_and(|txn| txn.frozen.is_some()) {
+            tracing::warn!(txn_id, "refusing to discard frozen transaction");
+            return 0;
+        }
+        inner.remove(&txn_id)
             .map(|txn| txn.tables.iter().map(|entry| entry.deleted_rows).sum())
             .unwrap_or(0)
     }
 }
 
 impl TxnMutations {
+    fn active_plan(&self) -> &Self {
+        self.frozen.as_ref().map_or(self, |state| state.plan.as_ref())
+    }
+
     pub fn tables(&self) -> &[TableTxnMutations] {
-        &self.tables
+        &self.active_plan().tables
     }
 
     /// Charge bytes a transactional INSERT buffered into its transactional
@@ -807,3 +843,6 @@ pub fn filter_batch_excluding_positions(
 #[cfg(test)]
 #[path = "txn_mutations_test.rs"]
 mod tests;
+
+mod commit_lease;
+pub(crate) use commit_lease::CommitLease;

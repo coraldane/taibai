@@ -192,7 +192,7 @@ pub fn recover_index(table_dir: &Path, schema: &Schema) -> Result<Vec<RecoveredT
                 Err(error) => return Err(error),
             };
             let batch = apply_sidecars(batch, &sidecars)?;
-            persist(table_dir, id, &partition_key, &batch)?;
+            persist_local(table_dir, id, &partition_key, &batch)?;
             path = newest_live_tail_path(&table_dir.join(TAIL_DIR), id)?.ok_or_else(|| {
                 TaibaiError::Storage("durable tail vanished after sidecar consolidation".into())
             })?;

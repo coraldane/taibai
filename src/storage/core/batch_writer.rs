@@ -165,6 +165,7 @@ pub struct BatchWriter {
     segment_mgr: Arc<SegmentManager>,
     sender: crossbeam_channel::Sender<WriteCommand>,
     stop: Arc<AtomicBool>,
+    shutdown_result: Option<std::result::Result<(), String>>,
     workers: Vec<std::thread::JoinHandle<()>>,
     flush_handle: Option<std::thread::JoinHandle<()>>,
     tail_committer: Arc<TailCommitter>,
@@ -375,6 +376,7 @@ impl BatchWriter {
             stop,
             workers,
             flush_handle: Some(flush_handle),
+            shutdown_result: None,
             tail_committer,
             write_epoch,
             flush_gate,
@@ -746,6 +748,18 @@ impl BatchWriter {
     ) -> Result<()> {
         if let Some((ticket, memtable)) = pending {
             if let Err(error) = ticket.wait() {
+                let table_dir = self.segment_mgr.table_dir(db, table);
+                // Inside a statement scope the tail append is only staged:
+                // a rejection (staging budget, coding failure) must fail the
+                // statement so its error path rolls back, never silently
+                // divert it into a segment flush. An uncertain commit
+                // outcome must surface as such instead of being masked.
+                if error.requires_commit_recovery()
+                    || crate::storage::statement_commit::active_scope_for_table(&table_dir)
+                        .is_some()
+                {
+                    return Err(error);
+                }
                 // The tail write failed midway, so the tail file (if any was
                 // created) may be torn. Route the fallback flush through the
                 // segment protocol explicitly instead of re-probing the disk:
@@ -795,40 +809,160 @@ impl BatchWriter {
     }
 
     pub fn commit_txn(&self, txn_id: u64) -> Result<()> {
-        let pending = self.commit_txn_submit_inner(txn_id, false)?;
-        self.wait_pending_tail_commits(pending)
+        let targets = self.memtable_mgr.transaction_targets(txn_id);
+        let tables = targets.iter()
+            .map(|mt| (mt.db().to_string(), mt.table().to_string()))
+            .collect::<Vec<_>>();
+        let notifications = self.segment_mgr.with_transaction_mutation_locks(&tables, || {
+            let frozen = self.memtable_mgr.transaction_targets(txn_id);
+            if frozen.len() != targets.len()
+                || frozen.iter().any(|mt| !targets.iter().any(|old| Arc::ptr_eq(old, mt)))
+            {
+                return Err(crate::common::error::TaibaiError::Storage(
+                    format!("transaction {txn_id} targets changed while acquiring locks"),
+                ));
+            }
+            self.commit_frozen_targets(&frozen, None, || {})
+        })?;
+        self.publish_commit_notifications(notifications);
+        Ok(())
     }
 
-    /// Commit a transaction whose caller already holds the table (or target
-    /// partition-set) mutation lock. [`Self::commit_txn`] re-acquires the
-    /// partition mutation lock on the submit side, which self-deadlocks
-    /// against the caller's lock on non-partitioned tables (partition "" IS
-    /// the table lock). The tail-commit wait still runs under the caller's
-    /// lock — the same trade-off REPLACE's under-lock write makes.
+    /// The caller must hold the mutation gate covering the entire write set.
+    /// Keep the table identity explicit: a delete-only statement may have
+    /// no image memtables from which to recover its destination.
+    #[cfg(test)]
+    pub(crate) fn commit_locked_statement(
+        &self,
+        txn_id: u64,
+        db: &str,
+        table: &str,
+    ) -> Result<()> {
+        self.commit_locked_statement_with_publish(txn_id, db, table, || {})
+    }
+
+    /// The caller holds the mutation gate for all participating rows.
+    /// Prepare every fallible change before entering this method. The
+    /// callback only installs prepared state, after durable materialization
+    /// and before notifications. It must not acquire the finalize lock.
+    pub(crate) fn commit_locked_statement_with_publish(
+        &self,
+        txn_id: u64,
+        db: &str,
+        table: &str,
+        publish: impl FnOnce(),
+    ) -> Result<()> {
+        let dir = self.segment_mgr.table_dir(db, table);
+        let frozen = self.memtable_mgr.transaction_targets(txn_id);
+        let notifications = self.commit_frozen_targets(
+            &frozen,
+            Some(dir.as_path()),
+            publish,
+        )?;
+        self.publish_commit_notifications(notifications);
+        Ok(())
+    }
+
+    fn publish_commit_notifications(
+        &self,
+        notifications: Vec<(Arc<MemTable>, Arc<RecordBatch>)>,
+    ) {
+        if let Some(pubsub) = &self.pubsub {
+            if pubsub.has_any_subscribers() {
+                for (mt, batch) in notifications {
+                    pubsub.publish_shared(mt.db(), mt.table(), batch);
+                }
+            }
+        }
+    }
+
+    /// Caller holds all participating mutation locks and the transaction lease.
+    /// Transfer statement writes only for an explicitly locked table.
+    fn commit_frozen_targets(
+        &self,
+        frozen: &[Arc<MemTable>],
+        statement_dir: Option<&std::path::Path>,
+        publish: impl FnOnce(),
+    ) -> Result<Vec<(Arc<MemTable>, Arc<RecordBatch>)>> {
+        let mut writes = crate::storage::statement_commit::TransactionWrites::default();
+        let mut notifications = Vec::new();
+        for mt in frozen {
+            let table_dir = self.segment_mgr.table_dir(mt.db(), mt.table());
+            if let Some(expected) = statement_dir {
+                if table_dir.as_path() != expected {
+                    return Err(TaibaiError::Internal(
+                        "locked transaction contains an unlocked table".into(),
+                    ));
+                }
+            }
+            let Some(batch) = mt.try_visible_snapshot_arc()? else {
+                continue;
+            };
+            writes.push_tail(
+                table_dir,
+                mt.id(),
+                mt.partition_key().to_string(),
+                PreparedTailAppend::from_shared_batch(Arc::clone(&batch)),
+            );
+            notifications.push((Arc::clone(mt), batch));
+        }
+        if let Some(dir) = statement_dir {
+            writes.absorb_statement_scope(dir)?;
+        }
+        let install = || {
+            publish();
+            self.memtable_mgr.publish_transaction_targets(frozen);
+        };
+        if writes.is_empty() {
+            install();
+        } else {
+            writes.commit(self.segment_mgr.data_dir(), install)?;
+        }
+        Ok(notifications)
+    }
+
     pub fn commit_txn_under_table_lock(&self, txn_id: u64) -> Result<()> {
         let pending = self.commit_txn_submit_under_table_lock(txn_id)?;
-        self.wait_pending_tail_commits(pending)
+        self.wait_pending_tail_commits_inner(pending, true)
     }
 
-    /// Re-drive durability for memtables a failed `commit_txn` left committed
-    /// but unpersisted. The visibility flip inside `commit_txn` clears each
-    /// memtable's txn_id, so retrying `commit_txn(txn_id)` finds no memtables
-    /// and would report success with the rows still only in memory. Flushing
-    /// the memtables to segments makes the rows durable even when the durable
-    /// tail lost its frames. Ordinary auto-commit memtables in the same state
-    /// are flushed too — harmless, the background flusher does the same.
-    pub fn redrive_commit_durability(&self) -> Result<()> {
-        let mts = self.memtable_mgr.committed_pending_memtables();
-        for group in Self::group_memtables_for_flush(mts) {
+    /// Background flushing is best-effort. Commit recovery must instead
+    /// establish a postcondition for every member of the original group.
+    fn require_segment_flush(targets: &[Arc<MemTable>]) -> Result<()> {
+        for mt in targets {
+            let state = mt.state();
+            if !matches!(state, MemTableState::Flushed | MemTableState::Archived) {
+                return Err(TaibaiError::Storage(format!(
+                    "durability not confirmed for {}.{} memtable {}: state {:?}",
+                    mt.db(), mt.table(), mt.id(), state
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn redrive_durability_targets(
+        &self,
+        targets: Vec<Arc<MemTable>>,
+        table_lock_held: bool,
+    ) -> Result<()> {
+        for group in Self::group_memtables_for_flush(targets) {
             Self::flush_memtable_group(
                 &self.segment_mgr,
                 &group,
-                false,
+                table_lock_held,
                 &self.tail_committer,
                 &self.flush_gate,
             )?;
+            Self::require_segment_flush(&group)?;
         }
         Ok(())
+    }
+
+    /// Maintenance sweep only. A transaction must retain its own targets;
+    /// an empty pending scan is not proof of that transaction's durability.
+    pub fn redrive_commit_durability(&self) -> Result<()> {
+        self.redrive_durability_targets(self.memtable_mgr.committed_pending_memtables(), false)
     }
 
     pub(crate) fn commit_txn_submit_under_table_lock(
@@ -924,23 +1058,51 @@ impl BatchWriter {
     }
 
     pub(crate) fn wait_pending_tail_commits(&self, pending: Vec<PendingTailCommit>) -> Result<()> {
-        for pending_commit in pending {
-            if let Err(error) = pending_commit.ticket.wait() {
+        self.wait_pending_tail_commits_inner(pending, false)
+    }
+
+    // The submit lock may already have been released by split-phase callers.
+    // Only the synchronous under-lock entry point retains it through recovery.
+    fn wait_pending_tail_commits_inner(
+        &self,
+        pending: Vec<PendingTailCommit>,
+        table_lock_held: bool,
+    ) -> Result<()> {
+        // Drain every ticket before recovery. A failed append may leave a torn
+        // tail; its existence is not evidence that this generation is durable.
+        let mut failed = Vec::new();
+        for PendingTailCommit { ticket, memtable } in pending {
+            if let Err(error) = ticket.wait() {
+                let table_dir = self.segment_mgr.table_dir(memtable.db(), memtable.table());
+                // A scoped tail append is staged for the statement commit;
+                // its rejection or an uncertain outcome must reach the
+                // caller instead of being swallowed by a segment redrive.
+                if error.requires_commit_recovery()
+                    || crate::storage::statement_commit::active_scope_for_table(&table_dir)
+                        .is_some()
+                {
+                    return Err(error);
+                }
+                memtable.set_needs_segment_flush(true);
                 tracing::warn!(
-                    db = pending_commit.memtable.db(),
-                    table = pending_commit.memtable.table(),
+                    db = memtable.db(),
+                    table = memtable.table(),
+                    memtable_id = %memtable.id(),
                     error = %error,
-                    "group-committed durable tail write failed; flushing target memtable"
+                    "transaction tail failed; retaining exact target for segment recovery"
                 );
-                Self::flush_memtable(
-                    &self.segment_mgr,
-                    &pending_commit.memtable,
-                    &self.tail_committer,
-                    &self.flush_gate,
-                )?;
+                failed.push(memtable);
             }
         }
-        Ok(())
+        if failed.is_empty() {
+            return Ok(());
+        }
+        // Recovery must confirm every original target, including those a
+        // background flush would skip because a statement guard is active.
+        // Visibility was already switched and tails submitted, so a failed
+        // redrive is an ambiguous committed outcome and must never roll back.
+        self.redrive_durability_targets(failed, table_lock_held)
+            .map_err(|cause| TaibaiError::CommittedPendingRecovery(Box::new(cause)))
     }
 
     pub fn rollback_txn(&self, txn_id: u64) -> Result<u64> {
@@ -1233,6 +1395,7 @@ impl BatchWriter {
     /// are already committed at that point, and a crash between the tail
     /// write and the swap must not let recovery restore the pre-statement
     /// tail next to them (resurrecting old rows).
+    #[cfg(test)]
     pub(crate) fn persist_memtable_tail_batch(
         &self,
         memtable: &crate::storage::core::memtable::MemTable,
@@ -1297,11 +1460,20 @@ impl BatchWriter {
         // the incremental sidecar for drifted layouts and persist the full
         // aligned batch as a fresh tail generation instead (positions are
         // row indices and stay valid either way).
+        let stage_replacement = || -> Result<()> {
+            crate::storage::core::durable_tail::stage_replacement_tail(
+                &table_dir,
+                memtable.id(),
+                memtable.partition_key(),
+                updated_batch,
+            )
+        };
         let layouts_match = memtable
             .read_snapshot_arc()
             .is_some_and(|current| current.schema == updated_batch.schema);
         if !layouts_match {
-            return self.persist_memtable_tail_batch(memtable, updated_batch);
+            self.tail_committer.barrier(&table_dir)?;
+            return stage_replacement();
         }
         // Drain the commit thread first: the sidecar's positions may cover
         // rows whose INSERT frames are still queued for fsync. Persisting
@@ -1318,24 +1490,46 @@ impl BatchWriter {
             assigned,
         ) {
             Ok(true) => Ok(()),
-            // No live tail to hang the sidecar on: the snapshot write also
-            // drains the commit thread first, so in-flight INSERT frames
-            // cannot land after it.
-            Ok(false) => self.persist_memtable_tail_batch(memtable, updated_batch),
+            // No live tail: stage a complete generation after the barrier.
+            Ok(false) => stage_replacement(),
             Err(error) => Err(error),
         }
     }
 
-    pub fn stop(&mut self) {
+    pub fn stop(&mut self) -> Result<()> {
+        if let Some(result) = &self.shutdown_result {
+            return result.clone().map_err(TaibaiError::Storage);
+        }
         self.stop.store(true, Ordering::Release);
-        let _ = self.sender.send(WriteCommand::Shutdown);
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
+        // Wake a waiting worker without blocking on a full queue.
+        match self.sender.try_send(WriteCommand::Shutdown) {
+            Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => {}
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                tracing::debug!("batch writer workers already disconnected");
+            }
         }
-        if let Some(h) = self.flush_handle.take() {
-            let _ = h.join();
+        let mut failures = Vec::new();
+        for (index, handle) in self.workers.drain(..).enumerate() {
+            if handle.join().is_err() {
+                failures.push(format!("batch writer worker {index} panicked"));
+            }
         }
-        self.tail_committer.stop();
+        if let Some(handle) = self.flush_handle.take() {
+            if handle.join().is_err() {
+                failures.push("batch writer flush thread panicked".to_owned());
+            }
+        }
+        // Always finish the durability barrier, even after a worker panic.
+        if let Err(error) = self.tail_committer.stop() {
+            failures.push(format!("durable tail shutdown failed: {error}"));
+        }
+        let outcome = if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        };
+        self.shutdown_result = Some(outcome.clone());
+        outcome.map_err(TaibaiError::Storage)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1718,12 +1912,15 @@ impl BatchWriter {
             &segment_mgr.table_dir(mt.db(), mt.table()),
             mt.id(),
         ) {
-            tracing::debug!(
-                db = mt.db(),
-                table = mt.table(),
-                "memtable flush deferred: a multi-leg statement guard is pending"
-            );
-            return Ok(());
+            // This fallback flush is the only remaining durability path once
+            // the tail commit has already failed. Reporting success here would
+            // acknowledge rows that exist neither in the tail nor in a segment.
+            return Err(TaibaiError::Storage(format!(
+                "durable tail write failed and fallback flush for {}.{} memtable {} is blocked by a pending statement guard",
+                mt.db(),
+                mt.table(),
+                mt.id()
+            )));
         }
         // A single memtable is a length-1 group; the group protocol is the
         // single protocol generalized.
@@ -1736,23 +1933,32 @@ impl BatchWriter {
         )
     }
 
-    /// Freeze a memtable while the table mutation lock is already held: the
-    /// lock excludes every appender, so flipping to `Flushing` and sharing the
-    /// batch needs no further synchronization.
-    fn freeze_memtable_locked(
-        mt: &Arc<crate::storage::core::memtable::MemTable>,
-    ) -> Option<Arc<RecordBatch>> {
-        if mt.state() != MemTableState::Pending {
-            return None;
-        }
-        mt.set_state(MemTableState::Flushing);
-        match mt.read_snapshot_arc() {
-            Some(b) if b.num_rows() > 0 => Some(b),
-            _ => {
-                mt.set_state(MemTableState::Flushed);
-                None
+    /// Called under the table or partition mutation lock. Prepare the entire
+    /// group before changing any state: a failed residency load or mask
+    /// evaluation must never retire a member or strand it in Flushing.
+    fn freeze_memtable_group_locked<'a>(
+        members: impl IntoIterator<Item = &'a Arc<crate::storage::core::memtable::MemTable>>,
+    ) -> Result<Vec<(Arc<crate::storage::core::memtable::MemTable>, Arc<RecordBatch>)>> {
+        let mut ready = Vec::new();
+        let mut empty = Vec::new();
+        for mt in members {
+            if mt.state() != MemTableState::Pending {
+                continue;
+            }
+            match mt.try_visible_snapshot_arc()? {
+                Some(batch) if batch.num_rows() > 0 => {
+                    ready.push((Arc::clone(mt), batch));
+                }
+                _ => empty.push(Arc::clone(mt)),
             }
         }
+        for (mt, _) in &ready {
+            mt.set_state(MemTableState::Flushing);
+        }
+        for mt in empty {
+            mt.set_state(MemTableState::Flushed);
+        }
+        Ok(ready)
     }
 
     /// Rollback fallback: when restoring a memtable's durable tail fails, flush
@@ -1845,10 +2051,7 @@ impl BatchWriter {
                 return Ok(());
             }
             let frozen = if table_lock_held {
-                flushable
-                    .iter()
-                    .filter_map(|mt| Self::freeze_memtable_locked(mt).map(|b| (mt.clone(), b)))
-                    .collect::<Vec<_>>()
+                Self::freeze_memtable_group_locked(flushable.iter())?
             } else {
                 Self::freeze_memtable_group_under_partition_lock(segment_mgr, &flushable)?
             };
@@ -1893,13 +2096,9 @@ impl BatchWriter {
             group[0].table(),
             group[0].partition_key(),
             || {
-                Ok(group
-                    .iter()
-                    .filter(|mt| {
-                        !txn_mutations.is_some_and(|registry| registry.is_memtable_pinned(mt.id()))
-                    })
-                    .filter_map(|mt| Self::freeze_memtable_locked(mt).map(|b| (mt.clone(), b)))
-                    .collect::<Vec<_>>())
+                Self::freeze_memtable_group_locked(group.iter().filter(|mt| {
+                    !txn_mutations.is_some_and(|registry| registry.is_memtable_pinned(mt.id()))
+                }))
             },
         )
     }

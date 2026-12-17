@@ -35,7 +35,7 @@ use crate::storage::core::durable_tail::{append_raw_frames, count_v3_frame_rows}
 use crate::storage::replication::bootstrap::{self, BootstrapCut};
 use crate::storage::replication::{AppliedSeqState, ReplicationEvent};
 
-use super::SegmentUpdateKind;
+use super::{apply_log, SegmentUpdateKind};
 
 const MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
 const ACK_EVERY: u64 = 256;
@@ -135,6 +135,11 @@ async fn connect_and_stream(
     config: &StandbyConfig,
     stop: &Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
+    let wal = engine.data_dir().join("wal");
+    std::fs::create_dir_all(&wal)?;
+    let lease = std::fs::File::options().create(true).truncate(false).write(true).open(wal.join("replication_writer.lock"))?;
+    lease.try_lock().map_err(|e| TaibaiError::Storage(format!("standby writer lock: {e}")))?;
+    bootstrap::resume_install(engine)?;
     let tcp = tokio::net::TcpStream::connect(&config.primary_addr)
         .await
         .map_err(|error| TaibaiError::Storage(format!("connect primary: {error}")))?;
@@ -152,7 +157,7 @@ async fn connect_and_stream(
         .await?;
     expect(&mut framed, &[MSG_TYPE_AUTH_OK, MSG_TYPE_AUTH_FAIL]).await?;
 
-    let applied = AppliedSeqState::load(engine.data_dir());
+    let applied = AppliedSeqState::open(engine.data_dir())?;
     let mut hello = Vec::new();
     put_str(&mut hello, &config.user);
     put_str(&mut hello, &config.password);
@@ -185,10 +190,14 @@ async fn connect_and_stream(
     // Delete tombstones for segments the standby has not received yet: the
     // primary can tombstone an ACTIVE segment before any SegmentUpdate
     // shipped it. Queued rewrites are applied when the segment materializes.
-    let mut pending_rewrites: PendingRewrites = std::collections::HashMap::new();
-    // Memtable retirements whose target segment has not been fetched yet.
-    let mut pending_retirements: PendingRetirements = std::collections::HashMap::new();
+    let (mut pending_rewrites, mut pending_retirements) = load_pending(engine.data_dir())?;
     let mut since_ack = 0u64;
+    if let Some((seq, digest, bytes)) = applied.inflight()? {
+        if seq != applied.applied().saturating_add(1) { return Err(TaibaiError::Storage("inflight replication sequence is not contiguous".into())); }
+        let event = ReplicationEvent::decode(&bytes)?;
+        if crc32fast::hash(&event.encode()) != digest { return Err(TaibaiError::Storage("inflight replication event checksum mismatch".into())); }
+        apply(engine, &applied, seq, event, &mut framed, &mut deferred, &mut deferred_bytes, &mut tail_rows_cache, &mut pending_rewrites, &mut pending_retirements).await?;
+    }
     loop {
         if stop.load(std::sync::atomic::Ordering::Acquire) {
             return Err(TaibaiError::Storage("applier stopped".into()));
@@ -239,6 +248,9 @@ async fn connect_and_stream(
                 let event = ReplicationEvent::decode(&message.payload[12..12 + len])?;
                 if seq <= applied.applied() {
                     continue;
+                }
+                if seq != applied.applied().saturating_add(1) {
+                    return Err(TaibaiError::Storage("replication sequence gap; reconnecting".into()));
                 }
                 // Stop check AFTER the frame arrives but BEFORE applying: a
                 // dropped event is replayed by the next applier from the
@@ -307,6 +319,12 @@ async fn apply(
     pending_rewrites: &mut PendingRewrites,
     pending_retirements: &mut PendingRetirements,
 ) -> Result<()> {
+    if seq <= applied.applied() { return Ok(()); }
+    let event_bytes = event.encode();
+    let digest = crc32fast::hash(&event_bytes);
+    applied.prepare(seq, digest, &event_bytes)?;
+    let track_pending = matches!(&event, ReplicationEvent::ManifestCommit { .. } | ReplicationEvent::SegmentUpdate { .. });
+    let had_pending = !pending_rewrites.is_empty() || !pending_retirements.is_empty();
     match event {
         ReplicationEvent::TailAppend {
             db,
@@ -404,7 +422,6 @@ async fn apply(
                 }
             }
             tracing::info!(seq, db = %db, table = %table, rows, "standby applied tail append");
-            applied.advance(seq, true)?;
         }
         ReplicationEvent::SegmentUpdate {
             db,
@@ -412,7 +429,7 @@ async fn apply(
             segment,
             kind,
         } => {
-            let bytes = match fetch_segment(
+            let fetched = fetch_segment(
                 engine,
                 framed,
                 deferred,
@@ -421,54 +438,41 @@ async fn apply(
                 &table,
                 &segment,
             )
-            .await?
-            {
-                Some(bytes) => bytes,
-                None => {
-                    // SEGMENT_GONE: the primary compacted/TTL-removed the
-                    // segment between this update's commit and the fetch.
-                    // The retirement event later in this same stream ships
-                    // the replacement (or deletes the local copy), so the
-                    // skipped update cannot lose rows.
-                    tracing::info!(
-                        seq,
-                        db = %db,
-                        table = %table,
-                        segment = %segment,
-                        "segment superseded on primary; skipping stale update"
-                    );
-                    applied.advance(seq, true)?;
-                    return Ok(());
+            .await?;
+            if let Some(bytes) = fetched {
+                let dest = engine.data_dir().join(&db).join(&table).join(&segment);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
                 }
-            };
-            let dest = engine.data_dir().join(&db).join(&table).join(&segment);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
+                apply_log::replace(&dest, &bytes)?;
+                // The fetched bytes carry the primary's CURRENT tombstone state,
+                // which covers any sidecar queued for this segment before the
+                // fetch; retirements queued with it apply now.
+                let table_dir = engine.data_dir().join(&db).join(&table);
+                apply_pending_sidecars(
+                    engine,
+                    &table_dir,
+                    &segment,
+                    pending_rewrites,
+                    pending_retirements,
+                )?;
+                if kind == SegmentUpdateKind::Final {
+                    tracing::debug!(seq, segment = %segment, "standby segment update finalized");
+                }
+            } else {
+                // SEGMENT_GONE: the primary compacted/TTL-removed the
+                // segment between this update's commit and the fetch.
+                // The retirement event later in this same stream ships
+                // the replacement (or deletes the local copy), so the
+                // skipped update cannot lose rows.
+                tracing::info!(
+                    seq,
+                    db = %db,
+                    table = %table,
+                    segment = %segment,
+                    "segment superseded on primary; skipping stale update"
+                );
             }
-            let tmp = dest.with_extension("repl_tmp");
-            {
-                use std::io::Write;
-                let mut file = std::fs::File::create(&tmp)?;
-                file.write_all(&bytes)?;
-                file.sync_all()?;
-            }
-            tracing::info!(seq, db = %db, table = %table, segment = %segment, bytes = bytes.len(), "standby fetched segment");
-            crate::storage::segment::meta::atomic_replace(&tmp, &dest)?;
-            // The fetched bytes carry the primary's CURRENT tombstone state,
-            // which covers any sidecar queued for this segment before the
-            // fetch; retirements queued with it apply now.
-            let table_dir = engine.data_dir().join(&db).join(&table);
-            apply_pending_sidecars(
-                engine,
-                &table_dir,
-                &segment,
-                pending_rewrites,
-                pending_retirements,
-            )?;
-            if kind == SegmentUpdateKind::Final {
-                tracing::debug!(seq, segment = %segment, "standby segment update finalized");
-            }
-            applied.advance(seq, true)?;
         }
         ReplicationEvent::TailMutation {
             db,
@@ -491,7 +495,76 @@ async fn apply(
                 sequence,
                 &payload,
             )?;
-            applied.advance(seq, true)?;
+            // The sidecar changed the durable content behind any resident
+            // copy; drop it so the next read re-decodes the tail plus the
+            // full sidecar chain instead of serving stale rows.
+            engine
+                .memtable_manager()
+                .invalidate_replicated_tail(memtable_id);
+        }
+        ReplicationEvent::TailReplace {
+            db,
+            table,
+            memtable_id,
+            partition,
+            sequence,
+            payload,
+        } => {
+            let table_dir = engine.data_dir().join(&db).join(&table);
+            let rows = crate::storage::core::durable_tail::apply_replicated_tail_replace(
+                &table_dir,
+                memtable_id,
+                &partition,
+                sequence,
+                &payload,
+            )?;
+            tail_rows_cache.clear();
+            match table_schema(engine, &db, &table) {
+                Some(schema) => {
+                    let tail_path = crate::storage::core::durable_tail::live_tail_path(
+                        &table_dir,
+                        memtable_id,
+                    )?
+                    .ok_or_else(|| {
+                        TaibaiError::Storage("replaced tail vanished after apply".into())
+                    })?;
+                    engine.memtable_manager().reset_replicated_tail(
+                        memtable_id,
+                        &db,
+                        &table,
+                        &partition,
+                        schema,
+                        rows,
+                        tail_path,
+                    );
+                }
+                None => {
+                    return Err(TaibaiError::Storage(format!(
+                        "replicated table '{db}.{table}' is missing from the standby catalog; re-bootstrap from a fresh backup"
+                    )));
+                }
+            }
+            tracing::info!(seq, db = %db, table = %table, rows, "standby applied tail replace");
+        }
+        ReplicationEvent::TailClear {
+            db,
+            table,
+            memtable_id,
+            sequence,
+        } => {
+            let table_dir = engine.data_dir().join(&db).join(&table);
+            crate::storage::core::durable_tail::apply_replicated_tail_clear(
+                &table_dir,
+                memtable_id,
+                sequence,
+            )?;
+            tail_rows_cache.clear();
+            // The tombstone already carries the primary's generation
+            // sequence; only the in-memory registration needs retiring.
+            engine
+                .memtable_manager()
+                .retire_replicated_memtables(&[memtable_id]);
+            tracing::info!(seq, db = %db, table = %table, "standby applied tail clear");
         }
         ReplicationEvent::CatalogSnapshot { db, json } => {
             let dest = engine
@@ -501,39 +574,23 @@ async fn apply(
                 .join(format!("{db}.json"));
             if json.is_empty() {
                 // DROP DATABASE: the snapshot is absent on the primary.
-                let _ = std::fs::remove_file(&dest);
+                if dest.parent().is_some_and(|p| p.exists()) { apply_log::remove(&dest)?; }
                 engine.remove_catalog(&db);
             } else {
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let tmp = dest.with_extension("repl_tmp");
-                {
-                    use std::io::Write;
-                    let mut file = std::fs::File::create(&tmp)?;
-                    file.write_all(&json)?;
-                    file.sync_all()?;
-                }
-                crate::storage::segment::meta::atomic_replace(&tmp, &dest)?;
+                apply_log::replace(&dest, &json)?;
                 engine.reload_catalog(&db)?;
             }
-            applied.advance(seq, true)?;
         }
         ReplicationEvent::AuthSnapshot { json } => {
             let dest = engine.data_dir().join("meta").join("auth.json");
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let tmp = dest.with_extension("repl_tmp");
-            {
-                use std::io::Write;
-                let mut file = std::fs::File::create(&tmp)?;
-                file.write_all(&json)?;
-                file.sync_all()?;
-            }
-            crate::storage::segment::meta::atomic_replace(&tmp, &dest)?;
+            apply_log::replace(&dest, &json)?;
             engine.auth_manager().reload()?;
-            applied.advance(seq, true)?;
         }
         ReplicationEvent::ManifestCommit {
             db,
@@ -548,11 +605,11 @@ async fn apply(
             // missing) and the ones it retired (drop the local copies). The
             // commit also carries the sidecars that have no manifest entry
             // of their own: segment delete bitmaps and memtable retirements.
-            let effects = super::manifest_mirror::apply_record(
+            let effects = super::manifest_mirror::prepare(
                 engine.data_dir(),
                 &db,
                 &table,
-                &record,
+                &record, digest,
             )?;
             let table_dir = engine.data_dir().join(&db).join(&table);
             // Sidecar bitmaps land before the commit's delete cross-check
@@ -564,7 +621,7 @@ async fn apply(
                 if !path.exists() {
                     // Segment not fetched yet: wait for its SegmentUpdate.
                     pending_rewrites
-                        .entry(sidecar.segment.clone())
+                        .entry(pending_key(&table_dir, &sidecar.segment))
                         .or_default()
                         .push((sidecar.bitmap.clone(), sidecar.deleted));
                     continue;
@@ -584,9 +641,6 @@ async fn apply(
                     )?;
                 }
             }
-            // Fetch added segments even on a replay: the mirror persists a
-            // version before the bytes land, so a crash in between must be
-            // healed when the primary re-sends the same commit.
             let added_entries: Vec<crate::storage::manifest::SegmentEntry> = match &record {
                 crate::storage::manifest::ManifestRecord::Commit { added, .. } => added
                     .iter()
@@ -605,23 +659,29 @@ async fn apply(
             )
             .await?;
             let table_dir = engine.data_dir().join(&db).join(&table);
+            for entry in &added_entries {
+                if table_dir.join(&entry.path).exists() {
+                    if let Some(name) = entry.path.file_name().and_then(|n| n.to_str()) {
+                        apply_pending_sidecars(engine, &table_dir, name, pending_rewrites, pending_retirements)?;
+                    }
+                }
+            }
             for relative in retired_segments
                 .iter()
                 .map(std::path::PathBuf::from)
                 .chain(effects.retired.iter().cloned())
             {
                 if let Some(name) = relative.file_name().and_then(|name| name.to_str()) {
-                    pending_rewrites.remove(name);
-                    if let Some(ids) = pending_retirements.remove(name) {
+                    let key = pending_key(&table_dir, name);
+                    pending_rewrites.remove(&key);
+                    if let Some(ids) = pending_retirements.remove(&key) {
                         retire_pending_memtables(engine, &table_dir, ids)?;
                     }
                 }
                 let path = table_dir.join(&relative);
-                if path.exists() {
-                    let _ = std::fs::remove_file(&path);
-                    let _ = std::fs::remove_file(crate::storage::segment::meta::sidecar_meta_path(
-                        &path,
-                    ));
+                if table_dir.exists() {
+                    apply_log::remove(&path)?;
+                    apply_log::remove(&crate::storage::segment::meta::sidecar_meta_path(&path))?;
                 }
             }
             if effects.applied {
@@ -643,15 +703,18 @@ async fn apply(
                     retire_pending_memtables(engine, &table_dir, vec![retirement.memtable_id])?;
                 } else {
                     pending_retirements
-                        .entry(retirement.segment.clone())
+                        .entry(pending_key(&table_dir, &retirement.segment))
                         .or_default()
                         .push(retirement.memtable_id);
                 }
             }
-            applied.advance(seq, false)?;
+            super::manifest_mirror::commit(engine.data_dir(), &db, &table, &record, digest)?;
         }
     }
-    Ok(())
+    if track_pending && (had_pending || !pending_rewrites.is_empty() || !pending_retirements.is_empty()) {
+        save_pending(engine.data_dir(), pending_rewrites, pending_retirements)?;
+    }
+    applied.persist(seq)
 }
 
 /// Count of manifest cross-check failures since process start (tests assert on
@@ -758,14 +821,7 @@ async fn materialize_added_segments(
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = dest.with_extension("repl_tmp");
-        {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        crate::storage::segment::meta::atomic_replace(&tmp, &dest)?;
+        apply_log::replace(&dest, &bytes)?;
         tracing::info!(
             db = %db,
             table = %table,
@@ -780,6 +836,71 @@ async fn materialize_added_segments(
 type PendingRewrites = std::collections::HashMap<String, Vec<(Vec<u8>, u64)>>;
 type PendingRetirements = std::collections::HashMap<String, Vec<uuid::Uuid>>;
 
+fn pending_key(table_dir: &std::path::Path, segment: &str) -> String {
+    format!("{}|{segment}", table_dir.to_string_lossy())
+}
+
+fn pending_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("wal").join("replication_pending")
+}
+
+fn save_pending(root: &std::path::Path, rewrites: &PendingRewrites, retirements: &PendingRetirements) -> Result<()> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&(rewrites.len() as u32).to_le_bytes());
+    for (key, entries) in rewrites {
+        write_blob(&mut body, key.as_bytes());
+        body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (bitmap, deleted) in entries {
+            write_blob(&mut body, bitmap);
+            body.extend_from_slice(&deleted.to_le_bytes());
+        }
+    }
+    body.extend_from_slice(&(retirements.len() as u32).to_le_bytes());
+    for (key, ids) in retirements {
+        write_blob(&mut body, key.as_bytes());
+        body.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+        for id in ids { body.extend_from_slice(id.as_bytes()); }
+    }
+    apply_log::save(&pending_path(root), &body)
+}
+
+fn write_blob(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn load_pending(root: &std::path::Path) -> Result<(PendingRewrites, PendingRetirements)> {
+    use std::io::ErrorKind;
+    let Some(body) = apply_log::read(&pending_path(root))? else { return Ok((Default::default(), Default::default())); };
+    let mut pos = 0usize;
+    let take_u32 = |p: &mut usize| -> Result<u32> {
+        let end = p.checked_add(4).filter(|e| *e <= body.len()).ok_or_else(|| TaibaiError::Storage("truncated pending journal".into()))?;
+        let v = u32::from_le_bytes(body[*p..end].try_into().unwrap()); *p=end; Ok(v)
+    };
+    let take_blob = |p: &mut usize| -> Result<Vec<u8>> {
+        let n = take_u32(p)? as usize; let end=p.checked_add(n).filter(|e| *e<=body.len()).ok_or_else(|| TaibaiError::Storage("truncated pending journal".into()))?;
+        let v=body[*p..end].to_vec(); *p=end; Ok(v)
+    };
+    let mut rewrites = PendingRewrites::new();
+    for _ in 0..take_u32(&mut pos)? {
+        let key=String::from_utf8(take_blob(&mut pos)?).map_err(|e| TaibaiError::Storage(e.to_string()))?;
+        let mut entries=Vec::new();
+        for _ in 0..take_u32(&mut pos)? { let bitmap=take_blob(&mut pos)?; let end=pos.checked_add(8).filter(|e| *e<=body.len()).ok_or_else(|| TaibaiError::Storage("truncated pending journal".into()))?; let deleted=u64::from_le_bytes(body[pos..end].try_into().unwrap());pos=end;entries.push((bitmap,deleted)); }
+        rewrites.insert(key,entries);
+    }
+    let mut retirements = PendingRetirements::new();
+    for _ in 0..take_u32(&mut pos)? {
+        let key=String::from_utf8(take_blob(&mut pos)?).map_err(|e| TaibaiError::Storage(e.to_string()))?;
+        let mut ids=Vec::new();
+        for _ in 0..take_u32(&mut pos)? { let end=pos.checked_add(16).filter(|e| *e<=body.len()).ok_or_else(|| TaibaiError::Storage("truncated pending journal".into()))?; ids.push(uuid::Uuid::from_slice(&body[pos..end]).map_err(|e| TaibaiError::Storage(e.to_string()))?);pos=end; }
+        retirements.insert(key,ids);
+    }
+    if pos != body.len() { return Err(TaibaiError::Storage("trailing pending journal bytes".into())); }
+    let _ = ErrorKind::InvalidData;
+    Ok((rewrites, retirements))
+}
+
+
 /// Apply sidecars queued before the segment's bytes arrived. The fetched
 /// copy carries the primary's state at fetch time, which is at least as new
 /// as anything queued: a queued bitmap is published only when its delete
@@ -793,7 +914,7 @@ fn apply_pending_sidecars(
     pending_rewrites: &mut PendingRewrites,
     pending_retirements: &mut PendingRetirements,
 ) -> Result<()> {
-    if let Some(rewrites) = pending_rewrites.remove(segment) {
+    if let Some(rewrites) = pending_rewrites.remove(&pending_key(table_dir,segment)) {
         if let Some((bitmap, deleted)) = rewrites.into_iter().last() {
             let path = table_dir.join(segment);
             let local = engine
@@ -812,7 +933,7 @@ fn apply_pending_sidecars(
     retire_pending_memtables(
         engine,
         table_dir,
-        pending_retirements.remove(segment).unwrap_or_default(),
+        pending_retirements.remove(&pending_key(table_dir,segment)).unwrap_or_default(),
     )
 }
 
@@ -827,7 +948,9 @@ fn retire_pending_memtables(
         return Ok(());
     }
     for id in &memtable_ids {
-        crate::storage::core::durable_tail::clear(table_dir, *id)?;
+        // Standby-side retirement writes only local tombstones; emitting a
+        // clear event here would echo back into the replication stream.
+        crate::storage::core::durable_tail::clear_local(table_dir, *id)?;
     }
     engine
         .memtable_manager()
@@ -835,14 +958,6 @@ fn retire_pending_memtables(
     Ok(())
 }
 
-/// Install an online bootstrap cut: wipe the configured database's local
-/// tables, write the cut's catalog/auth, fetch and verify every segment,
-/// apply its delete bitmap, seed the manifest mirror, then confirm with
-/// REPL_BOOTSTRAP_DONE so the primary starts the live bridge at the cut seq.
-///
-/// The cut replaced the event stream's history, so every in-flight deferred
-/// event, queued rewrite and row-count cache is dropped first: they all
-/// predate the cut and are skipped by the applied watermark anyway.
 #[allow(clippy::too_many_arguments)]
 async fn apply_bootstrap(
     engine: &Arc<crate::sql::execution::Engine>,
@@ -862,42 +977,9 @@ async fn apply_bootstrap(
     pending_retirements.clear();
 
     let db = cut.db.clone();
-    // Tear the database down to empty table directories; the cut is the
-    // authoritative state from here on.
-    let local_tables: Vec<String> = {
-        let catalogs = engine.catalogs().read().unwrap();
-        catalogs
-            .get(&db)
-            .map(|catalog| {
-                catalog
-                    .table_names()
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    for table in &local_tables {
-        bootstrap::reset_table_storage(engine, &db, table)?;
-    }
-
-    // Catalog and auth: saved before their snapshot events on the primary, so
-    // the cut copy is never ahead of the cut seq.
-    let meta_dir = engine.data_dir().join("meta");
-    bootstrap::write_file_atomic(
-        &meta_dir.join("catalogs").join(format!("{db}.json")),
-        &cut.catalog,
-    )?;
-    engine.reload_catalog(&db)?;
-    if !cut.auth.is_empty() {
-        bootstrap::write_file_atomic(&meta_dir.join("auth.json"), &cut.auth)?;
-        engine.auth_manager().reload()?;
-    }
-
-    let mut seed_entries = Vec::with_capacity(cut.tables.len());
+    let stage = bootstrap::begin_stage(engine.data_dir())?;
     for table in &cut.tables {
-        bootstrap::reset_table_storage(engine, &db, &table.table)?;
-        let table_dir = engine.segment_mgr().table_dir(&db, &table.table);
+        let table_dir = stage.join(&table.table);
         std::fs::create_dir_all(&table_dir)?;
         for segment in &table.segments {
             let Some(bytes) = fetch_segment(
@@ -911,19 +993,10 @@ async fn apply_bootstrap(
             )
             .await?
             else {
-                // Retired right after the cut: the retirement event follows
-                // the cut in the stream and converges (a replacement ships
-                // the rows, a removal has no local copy to delete).
-                tracing::info!(
-                    db = %db,
-                    table = %table.table,
-                    segment = %segment.name,
-                    "bootstrap segment already retired on primary; skipping"
-                );
-                continue;
+                return Err(TaibaiError::Storage("bootstrap cut changed during fetch; retrying".into()));
             };
             let dest = table_dir.join(&segment.name);
-            bootstrap::write_file_atomic(&dest, &bytes)?;
+            apply_log::replace(&dest,&bytes)?;
             let reader = crate::storage::segment::SegmentReader::open(&dest)?;
             if reader.row_count() != segment.rows {
                 return Err(TaibaiError::Storage(format!(
@@ -946,13 +1019,9 @@ async fn apply_bootstrap(
                 )?;
             }
         }
-        seed_entries.push((db.clone(), table.table.clone(), table.version));
     }
-    super::manifest_mirror::seed(engine.data_dir(), &seed_entries)?;
-
-    // Durable before confirming: a crash right after DONE must not make this
-    // standby replay the whole bootstrap.
-    applied.advance(cut.seq, true)?;
+    bootstrap::install_stage(engine, &cut)?;
+    applied.commit_bootstrap(cut.seq)?;
     framed
         .send(Message::empty(MSG_TYPE_REPL_BOOTSTRAP_DONE))
         .await?;
@@ -1004,6 +1073,7 @@ async fn fetch_segment(
         .await?;
 
     let mut bytes: Option<Bytes> = None;
+    let mut expected_total = None;
     loop {
         let message = framed.next().await.ok_or_else(|| {
             TaibaiError::Storage("primary closed the stream during fetch".into())
@@ -1021,6 +1091,13 @@ async fn fetch_segment(
                 let offset =
                     u64::from_le_bytes(message.payload[8..16].try_into().unwrap()) as usize;
                 let chunk = message.payload.slice(16..);
+                if total_len == 0 || total_len > MAX_MESSAGE_SIZE.saturating_mul(64)
+                    || expected_total.is_some_and(|n| n != total_len)
+                    || offset != bytes.as_ref().map_or(0, Bytes::len)
+                {
+                    return Err(TaibaiError::Storage("invalid segment chunk offset or length".into()));
+                }
+                expected_total = Some(total_len);
                 let merged = match bytes.take() {
                     Some(existing) => {
                         let mut buf = Vec::with_capacity(total_len);
@@ -1054,6 +1131,8 @@ async fn fetch_segment(
                     return Err(TaibaiError::Storage("REPL_EVENT payload truncated".into()));
                 }
                 let event = ReplicationEvent::decode(&message.payload[12..12 + len])?;
+                let expected_seq = deferred.back().map_or(seq, |(last, _, _)| last.saturating_add(1));
+                if seq != expected_seq { return Err(TaibaiError::Storage("deferred replication sequence gap".into())); }
                 let event_bytes = len as u64;
                 if *deferred_bytes + event_bytes > DEFERRED_EVENT_BUDGET_BYTES {
                     return Err(TaibaiError::Storage(format!(

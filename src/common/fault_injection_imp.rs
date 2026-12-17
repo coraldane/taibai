@@ -10,6 +10,9 @@ pub enum FaultPoint {
     /// Inside the transactional UPDATE/DELETE image-append loop, after the
     /// first append succeeded (statement staging must be discarded).
     TxnImageAppend,
+    /// After all UPDATE writes are staged, before the durable decision.
+    /// A failure here must leave both segment and memtable rows unchanged.
+    UpdateBeforeDecision,
 }
 
 thread_local! {

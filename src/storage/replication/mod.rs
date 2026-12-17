@@ -38,6 +38,7 @@ use uuid::Uuid;
 use crate::common::error::{Result, TaibaiError};
 
 pub mod bootstrap;
+mod apply_log;
 pub mod standby;
 mod manifest_mirror;
 
@@ -89,6 +90,30 @@ pub enum ReplicationEvent {
         sequence: u64,
         /// The primary's encoded sidecar payload, verbatim.
         payload: Vec<u8>,
+    },
+    /// A complete tail generation replacing all of a memtable's durable
+    /// state (full-tail rewrite: UPDATE layout fallback, REPLACE rollback
+    /// restore, sidecar consolidation). The standby installs the exact
+    /// primary payload under the primary's generation sequence and drops
+    /// superseded generations, so sidecars/guards never linger on top of a
+    /// snapshot that already contains their effect.
+    TailReplace {
+        db: String,
+        table: String,
+        memtable_id: Uuid,
+        partition: String,
+        sequence: u64,
+        payload: Vec<u8>,
+    },
+    /// A clear tombstone suppressing a memtable's tail (full clear after
+    /// deleting every row, table/partition clear, or rollback restore to
+    /// empty). The standby installs the tombstone under the primary's
+    /// sequence so ordering against earlier tail generations is preserved.
+    TailClear {
+        db: String,
+        table: String,
+        memtable_id: Uuid,
+        sequence: u64,
     },
     /// Full catalog snapshot for one database (DDL replication). Standby
     /// replaces its `<data>/meta/catalogs/<db>.json` and reloads.
@@ -181,6 +206,8 @@ const TAG_CATALOG_SNAPSHOT: u16 = 6;
 const TAG_AUTH_SNAPSHOT: u16 = 7;
 const TAG_TAIL_MUTATION: u16 = 8;
 const TAG_MANIFEST_COMMIT: u16 = 9;
+const TAG_TAIL_REPLACE: u16 = 10;
+const TAG_TAIL_CLEAR: u16 = 11;
 
 impl ReplicationEvent {
     pub fn encode(&self) -> Vec<u8> {
@@ -221,6 +248,35 @@ impl ReplicationEvent {
                 buf.extend_from_slice(&sequence.to_le_bytes());
                 buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
                 buf.extend_from_slice(payload);
+            }
+            Self::TailReplace {
+                db,
+                table,
+                memtable_id,
+                partition,
+                sequence,
+                payload,
+            } => {
+                buf.extend_from_slice(&TAG_TAIL_REPLACE.to_le_bytes());
+                put_str(&mut buf, db);
+                put_str(&mut buf, table);
+                buf.extend_from_slice(memtable_id.as_bytes());
+                put_str(&mut buf, partition);
+                buf.extend_from_slice(&sequence.to_le_bytes());
+                buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                buf.extend_from_slice(payload);
+            }
+            Self::TailClear {
+                db,
+                table,
+                memtable_id,
+                sequence,
+            } => {
+                buf.extend_from_slice(&TAG_TAIL_CLEAR.to_le_bytes());
+                put_str(&mut buf, db);
+                put_str(&mut buf, table);
+                buf.extend_from_slice(memtable_id.as_bytes());
+                buf.extend_from_slice(&sequence.to_le_bytes());
             }
             Self::SegmentUpdate {
                 db,
@@ -338,6 +394,41 @@ impl ReplicationEvent {
                     payload,
                 })
             }
+            TAG_TAIL_REPLACE => {
+                let db = decoder.read_str("db")?;
+                let table = decoder.read_str("table")?;
+                let memtable_id =
+                    Uuid::from_slice(decoder.take(16, "memtable id")?).map_err(|error| {
+                        TaibaiError::Storage(format!("invalid memtable id: {error}"))
+                    })?;
+                let partition = decoder.read_str("partition")?;
+                let sequence = decoder.read_u64()?;
+                let payload_len = decoder.read_u32()? as usize;
+                let payload = decoder.take(payload_len, "tail replace payload")?.to_vec();
+                Ok(Self::TailReplace {
+                    db,
+                    table,
+                    memtable_id,
+                    partition,
+                    sequence,
+                    payload,
+                })
+            }
+            TAG_TAIL_CLEAR => {
+                let db = decoder.read_str("db")?;
+                let table = decoder.read_str("table")?;
+                let memtable_id =
+                    Uuid::from_slice(decoder.take(16, "memtable id")?).map_err(|error| {
+                        TaibaiError::Storage(format!("invalid memtable id: {error}"))
+                    })?;
+                let sequence = decoder.read_u64()?;
+                Ok(Self::TailClear {
+                    db,
+                    table,
+                    memtable_id,
+                    sequence,
+                })
+            }
             TAG_CATALOG_SNAPSHOT => {
                 let db = decoder.read_str("db")?;
                 let json_len = decoder.read_u32()? as usize;
@@ -410,6 +501,8 @@ impl ReplicationEvent {
         match self {
             Self::TailAppend { db, table, .. }
             | Self::TailMutation { db, table, .. }
+            | Self::TailReplace { db, table, .. }
+            | Self::TailClear { db, table, .. }
             | Self::SegmentUpdate { db, table, .. }
             | Self::ManifestCommit { db, table, .. } => Some((db, table)),
             Self::CatalogSnapshot { .. } | Self::AuthSnapshot { .. } => None,
@@ -475,7 +568,11 @@ struct RepLogState {
     /// the retained events actually pin (exposed via `ring_stats`).
     ring_bytes: u64,
     sessions: Vec<SessionSink>,
-    unpersisted: u64,
+    /// Sequence position where a locally committed event could not be
+    /// published (seq file failure, enqueue timeout, etc). The local mutation
+    /// is already durable while the event stream skipped it, so no standby
+    /// behind this point may resume from the ring; it must bootstrap instead.
+    gap_from: Option<u64>,
 }
 
 /// Rough heap footprint of a buffered event — the payload Vec dominates for
@@ -494,6 +591,16 @@ fn estimated_event_bytes(event: &ReplicationEvent) -> u64 {
         ReplicationEvent::TailMutation {
             db, table, payload, ..
         } => WORDS + (db.len() + table.len() + payload.len()) as u64,
+        ReplicationEvent::TailReplace {
+            db,
+            table,
+            partition,
+            payload,
+            ..
+        } => WORDS + (db.len() + table.len() + partition.len() + payload.len()) as u64,
+        ReplicationEvent::TailClear { db, table, .. } => {
+            WORDS + (db.len() + table.len()) as u64
+        }
         ReplicationEvent::SegmentUpdate {
             db, table, segment, ..
         } => WORDS + (db.len() + table.len() + segment.len()) as u64,
@@ -553,6 +660,15 @@ impl RepLog {
     pub fn new(capacity: usize, ring_max_bytes: u64, data_dir: &Path) -> Self {
         let seq_file = data_dir.join("wal").join("replication_seq");
         let persisted = read_seq_file(&seq_file).unwrap_or(0);
+        Self::from_watermark(capacity, ring_max_bytes, seq_file, persisted)
+    }
+
+    fn from_watermark(
+        capacity: usize,
+        ring_max_bytes: u64,
+        seq_file: PathBuf,
+        persisted: u64,
+    ) -> Self {
         Self {
             state: Mutex::new(RepLogState {
                 // Resume after the last durable seq so a primary restart never
@@ -561,7 +677,7 @@ impl RepLog {
                 ring: VecDeque::new(),
                 ring_bytes: 0,
                 sessions: Vec::new(),
-                unpersisted: 0,
+                gap_from: None,
             }),
             capacity: capacity.max(16),
             ring_max_bytes: ring_max_bytes.max(1024 * 1024),
@@ -580,17 +696,30 @@ impl RepLog {
     /// events), so reserve that window: every pre-restart applied seq then
     /// fails `events_after` and goes through online bootstrap instead of
     /// silently resuming past lost events.
-    pub fn new_primary(capacity: usize, ring_max_bytes: u64, data_dir: &Path) -> Self {
-        let log = Self::new(capacity, ring_max_bytes, data_dir);
-        let persisted = log.persisted_seq.load(Ordering::Acquire);
-        let reserved = persisted.saturating_add(log.persist_every);
-        // Persist the reservation before any event can reuse it: a second
-        // crash before the next flush must not land back below the gap.
-        log.persist_seq(reserved);
-        let mut state = log.state.lock().unwrap();
-        state.next_seq = reserved.saturating_add(1);
-        drop(state);
-        log
+    pub fn new_primary(capacity: usize, ring_max_bytes: u64, data_dir: &Path) -> Result<Self> {
+        let seq_file = data_dir.join("wal").join("replication_seq");
+        let persisted = match std::fs::read_to_string(&seq_file) {
+            Ok(raw) => raw.trim().parse::<u64>().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid replication sequence: {}", seq_file.display()),
+                )
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
+        let exhausted = || std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "replication sequence space exhausted",
+        );
+        let reserved = persisted.checked_add(DEFAULT_PERSIST_EVERY).ok_or_else(exhausted)?;
+        let next = reserved.checked_add(1).ok_or_else(exhausted)?;
+        // Keep enough room to advance the cursor through a full publish window.
+        next.checked_add(DEFAULT_PERSIST_EVERY).ok_or_else(exhausted)?;
+        let mut log = Self::from_watermark(capacity, ring_max_bytes, seq_file, persisted);
+        log.try_persist_seq(reserved)?;
+        log.state.get_mut().unwrap().next_seq = next;
+        Ok(log)
     }
 
     /// Wire the commit-thread handle (engine startup, after the batch writer
@@ -604,10 +733,27 @@ impl RepLog {
 
     /// Enqueue a structural event through the commit channel.
     pub fn enqueue(&self, event: ReplicationEvent) {
-        match self.tail_committer.get() {
+        let accepted = match self.tail_committer.get() {
             Some(committer) => committer.submit_event(event),
-            None => tracing::warn!("replication event dropped: no commit thread wired"),
+            None => {
+                tracing::warn!("replication event dropped: no commit thread wired");
+                false
+            }
+        };
+        if !accepted {
+            self.record_publication_gap();
         }
+    }
+
+    /// Mark the stream broken at the current sequence position and drop live
+    /// sessions. Their sockets may have already received later events, so
+    /// letting them reconnect with `events_after` would silently skip the
+    /// locally durable mutation whose event was lost.
+    pub fn record_publication_gap(&self) {
+        let mut state = self.state.lock().unwrap();
+        let at = state.next_seq;
+        state.gap_from = Some(state.gap_from.map_or(at, |current| current.min(at)));
+        state.sessions.clear();
     }
 
     /// Whether the ring records a compaction/TTL retirement of `segment`.
@@ -641,10 +787,35 @@ impl RepLog {
 
     /// Called only from the tail-commit thread while processing
     /// `CommitCommand::Replicate`: stamp the next seq, buffer, fan out.
-    pub fn publish(&self, event: ReplicationEvent) -> u64 {
+    pub fn try_publish(&self, event: ReplicationEvent) -> Result<u64> {
         let mut state = self.state.lock().unwrap();
         let seq = state.next_seq;
-        state.next_seq += 1;
+        let exhausted = || std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "replication sequence space exhausted",
+        );
+        let fail = |state: &mut RepLogState, error: TaibaiError| -> Result<u64> {
+            state.gap_from = Some(state.gap_from.map_or(seq, |current| current.min(seq)));
+            state.sessions.clear();
+            Err(error)
+        };
+        let next = match seq.checked_add(1) {
+            Some(next) => next,
+            None => return fail(&mut state, exhausted().into()),
+        };
+        // Reserve before making any event observable. The durable ceiling is
+        // not the published cursor; only state.next_seq tracks publication.
+        if seq > self.persisted_seq.load(Ordering::Acquire) {
+            let width = self.persist_every.max(1);
+            let ceiling = match seq.checked_add(width - 1) {
+                Some(ceiling) if ceiling.checked_add(1).is_some() => ceiling,
+                _ => return fail(&mut state, exhausted().into()),
+            };
+            if let Err(error) = self.try_persist_seq(ceiling) {
+                return fail(&mut state, error.into());
+            }
+        }
+        state.next_seq = next;
         let event = Arc::new(event);
         state.ring.push_back((seq, Arc::clone(&event)));
         state.ring_bytes += estimated_event_bytes(&event);
@@ -680,53 +851,45 @@ impl RepLog {
                 Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => false,
             }
         });
-        state.unpersisted += 1;
-        if state.unpersisted >= self.persist_every {
-            let target = seq;
-            drop(state);
-            self.persist_seq(target);
-        }
-        seq
+        Ok(seq)
     }
 
     /// Durable seq high-water (tmp + rename). Called from the commit thread.
     fn persist_seq(&self, seq: u64) {
-        // A stale caller (a late ack for a seq another session already drove
-        // past) must not downgrade the durable high-water: a primary restart
-        // resumes from this file, and resuming below a seq a standby already
-        // applied re-stamps consumed seqs — the standby then skips the
-        // re-delivered events as stale and silently loses them.
+        if let Err(error) = self.try_persist_seq(seq) {
+            tracing::error!(seq, error = %error, "replication sequence persistence failed");
+        }
+    }
+
+    fn try_persist_seq(&self, seq: u64) -> Result<()> {
+        use crate::storage::segment::meta::{atomic_replace, sync_parent_dir};
+        use std::io::Write;
+
         if seq <= self.persisted_seq.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
         let guard = self.seq_file.lock().unwrap();
-        let Some(path) = guard.as_ref() else {
-            return;
-        };
+        // A concurrent ACK may have advanced the watermark while we waited.
+        if seq <= self.persisted_seq.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let path = guard.as_ref().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing replication sequence path")
+        })?;
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("seq.tmp");
-        let write = std::fs::File::create(&tmp).and_then(|mut file| {
-            use std::io::Write;
+        {
+            let mut file = std::fs::File::create(&tmp)?;
             file.write_all(seq.to_string().as_bytes())?;
-            file.sync_all()
-        });
-        match write {
-            Ok(()) => {
-                if let Err(error) = std::fs::rename(&tmp, path) {
-                    tracing::warn!(error = %error, "replication seq rename failed");
-                } else {
-                    self.persisted_seq.store(seq, Ordering::Release);
-                }
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "replication seq persist failed");
-            }
+            file.sync_all()?;
         }
-        if let Ok(mut guard) = self.state.lock() {
-            guard.unpersisted = 0;
-        }
+        atomic_replace(&tmp, path)?;
+        sync_parent_dir(path)?;
+        self.persisted_seq.store(seq, Ordering::Release);
+        drop(guard);
+        Ok(())
     }
 
     /// Flush the seq file on shutdown.
@@ -772,6 +935,20 @@ impl RepLog {
         }
     }
 
+    /// Bootstrap installed a snapshot cut at `seq`. That snapshot includes
+    /// every mutation the primary had committed at or below the cut, even
+    /// those whose replication events were lost to a publication gap, so a
+    /// cut at the gap boundary clears the gap for resuming from `seq`.
+    pub fn note_bootstrap_applied(&self, seq: u64) {
+        self.note_standby_applied(seq);
+        let mut state = self.state.lock().unwrap();
+        if let Some(gap) = state.gap_from {
+            if seq.saturating_add(1) >= gap {
+                state.gap_from = None;
+            }
+        }
+    }
+
     pub fn current_seq(&self) -> u64 {
         self.state.lock().unwrap().next_seq - 1
     }
@@ -790,7 +967,15 @@ impl RepLog {
             .front()
             .map(|(seq, _)| *seq)
             .unwrap_or(state.next_seq);
-        if after_seq + 1 < oldest {
+        if let Some(gap) = state.gap_from {
+            if after_seq < gap {
+                return Err(TaibaiError::Storage(format!(
+                    "standby at seq {after_seq} missed a locally committed event at seq {gap} \
+                     (replication publication failed); re-bootstrap from a backup is required"
+                )));
+            }
+        }
+        if after_seq.checked_add(1).is_none_or(|next| next < oldest) {
             return Err(TaibaiError::Storage(format!(
                 "standby at seq {after_seq} is behind the replication ring (oldest {}); \
                  re-bootstrap from a backup is required",
@@ -886,18 +1071,20 @@ pub struct AppliedSeqState {
     path: PathBuf,
     pending: Mutex<u64>,
     persisted: AtomicU64,
-    every: u64,
 }
 
 impl AppliedSeqState {
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("wal").join("replication_applied");
         let persisted = read_seq_file(&path).unwrap_or(0);
+        Self::from_seq(path, persisted)
+    }
+
+    fn from_seq(path: PathBuf, persisted: u64) -> Self {
         Self {
             path,
             pending: Mutex::new(persisted),
             persisted: AtomicU64::new(persisted),
-            every: DEFAULT_PERSIST_EVERY,
         }
     }
 
@@ -905,33 +1092,44 @@ impl AppliedSeqState {
         self.persisted.load(Ordering::Acquire)
     }
 
-    /// Record an applied seq; persists every `every` updates. `force`
-    /// flushes immediately (shutdown, before answering a fetch).
-    pub fn advance(&self, seq: u64, force: bool) -> Result<()> {
-        let mut pending = self.pending.lock().unwrap();
-        *pending = (*pending).max(seq);
-        let target = *pending;
-        let persisted = self.persisted.load(Ordering::Acquire);
-        // First advance always persists: a standby that died before its
-        // baseline must not replay the whole bootstrap again.
-        if !force && persisted > 0 && target.saturating_sub(persisted) < self.every {
-            return Ok(());
-        }
-        drop(pending);
-        self.persist(target)
+    pub(super) fn prepare(&self, seq: u64, digest: u32, event: &[u8]) -> Result<()> {
+        apply_log::prepare(self, seq, digest, event)
     }
 
+    pub(super) fn inflight(&self) -> Result<Option<(u64, u32, Vec<u8>)>> {
+        apply_log::inflight(self)
+    }
+
+    /// Commit the prepared event as applied. The sequence must advance by
+    /// exactly one from the durable watermark and match the prepared intent.
     pub fn persist(&self, seq: u64) -> Result<()> {
+        let pending_path = self.path.with_file_name("replication_inflight");
+        let Some(intent) = apply_log::read(&pending_path)? else {
+            return Err(TaibaiError::Storage("replication commit has no prepared event".into()));
+        };
+        if intent.len() < 24
+            || u64::from_le_bytes(intent[0..8].try_into().unwrap()) != self.applied()
+            || u64::from_le_bytes(intent[8..16].try_into().unwrap()) != seq
+            || u32::from_le_bytes(intent[20..24].try_into().unwrap()) as usize != intent.len() - 24
+            || self.applied().checked_add(1) != Some(seq)
+        {
+            return Err(TaibaiError::Storage("replication commit does not match prepared event".into()));
+        }
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = self.path.with_extension("tmp");
-        let mut file = std::fs::File::create(&tmp)?;
-        use std::io::Write;
-        file.write_all(seq.to_string().as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, &self.path)?;
+        apply_log::replace(&self.path, seq.to_string().as_bytes())?;
         self.persisted.store(seq, Ordering::Release);
+        apply_log::remove(&pending_path)?;
+        Ok(())
+    }
+
+    pub(super) fn commit_bootstrap(&self, seq: u64) -> Result<()> {
+        apply_log::replace(&self.path, seq.to_string().as_bytes())?;
+        *self.pending.lock().unwrap() = seq;
+        self.persisted.store(seq, Ordering::Release);
+        apply_log::remove(&self.path.with_file_name("replication_inflight"))?;
+        apply_log::remove(&self.path.with_file_name("replication_pending"))?;
         Ok(())
     }
 }

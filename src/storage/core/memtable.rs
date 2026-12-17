@@ -258,27 +258,84 @@ impl MemTable {
     /// next access re-materializes the whole tail - otherwise the newer
     /// frames would stay invisible.
     pub fn set_tail_rows(&self, total_rows: u64) {
-        let mut guard = self.backing.write().unwrap();
-        match &mut *guard {
+        // Lock order is always `batch` then `backing` (same as
+        // ensure_resident); taking the batch first lets the resident copy be
+        // dropped atomically with the backing switch.
+        let mut batch_guard = self.batch.write().unwrap();
+        let mut backing_guard = self.backing.write().unwrap();
+        match &mut *backing_guard {
             MemTableBacking::Spilled { rows, .. } => {
                 *rows = total_rows;
-                drop(guard);
+                drop(backing_guard);
+                drop(batch_guard);
                 self.row_count.store(total_rows, Ordering::Release);
             }
             MemTableBacking::Resident => {
                 let tail_path = self.tail_path.lock().unwrap().clone();
-                drop(guard);
                 if let Some(tail_path) = tail_path {
-                    let mut guard = self.backing.write().unwrap();
-                    *guard = MemTableBacking::Spilled {
+                    *batch_guard = None;
+                    *backing_guard = MemTableBacking::Spilled {
                         tail_path,
                         rows: total_rows,
                     };
-                    self.batch.write().unwrap().take();
+                    drop(backing_guard);
+                    drop(batch_guard);
+                    *self.deleted.write().unwrap() = DeletedRows::default();
+                    *self.filtered_view.write().unwrap() = None;
+                    self.content_version.fetch_add(1, Ordering::Release);
                     self.row_count.store(total_rows, Ordering::Release);
                 }
             }
         }
+    }
+
+    /// Standby replication: a tail sidecar (`.del`/`.upd`) changed the
+    /// durable content of this memtable. A resident copy is stale, so drop
+    /// it and demote to spilled; the next access re-decodes the tail plus
+    /// the full sidecar chain. Already-spilled memtables need no work (their
+    /// batch was materialized before the sidecar landed).
+    pub fn demote_replicated_tail(&self) -> bool {
+        let mut batch_guard = self.batch.write().unwrap();
+        let mut backing_guard = self.backing.write().unwrap();
+        if matches!(*backing_guard, MemTableBacking::Spilled { .. }) {
+            return true;
+        }
+        let Some(tail_path) = self.tail_path.lock().unwrap().clone() else {
+            return false;
+        };
+        let rows = self.row_count.load(Ordering::Acquire);
+        *batch_guard = None;
+        *backing_guard = MemTableBacking::Spilled { tail_path, rows };
+        drop(backing_guard);
+        drop(batch_guard);
+        *self.deleted.write().unwrap() = DeletedRows::default();
+        *self.filtered_view.write().unwrap() = None;
+        self.content_version.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    /// Standby replication: install a complete tail snapshot under
+    /// `tail_path` (TailReplace), or re-arm a memtable previously retired
+    /// by a manifest commit. Any resident batch / logical delete mask from
+    /// the superseded generation is discarded.
+    pub fn reset_replicated_tail(&self, tail_path: PathBuf, rows: u64) {
+        let mut batch_guard = self.batch.write().unwrap();
+        let mut backing_guard = self.backing.write().unwrap();
+        *batch_guard = None;
+        *backing_guard = MemTableBacking::Spilled {
+            tail_path: tail_path.clone(),
+            rows,
+        };
+        drop(backing_guard);
+        drop(batch_guard);
+        *self.tail_path.lock().unwrap() = Some(tail_path);
+        self.set_state(MemTableState::Pending);
+        *self.visibility.write().unwrap() = TxnVisibility::Committed;
+        self.row_count.store(rows, Ordering::Release);
+        self.content_version.fetch_add(1, Ordering::Release);
+        *self.deleted.write().unwrap() = DeletedRows::default();
+        *self.filtered_view.write().unwrap() = None;
+        self.needs_segment_flush.store(false, Ordering::Release);
     }
 
     /// Whether this memtable's tail commit failed and its next flush must
@@ -493,29 +550,39 @@ impl MemTable {
     /// entirely deleted). The filtered form is built once per generation
     /// and cached.
     fn visible_snapshot_arc(&self) -> Option<Arc<RecordBatch>> {
+        self.try_visible_snapshot_arc().ok().flatten()
+    }
+
+    /// Durability callers must propagate residency and filtering failures.
+    /// Only an empty or fully masked batch may be omitted.
+    pub(crate) fn try_visible_snapshot_arc(&self) -> Result<Option<Arc<RecordBatch>>> {
         if self.row_count() == 0 {
-            return None;
+            return Ok(None);
         }
-        if self.ensure_resident().is_err() {
-            return None;
-        }
-        // Clone the batch FIRST: appends extend the resident batch, so a row
-        // count read before the clone could lag the batch and the keep list
-        // would silently drop rows appended in between.
-        let (batch, physical_rows) = {
+        self.ensure_resident()?;
+        // Capture the batch, content generation and deletion mask under
+        // the same batch read lock. Replacement holds the corresponding
+        // write lock until its old mask has been retired. Never combine
+        // a batch from one generation with another generation's mask.
+        let (batch, physical_rows, content_version, mask) = {
             let guard = self.batch.read().unwrap();
-            match guard.as_ref() {
-                Some(batch) => (Arc::clone(batch), batch.num_rows() as u64),
-                None => return None,
-            }
+            let batch = match guard.as_ref() {
+                Some(batch) => Arc::clone(batch),
+                None if self.row_count() == 0 => return Ok(None),
+                None => return Err(crate::common::error::TaibaiError::Storage(
+                    format!("nonempty memtable {} has no resident batch", self.id()),
+                )),
+            };
+            let physical_rows = batch.num_rows() as u64;
+            let content_version = self.content_version();
+            let mask = self.deleted.read().unwrap().clone();
+            (batch, physical_rows, content_version, mask)
         };
         if physical_rows == 0 {
-            return None;
+            return Ok(None);
         }
-        let content_version = self.content_version();
-        let mask = self.deleted.read().unwrap().clone();
         if mask.is_empty() {
-            return Some(batch);
+            return Ok(Some(batch));
         }
         let mask_version = mask.version();
         if let Some(cached) = self.filtered_view.read().unwrap().as_ref() {
@@ -523,7 +590,7 @@ impl MemTable {
                 && cached.physical_rows == physical_rows
                 && cached.mask_version == mask_version
             {
-                return Some(Arc::clone(&cached.batch));
+                return Ok(Some(Arc::clone(&cached.batch)));
             }
         }
         let mut keep = Vec::with_capacity(physical_rows as usize - mask.count() as usize);
@@ -533,19 +600,16 @@ impl MemTable {
             }
         }
         if keep.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let filtered = match batch.take_rows_shared(keep.into()) {
-            Ok(filtered) => Arc::new(filtered),
-            Err(_) => return None,
-        };
+        let filtered = Arc::new(batch.take_rows_shared(keep.into())?);
         *self.filtered_view.write().unwrap() = Some(FilteredView {
             content_version,
             physical_rows,
             mask_version,
             batch: Arc::clone(&filtered),
         });
-        Some(filtered)
+        Ok(Some(filtered))
     }
 
     /// Logically delete rows at absolute positions in the resident batch.
@@ -851,31 +915,58 @@ impl MemTable {
         }
     }
 
-    /// Replace a live memtable while the caller holds the table mutation lock.
-    /// Returns `false` if a concurrent flush has already moved the memtable out
-    /// of the pending state.
-    pub fn replace_pending_batch(&self, batch: Arc<RecordBatch>) -> bool {
-        if self.state() != MemTableState::Pending {
-            return false;
+    /// Prepare a committed UPDATE target before the durable decision. The
+    /// caller must hold its table/partition mutation gate continuously through
+    /// publication. In particular, loading a spilled tail is fallible and must
+    /// never be deferred to the publish callback.
+    pub(crate) fn prepare_update_replacement(
+        self: &Arc<Self>,
+        batch: Arc<RecordBatch>,
+    ) -> Result<impl FnOnce() + 'static> {
+        if self.state() != MemTableState::Pending
+            || self.is_transactional()
+            || self.visibility() != TxnVisibility::Committed
+        {
+            return Err(crate::common::error::TaibaiError::Storage(format!(
+                "UPDATE target {} is no longer committed and pending",
+                self.id
+            )));
         }
-        if self.ensure_resident().is_err() {
-            return false;
-        }
+        self.ensure_resident()?;
+        let target = Arc::clone(self);
+        Ok(move || {
+            let mut guard = target.batch.write().unwrap_or_else(|e| e.into_inner());
+            target.install_replacement_locked(&mut guard, batch);
+        })
+    }
+
+    /// Install an already materialized batch without I/O or fallible work.
+    /// Preserve the batch -> deleted -> filtered_view lock order.
+    fn install_replacement_locked(
+        &self,
+        slot: &mut Option<Arc<RecordBatch>>,
+        batch: Arc<RecordBatch>,
+    ) {
         let rows = batch.num_rows() as u64;
+        *slot = Some(batch);
+        self.row_count.store(rows, Ordering::Release);
+        self.content_version.fetch_add(1, Ordering::Release);
+        // The replacement is built from a mask-filtered snapshot.
+        *self.deleted.write().unwrap_or_else(|e| e.into_inner()) = DeletedRows::default();
+        *self.filtered_view.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Replace a live memtable while the caller holds the table mutation lock.
+    /// Retain the checked interface for existing restore and rollback callers.
+    pub fn replace_pending_batch(&self, batch: Arc<RecordBatch>) -> bool {
+        if self.state() != MemTableState::Pending || self.ensure_resident().is_err() {
+            return false;
+        }
         let mut guard = self.batch.write().unwrap();
         if self.state() != MemTableState::Pending {
             return false;
         }
-        // Store the caller's Arc directly: undo backups and updated batches
-        // arrive pre-shared, so the swap costs no deep copy.
-        *guard = Some(batch);
-        self.row_count.store(rows, Ordering::Release);
-        self.content_version.fetch_add(1, Ordering::Release);
-        drop(guard);
-        // The replacement batch is a materialized view (callers build it from
-        // the mask-filtered snapshot), so the mask no longer applies.
-        *self.deleted.write().unwrap() = DeletedRows::default();
-        *self.filtered_view.write().unwrap() = None;
+        self.install_replacement_locked(&mut guard, batch);
         true
     }
 
@@ -1094,6 +1185,46 @@ impl MemTableManager {
         }
     }
 
+    /// Standby replication: invalidate a materialized copy after a
+    /// replicated sidecar changed the memtable's durable content.
+    pub fn invalidate_replicated_tail(&self, id: Uuid) {
+        let memtables = self.memtables.read().unwrap();
+        if let Some(mt) = memtables.iter().find(|mt| mt.id() == id) {
+            mt.demote_replicated_tail();
+        }
+    }
+
+    /// Standby replication: register a full tail replacement snapshot,
+    /// replacing any existing registration's materialized state (and
+    /// re-arming a memtable retired by an earlier manifest commit).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reset_replicated_tail(
+        &self,
+        id: Uuid,
+        db: &str,
+        table: &str,
+        partition_key: &str,
+        schema: Schema,
+        rows: u64,
+        tail_path: std::path::PathBuf,
+    ) {
+        let mut memtables = self.memtables.write().unwrap();
+        if let Some(existing) = memtables.iter().find(|memtable| memtable.id() == id) {
+            existing.reset_replicated_tail(tail_path, rows);
+            return;
+        }
+        let memtable = Arc::new(MemTable::spilled(
+            id,
+            db.to_string(),
+            table.to_string(),
+            partition_key.to_string(),
+            schema,
+            rows,
+            tail_path,
+        ));
+        memtables.push(Arc::clone(&memtable));
+    }
+
     /// Standby replication: the primary's segment now durably holds these
     /// memtables' rows; retire the local spilled copies.
     pub fn retire_replicated_memtables(&self, ids: &[Uuid]) {
@@ -1242,6 +1373,12 @@ impl MemTableManager {
     ) -> Arc<MemTable> {
         let mut memtables = self.memtables.write().unwrap();
         if let Some(existing) = memtables.iter().find(|memtable| memtable.id() == id) {
+            if existing.state() != MemTableState::Pending {
+                // A tail append for a memtable the standby retired earlier
+                // must make it readable again, not stay filtered out of
+                // get_by_table as Flushed forever.
+                existing.reset_replicated_tail(tail_path, rows);
+            }
             return Arc::clone(existing);
         }
         let memtable = Arc::new(MemTable::spilled(
@@ -1811,32 +1948,53 @@ impl MemTableManager {
         }
     }
 
-    pub fn commit_txn(&self, txn_id: u64) -> Vec<Arc<MemTable>> {
+    /// Collect private targets without changing visibility or hot-store accounting.
+    /// The caller must freeze participating tables before preparing durable frames.
+    pub(crate) fn transaction_targets(&self, txn_id: u64) -> Vec<Arc<MemTable>> {
+        if txn_id == 0 {
+            return Vec::new();
+        }
         let memtables = self.memtables.read().unwrap();
-        let committed: Vec<Arc<MemTable>> = memtables
+        memtables
             .iter()
-            .filter(|mt| mt.txn_id() == txn_id && mt.state() == MemTableState::Pending)
+            .filter(|mt| {
+                mt.txn_id() == txn_id
+                    && mt.state() == MemTableState::Pending
+                    && mt.visibility() == TxnVisibility::Uncommitted(txn_id)
+            })
             .cloned()
-            .collect();
-        // Transaction deltas never pass through the hot store, so committing
-        // them makes the touched partitions unprovable for the resident fast
-        // path until the store is rebuilt (invalidate / warmup).
-        for mt in &committed {
-            self.note_hot_unfed_rows(mt.db(), mt.table(), mt.partition_key(), mt.live_row_count());
-        }
-        for mt in &committed {
-            mt.mark_committed();
-        }
-        committed
+            .collect()
     }
 
-    /// Memtables that are already visible (`Committed`) and still awaiting
-    /// persistence. `commit_txn` flips visibility before the durable-tail
-    /// wait and the flip clears each memtable's txn_id, so a retried
-    /// `commit_txn(txn_id)` finds nothing; the COMMIT retry path drives
-    /// durability from this set instead. Uncommitted transactional
-    /// memtables (visibility `Uncommitted`) are never included — flushing
-    /// one would publish another session's rows.
+    /// Publish exactly the frozen targets, never a fresh scan after durability.
+    /// Caller owns all participating mutation locks and the transaction lease.
+    pub(crate) fn publish_transaction_targets(&self, targets: &[Arc<MemTable>]) {
+        if targets.is_empty() {
+            return;
+        }
+        // Invalidate hot-store claims before exposing previously private rows.
+        for mt in targets {
+            self.note_hot_unfed_rows(mt.db(), mt.table(), mt.partition_key(), mt.live_row_count());
+        }
+        // Exclude registry readers while changing the entire target set.
+        let _registry = self.memtables.write().unwrap();
+        let mut visibility: Vec<_> = targets.iter()
+            .map(|mt| mt.visibility.write().unwrap())
+            .collect();
+        for (mt, state) in targets.iter().zip(visibility.iter_mut()) {
+            **state = TxnVisibility::Committed;
+            mt.txn_id.store(0, Ordering::Release);
+        }
+    }
+
+    pub fn commit_txn(&self, txn_id: u64) -> Vec<Arc<MemTable>> {
+        let targets = self.transaction_targets(txn_id);
+        self.publish_transaction_targets(&targets);
+        targets
+    }
+
+    /// Maintenance only: this global scan cannot establish the outcome
+    /// of a particular transaction or authorize a COMMIT retry.
     pub fn committed_pending_memtables(&self) -> Vec<Arc<MemTable>> {
         let memtables = self.memtables.read().unwrap();
         memtables

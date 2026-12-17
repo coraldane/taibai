@@ -543,10 +543,11 @@ pub(crate) fn exec_delete_in_txn(
                 .release_insert_bytes(reader_txn_id, own_view_bytes);
             return Err(error);
         }
-        if let Err(error) = engine.txn_mutations().defer_delete_events(
+        if let Err(error) = engine.txn_mutations().register_delete_effects(
             reader_txn_id,
             db,
             table,
+            statement_deleted,
             staged_delete_events,
         ) {
             for (path, _, ids) in &staged_segment_tombstones {
@@ -582,11 +583,6 @@ pub(crate) fn exec_delete_in_txn(
 
     let deleted = run_under_mutation_locks(engine, db, table, &partitions, delete_body)?;
 
-    if deleted > 0 {
-        engine
-            .txn_mutations()
-            .add_deleted_rows(reader_txn_id, db, table, deleted);
-    }
     Ok(ExecResult::Ok {
         rows_affected: deleted,
     })
@@ -997,6 +993,7 @@ pub(crate) fn exec_update_in_txn(
 /// [`finish_materialization`].
 #[derive(Default)]
 pub(crate) struct TxnMaterialization {
+    lease: Option<crate::storage::core::txn_mutations::CommitLease>,
     /// 每张表最多一条：那条语句在该表所有段上的删除腿。
     deletes: Vec<ProvisionalDeletes>,
     memtables: Vec<(String, String, uuid::Uuid)>,
@@ -1004,7 +1001,7 @@ pub(crate) struct TxnMaterialization {
 
 /// Materialize the transaction's deferred mutations: physically remove the
 /// memtable rows, publish the union tombstones to the segments' deletion
-/// vectors, publish the deferred change events, fix the catalog counters.
+/// vectors and fix the catalog counters. Change events wait for durable COMMIT.
 /// Runs under the same table/partition mutation locks as auto-commit DML.
 /// Called by the engine right before the memtable visibility flip, so
 /// concurrent readers never observe old and new rows at the same time.
@@ -1018,18 +1015,30 @@ pub(crate) fn materialize_txn_mutations_at_commit(
     engine: &Engine,
     txn_id: u64,
 ) -> Result<TxnMaterialization> {
-    let Some(mutations) = engine.txn_mutations().take(txn_id) else {
+    let Some(mut lease) = engine.txn_mutations().begin_commit(txn_id)
+        .map_err(|reason| {
+            let cause = TaibaiError::Storage(format!("COMMIT {txn_id}: {reason}"));
+            if reason.contains("outcome unknown") {
+                TaibaiError::CommitOutcomeUnknown(Box::new(cause))
+            } else {
+                cause
+            }
+        })?
+    else {
         return Ok(TxnMaterialization::default());
     };
-    match materialize_tables(engine, txn_id, &mutations) {
-        Ok(done) => Ok(done),
-        Err(error) => {
-            // Keep the plans so the transaction can retry COMMIT or ROLLBACK;
-            // the applied subset is idempotent (bitmap union, batch swap).
-            engine.txn_mutations().put_back(txn_id, mutations);
-            Err(error)
-        }
-    }
+    // The plan remains pinned in the registry throughout physical application.
+    // An error after this transition must never restore stale row positions.
+    lease.begin_apply()
+        .map_err(|reason| TaibaiError::CommitOutcomeUnknown(Box::new(TaibaiError::Storage(format!(
+            "COMMIT {txn_id}: {reason}"
+        )))))?;
+    let mut done = materialize_tables(engine, txn_id, lease.plan())
+        .map_err(|error| TaibaiError::CommitOutcomeUnknown(Box::new(TaibaiError::Storage(format!(
+            "COMMIT {txn_id}: materialization failed; recovery required: {error}"
+        )))))?;
+    done.lease = Some(lease);
+    Ok(done)
 }
 
 /// After COMMIT made the transaction's images durable (tail fsync or the
@@ -1046,6 +1055,33 @@ pub(crate) fn finish_materialization(engine: &Engine, done: TxnMaterialization) 
     for (db, table, memtable_id) in &done.memtables {
         let table_dir = engine.data_dir().join(db).join(table);
         crate::storage::core::durable_tail::clear_statement_guards(&table_dir, *memtable_id);
+    }
+    if let Some(lease) = done.lease {
+        // Deliver committed changes only after durability and guard settlement.
+        // Retain the original plan until all table notifications are dispatched.
+        for table_mutations in lease.plan().tables() {
+            let db = table_mutations.db.as_str();
+            let table = table_mutations.table.as_str();
+            // Match the auto-commit order:
+            //    deletions first, then the post-update images.
+            for batch in &table_mutations.deferred_delete_batches {
+                engine.pubsub().publish_change(
+                    crate::pubsub::ChangeKind::Delete,
+                    db,
+                    table,
+                    batch.clone(),
+                );
+            }
+            for batch in &table_mutations.deferred_update_batches {
+                engine.pubsub().publish_change(
+                    crate::pubsub::ChangeKind::Update,
+                    db,
+                    table,
+                    batch.clone(),
+                );
+            }
+        }
+        lease.finish();
     }
 }
 
@@ -1113,24 +1149,6 @@ fn materialize_tables(
             )?;
             done.deletes
                 .extend(publication.provisional.iter().cloned());
-            // 3. Deferred change events, matching the auto-commit order:
-            //    deletions first, then the post-update images.
-            for batch in &table_mutations.deferred_delete_batches {
-                engine.pubsub().publish_change(
-                    crate::pubsub::ChangeKind::Delete,
-                    db,
-                    table,
-                    batch.clone(),
-                );
-            }
-            for batch in &table_mutations.deferred_update_batches {
-                engine.pubsub().publish_change(
-                    crate::pubsub::ChangeKind::Update,
-                    db,
-                    table,
-                    batch.clone(),
-                );
-            }
             // 4. Counters and caches, as auto-commit DML would. Invalidate
             // the hot mirror for every mutated table, exactly like
             // auto-commit DELETE/UPDATE which invalidate unconditionally:
@@ -1256,13 +1274,6 @@ fn materialize_memtable(
         ));
     }
     Ok(())
-}
-
-/// Drop the transaction's deferred mutations without touching durable state
-/// (ROLLBACK / crash semantics). Returns the deferred row count so the
-/// rollback report can include rows whose deletion never happened.
-pub(crate) fn discard_txn_mutations_at_rollback(engine: &Engine, txn_id: u64) -> u64 {
-    engine.txn_mutations().remove(txn_id)
 }
 
 // ---------------------------------------------------------------------------

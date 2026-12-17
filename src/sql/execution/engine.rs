@@ -112,6 +112,7 @@ pub struct Engine {
     rep_log: Option<Arc<crate::storage::replication::RepLog>>,
     /// Standby engines reject every write (the applier is the only writer).
     read_only: AtomicBool,
+    shutdown_result: Option<std::result::Result<(), String>>,
     /// Supervised auto-compact background thread (panic-tolerant; audit
     /// P1-5). Taken and stopped by [`Engine::shutdown`].
     auto_compact_supervisor: Mutex<Option<SupervisorHandle>>,
@@ -680,7 +681,11 @@ impl Drop for Engine {
     fn drop(&mut self) {
         // Best-effort graceful shutdown so a process exit does not lose the
         // resident write buffer (design 鎼?.3). Idempotent with explicit shutdown().
-        let _ = self.shutdown();
+        if self.shutdown_result.is_none() {
+            if let Err(error) = self.shutdown() {
+                tracing::error!(%error, "engine shutdown during drop failed");
+            }
+        }
     }
 }
 
