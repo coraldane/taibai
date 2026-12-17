@@ -3,6 +3,7 @@ set -e
 
 BINARY_NAME="taibai"
 PREFIX="/usr/local/taibai"
+SERVICE_USER="${SERVICE_USER:-worker}"
 INSTALL_SERVICE=true
 CONFIG_FILE=""
 DATA_DIR=""
@@ -18,12 +19,16 @@ Options:
   -prefix=PATH      Installation prefix (default: /usr/local/taibai)
   -config=PATH     Path to existing config file (optional)
   -data-dir=PATH   Data directory path (default: PREFIX/data)
+  -user=NAME       Service account the server runs as (default: worker;
+                   the account must already exist, data/log/run dirs are
+                   chowned to it)
   -no-service      Skip systemd/launchd service installation
 
 Examples:
   sudo ./scripts/install.sh
   sudo ./scripts/install.sh -prefix=/opt/taibai
-  sudo ./scripts/install.sh -data-dir=/data/taibai -no-service
+  sudo ./scripts/install.sh -data-dir=/data/disk1/taibai_data
+  sudo ./scripts/install.sh -user=taibai -data-dir=/data/taibai -no-service
 
 Installation directories:
   <prefix>/bin/     - Binary files
@@ -46,6 +51,9 @@ for arg in "$@"; do
             DATA_DIR="${arg#-data-dir=}"
             DATA_DIR_EXPLICIT=1
             ;;
+        -user=*)
+            SERVICE_USER="${arg#-user=}"
+            ;;
         -no-service)
             INSTALL_SERVICE=false
             ;;
@@ -60,6 +68,14 @@ if [ "$EUID" -ne 0 ]; then
     echo "Error: This script must be run as root. Use sudo."
     exit 1
 fi
+
+if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    echo "Error: service account '$SERVICE_USER' does not exist."
+    echo "Create it first, e.g.: sudo useradd -r -m -s /usr/sbin/nologin $SERVICE_USER"
+    echo "Or pick another account with -user=NAME."
+    exit 1
+fi
+SERVICE_GROUP="$(id -gn "$SERVICE_USER")"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -78,6 +94,7 @@ echo "Taibai Database Server Installer"
 echo "========================================="
 echo "Platform: $OS/$ARCH"
 echo "Install prefix: $PREFIX"
+echo "Service user: $SERVICE_USER"
 echo ""
 
 find_binary() {
@@ -172,6 +189,12 @@ EOF
     fi
 fi
 
+echo "Handing data/log/run dirs to $SERVICE_USER..."
+# Recursive: an upgrade from the old root-run service leaves existing data and
+# log files owned by root, which the new service account cannot write.
+chown -R "$SERVICE_USER:$SERVICE_GROUP" "$DATA_DIR" "$LOG_DIR" "$RUN_DIR"
+chmod 750 "$DATA_DIR" "$LOG_DIR" "$RUN_DIR"
+
 # Rewrite the configured data_dir ONLY when the operator explicitly passed
 # -data-dir. Unconditionally rewriting it with the default silently pointed
 # existing deployments at an empty catalog on upgrade (hz-dev-204,
@@ -179,10 +202,13 @@ fi
 # real data directory sat untouched a mount point away.
 if [ -n "$DATA_DIR_EXPLICIT" ] && [ -f "$CONFIG_DEST" ]; then
     if grep -q "^[[:space:]]*data_dir:" "$CONFIG_DEST" 2>/dev/null; then
+        # Keep the original indentation: data_dir usually sits nested under
+        # storage:, and rewriting it at column 0 silently detaches it from
+        # the section — the parser then falls back to the default ./data.
         if [ "$OS" = "Darwin" ]; then
-            sed -i '' "s|^[[:space:]]*data_dir:.*|data_dir: \"$DATA_DIR\"|" "$CONFIG_DEST" 2>/dev/null || true
+            sed -i '' "s|^\([[:space:]]*\)data_dir:.*|\1data_dir: \"$DATA_DIR\"|" "$CONFIG_DEST" 2>/dev/null || true
         else
-            sed -i "s|^[[:space:]]*data_dir:.*|data_dir: \"$DATA_DIR\"|" "$CONFIG_DEST" 2>/dev/null || true
+            sed -i "s|^\([[:space:]]*\)data_dir:.*|\1data_dir: \"$DATA_DIR\"|" "$CONFIG_DEST" 2>/dev/null || true
         fi
     fi
 fi
@@ -204,8 +230,10 @@ Wants=network-online.target
 # 场景由 WatchdogSec 兜底（90s = 3×(15s 间隔+10s 超时) + 余量）。
 Type=notify
 WatchdogSec=90
-User=root
-Group=root
+# 服务以专用账户运行（默认 worker，-user= 可改），不以 root 落盘；
+# 数据/日志/PID 目录已由本脚本 chown 给该账户。
+User=$SERVICE_USER
+Group=$SERVICE_GROUP
 # jemalloc 参数：background_thread 让 decay 在进程空闲时也持续推进，
 # 否则导入等大分配高峰结束后，已释放的 extent 会长期滞留在 RSS 里。
 # 注意：tikv-jemalloc 以 _rjem_ 前缀编译，实际读取的是 _RJEM_MALLOC_CONF
@@ -249,6 +277,10 @@ EOF
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>UserName</key>
+    <string>$SERVICE_USER</string>
+    <key>GroupName</key>
+    <string>$SERVICE_GROUP</string>
     <key>StandardOutPath</key>
     <string>$LOG_DIR/stdout.log</string>
     <key>StandardErrorPath</key>
@@ -281,7 +313,7 @@ echo ""
 echo "Directories:"
 echo "  Binary:  $BIN_DIR/taibai"
 echo "  Config:  $CONF_DIR/taibai.yaml"
-echo "  Data:    $DATA_DIR"
+echo "  Data:    $DATA_DIR (owner: $SERVICE_USER)"
 echo "  Logs:    $LOG_DIR"
 echo "  PID:     $RUN_DIR"
 echo ""

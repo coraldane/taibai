@@ -2,6 +2,8 @@
 set -e
 
 PREFIX="/usr/local/taibai"
+DATA_DIR="$PREFIX/data"
+DATA_DIR_EXPLICIT=false
 PURGE_DATA=false
 KEEP_CONFIG=false
 
@@ -13,6 +15,8 @@ Usage: sudo ./scripts/uninstall.sh [options]
 
 Options:
   -prefix=PATH      Installation prefix (default: /usr/local/taibai)
+  -data-dir=PATH    Data directory (default: PREFIX/data; pass the same
+                    -data-dir the installer got)
   -purge-data       Also remove data directory (default: keep data)
   -keep-config      Keep configuration files (default: remove)
 
@@ -20,6 +24,7 @@ Examples:
   sudo ./scripts/uninstall.sh                    # Remove installation, keep data
   sudo ./scripts/uninstall.sh -purge-data        # Remove everything including data
   sudo ./scripts/uninstall.sh -prefix=/opt/taibai # Uninstall from custom location
+  sudo ./scripts/uninstall.sh -data-dir=/data/disk1/taibai_data -purge-data
 
 Notes:
   - Data directory is preserved by default for safety
@@ -31,6 +36,10 @@ for arg in "$@"; do
     case "$arg" in
         -prefix=*)
             PREFIX="${arg#-prefix=}"
+            ;;
+        -data-dir=*)
+            DATA_DIR="${arg#-data-dir=}"
+            DATA_DIR_EXPLICIT=true
             ;;
         -purge-data)
             PURGE_DATA=true
@@ -87,16 +96,19 @@ remove_service() {
 
 remove_files() {
     echo "Removing files..."
-    
+
     BIN_DIR="$PREFIX/bin"
     CONF_DIR="$PREFIX/conf"
     LOG_DIR="$PREFIX/logs"
     RUN_DIR="$PREFIX/run"
-    DATA_DIR="$PREFIX/data"
-    
+
     if [ "$PURGE_DATA" = true ]; then
         echo "  -> Removing entire installation: $PREFIX"
         rm -rf "$PREFIX"
+        if [ "$DATA_DIR_EXPLICIT" = true ] && [ -d "$DATA_DIR" ]; then
+            echo "  -> Removing data directory: $DATA_DIR"
+            rm -rf "$DATA_DIR"
+        fi
     else
         if [ "$KEEP_CONFIG" = false ]; then
             rm -rf "$CONF_DIR"
@@ -104,16 +116,16 @@ remove_files() {
         else
             echo "  -> Keeping config: $CONF_DIR"
         fi
-        
+
         rm -rf "$BIN_DIR"
         echo "  -> Removed: $BIN_DIR"
-        
+
         rm -rf "$LOG_DIR"
         echo "  -> Removed: $LOG_DIR"
-        
+
         rm -rf "$RUN_DIR"
         echo "  -> Removed: $RUN_DIR"
-        
+
         echo "  -> Keeping data: $DATA_DIR"
         echo "     (Use -purge-data to remove data as well)"
     fi
@@ -131,10 +143,10 @@ echo "========================================="
 if [ "$PURGE_DATA" = false ]; then
     echo ""
     echo "Note: Data directory was preserved at:"
-    echo "  $PREFIX/data"
+    echo "  $DATA_DIR"
     echo ""
     echo "To completely remove data, run:"
-    echo "  rm -rf $PREFIX/data"
+    echo "  rm -rf $DATA_DIR"
 fi
 
 echo ""
